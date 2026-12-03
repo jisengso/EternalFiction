@@ -947,8 +947,13 @@ class SituationalNeedRecord(BaseModel):
     category: str = Field(
         description="'Acute_Environmental' (oxygen/smoke/choking), 'Species_Trait' (permanent innate trait like frog wetness), 'Psychological', or 'Craving'."
     )
-    intensity: int = Field(
+    intensity: Optional[int] = Field(
+        default=0,
         description="0 (satisfied/resolved) to 100 (critical/consuming). Set to 0 when fulfilled or no longer relevant."
+    )
+    current_value: Optional[int] = Field(
+        default=None,
+        description="Optional alias for intensity (0-100) emitted by smaller sync models."
     )
     is_temporary: bool = Field(
         default=True,
@@ -973,19 +978,24 @@ class SituationalNeedRecord(BaseModel):
 
 class ContaminantRecord(BaseModel):
     target_surface: str = Field(
+        default="Clothing",
         description="Specific body part, clothing, or item (e.g., 'Skin (Full Body)', 'Hands & Forearms', 'Face', 'Linen Tunic', 'Boots', 'Katana')."
     )
-    target_type: str = Field(description="'Body_Part', 'Clothing', or 'Item'.")
+    target_type: str = Field(default="Body_Part", description="'Body_Part', 'Clothing', or 'Item'.")
     contaminant_name: str = Field(
+        default="",
         description="Substance name (e.g., 'Sweat & Road Dust', 'Raw Sewer Sludge', 'Deep-Fryer Oil Spatters', 'Dried Blood', 'Radioactive Ash')."
     )
     coverage_level: int = Field(
+        default=25,
         description="0 (completely washed/cleaned off -> removes record) to 100 (heavily caked/drenched)."
     )
     biohazard_level: str = Field(
+        default="Harmless",
         description="'Harmless', 'Odorous/Social_Penalty', 'Flammable', 'Biohazard/Pathogenic', or 'Toxic/Corrosive'."
     )
     effects_and_risks: str = Field(
+        default="",
         description="Consequences if left unwashed (e.g., 'Foul stench repels NPCs; high risk of bacterial dysentery or wound infection if not washed')."
     )
 
@@ -1015,8 +1025,8 @@ class SkillRecord(BaseModel):
 
 
 class SubconsciousMemoryRecord(BaseModel):
-    memory_tag: str = Field(description="Short identifier for the cross-campaign memory or rewind lesson (max 180 chars).")
-    insight: str = Field(description="What the Subconscious/Narrator learned or remembers about the player or timeline.")
+    memory_tag: str = Field(default="", description="Short identifier for the cross-campaign memory or rewind lesson (max 180 chars).")
+    insight: str = Field(default="", description="What the Subconscious/Narrator learned or remembers about the player or timeline.")
 
 
 class FinancialAccountRecord(BaseModel):
@@ -1460,15 +1470,16 @@ class NPCActionOutcome(BaseModel):
 
 
 class ScheduledWorldEventSeed(BaseModel):
-    event_name: str = Field(description="Short evocative title of the random world event.")
+    event_name: str = Field(default="Ambient World Shift", description="Short evocative title of the random world event.")
     duration_type: str = Field(
+        default="One-Off",
         description="MUST be one of: 'One-Off' (e.g. crash, building collapse, earthquake, random item spawn), 'Short-Term' (e.g. storm, holiday, market crash, swarm of elephants), or 'Long-Term' (e.g. inquisition, troop invasion, abnormal weather, crop bounty/bad harvest)."
     )
-    trigger_time_24h: str = Field(description="24-hour clock time today when this event's timer triggers (e.g., '11:30', '16:45', '21:00').")
-    affected_locations: str = Field(description="Comma-separated locations or sectors affected (or 'Global'). Used for causality analysis.")
-    affected_entities: str = Field(description="Comma-separated NPCs, factions, or items affected (or 'None'). Used for causality analysis.")
-    preconditions: str = Field(description="World conditions required for this event to make sense when its timer triggers.")
-    description_and_consequences: str = Field(description="What happens if triggered and how it impacts the world/entities.")
+    trigger_time_24h: str = Field(default="12:00", description="24-hour clock time today when this event's timer triggers (e.g., '11:30', '16:45', '21:00').")
+    affected_locations: str = Field(default="Global", description="Comma-separated locations or sectors affected (or 'Global'). Used for causality analysis.")
+    affected_entities: str = Field(default="None", description="Comma-separated NPCs, factions, or items affected (or 'None'). Used for causality analysis.")
+    preconditions: str = Field(default="None", description="World conditions required for this event to make sense when its timer triggers.")
+    description_and_consequences: str = Field(default="", description="What happens if triggered and how it impacts the world/entities.")
     remaining_duration_hours: float = Field(
         default=0.0,
         description="0.0 for One-Off events; 6.0 to 72.0 for Short-Term events; 168.0+ for Long-Term events."
@@ -2053,16 +2064,248 @@ def strip_leaked_json(text: str) -> str:
     return result
 
 
+_BIO_STATE_METRIC_ALIASES: Dict[str, str] = {
+    "energy": "energy",
+    "stamina": "energy",
+    "hunger": "hunger",
+    "thirst": "thirst",
+    "warmth": "warmth",
+    "social": "social",
+    "bladder": "bladder",
+    "urine": "bladder",
+    "bathroom": "bathroom",
+    "solids": "solids",
+    "bowels": "solids",
+    "bowel": "solids",
+    "libido": "libido",
+    "filth": "filth",
+    "grime": "filth",
+    "willpower": "willpower",
+    "sleep_debt": "sleep_debt",
+    "sleepdebt": "sleep_debt",
+    "fatigue": "sleep_debt",
+    "pain": "pain",
+    "adrenaline": "adrenaline",
+    "calories": "calories_kcal",
+    "calories_kcal": "calories_kcal",
+}
+
+
+def parse_unambiguous_bio_state_change_token(raw_entry: str) -> Optional[Dict[str, Any]]:
+    """
+    Session #44 Unambiguous Biological State-Change Parser (`SET` vs `DELTA` / `[-]` / `[+]`):
+    Disambiguates inline state-change tokens so relative adjustments like `"[-] energy: 1"`
+    or `"[+] hunger: 2"` or `"delta_energy=-1"` are always parsed as relative `DELTA` operations
+    (`delta = -1` / `+2`) rather than clobbering the absolute meter to `1` or `2`.
+    Returns:
+      `{"metric": canonical_metric, "op": "DELTA" | "SET", "value": int, "raw": str}` or `None`.
+    """
+    s = str(raw_entry or "").strip()
+    if not s:
+        return None
+
+    # Detect leading `[+]`, `[-]`, `[~]`, `SET`, `DELTA` markers
+    prefix_op = ""
+    m_pref = re.match(r"^\s*(?:\[([+\-~*])\]|\b(SET|DELTA)\b)\s*(?:BIO(?:_NEEDS)?\s*:\s*)?(.*)$", s, flags=re.IGNORECASE)
+    remainder = s
+    if m_pref:
+        sym = (m_pref.group(1) or "").strip()
+        word_op = (m_pref.group(2) or "").strip().upper()
+        remainder = (m_pref.group(3) or "").strip()
+        if sym == "-":
+            prefix_op = "DELTA_SUB"
+        elif sym == "+":
+            prefix_op = "DELTA_ADD"
+        elif word_op == "DELTA":
+            prefix_op = "DELTA_SIGNED"
+        elif sym == "~" or word_op == "SET":
+            prefix_op = "SET"
+
+    # Also strip optional module label like `BIO:` or `BIO_NEEDS:`
+    remainder = re.sub(r"^(?:BIO(?:_NEEDS)?|HUD|NEEDS|METERS?)\s*:\s*", "", remainder, flags=re.IGNORECASE).strip()
+
+    # Check transition arrow syntax: `energy: 98 -> 97` or `energy 98 -> 97`
+    m_arrow = re.match(
+        r"^([a-zA-Z_ ]+?)\s*[:=]?\s*(\d+)\s*(?:->|=>)\s*(\d+)\b",
+        remainder,
+        flags=re.IGNORECASE,
+    )
+    if m_arrow:
+        raw_k = m_arrow.group(1).strip().lower().replace(" ", "_")
+        if raw_k.startswith("delta_"):
+            raw_k = raw_k[len("delta_"):]
+        metric = _BIO_STATE_METRIC_ALIASES.get(raw_k)
+        if metric:
+            return {
+                "metric": metric,
+                "op": "SET",
+                "value": _safe_int(m_arrow.group(3), 0),
+                "previous_value": _safe_int(m_arrow.group(2), 0),
+                "raw": s,
+            }
+
+    # Check `key = val` or `key: val` or `key += val` or `key -= val`
+    m_kv = re.match(
+        r"^([+\-]?\s*[a-zA-Z_ ]+?)\s*(\+=|\-=|=|:)\s*([+\-]?\d+(?:\.\d+)?)\b",
+        remainder,
+        flags=re.IGNORECASE,
+    )
+    if not m_kv:
+        return None
+
+    k_part = m_kv.group(1).strip()
+    op_sep = m_kv.group(2).strip()
+    v_part = m_kv.group(3).strip()
+
+    key_sign = ""
+    if k_part.startswith("-"):
+        key_sign = "-"
+        k_part = k_part.lstrip("-").strip()
+    elif k_part.startswith("+"):
+        key_sign = "+"
+        k_part = k_part.lstrip("+").strip()
+
+    k_clean = k_part.lower().replace(" ", "_")
+    is_explicit_delta_key = False
+    if k_clean.startswith("delta_"):
+        is_explicit_delta_key = True
+        k_clean = k_clean[len("delta_"):]
+
+    metric = _BIO_STATE_METRIC_ALIASES.get(k_clean)
+    if not metric:
+        return None
+
+    num_val = _safe_int(float(v_part), 0)
+    val_has_sign = v_part.startswith("+") or v_part.startswith("-")
+
+    if op_sep == "-=" or prefix_op == "DELTA_SUB" or key_sign == "-":
+        return {
+            "metric": metric,
+            "op": "DELTA",
+            "value": -abs(num_val),
+            "raw": s,
+        }
+    if op_sep == "+=" or prefix_op == "DELTA_ADD" or key_sign == "+":
+        return {
+            "metric": metric,
+            "op": "DELTA",
+            "value": abs(num_val),
+            "raw": s,
+        }
+    if is_explicit_delta_key or prefix_op == "DELTA_SIGNED" or val_has_sign:
+        return {
+            "metric": metric,
+            "op": "DELTA",
+            "value": num_val,
+            "raw": s,
+        }
+    return {
+        "metric": metric,
+        "op": "SET",
+        "value": num_val,
+        "raw": s,
+    }
+
+
+def _extract_balanced_tag_blocks(text: str, tag_names: Sequence[str]) -> List[str]:
+    """
+    Extracts `[TAG: ...]` inner payloads while tracking nested `[` / `]` bracket depth so
+    embedded relative tokens like `[-] energy: 6`, `[+] hunger: 2`, or `[~] ATLAS: ...`
+    never prematurely terminate `[HUD_SYNC: ...]` or `[STATE_DELTA: ...]`.
+    """
+    if not text or not tag_names:
+        return []
+    alt = "|".join(re.escape(t) for t in tag_names if t)
+    if not alt:
+        return []
+    header_rx = re.compile(rf"\[(?:{alt})\s*:\s*", flags=re.IGNORECASE)
+    results: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = header_rx.search(text, pos)
+        if not m:
+            break
+        content_start = m.end()
+        depth = 1
+        idx = content_start
+        while idx < n and depth > 0:
+            ch = text[idx]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            idx += 1
+        results.append(text[content_start:idx].strip())
+        pos = idx + 1 if idx < n else n
+    return results
+
+
+def _strip_balanced_tag_blocks(text: str, tag_names: Sequence[str]) -> str:
+    """
+    Removes `[TAG: ...]` blocks from `text` while tracking nested `[` / `]` bracket depth
+    so trailing tokens after `[-]` / `[+]` never leak into spoken TTS or prose bio-anchors.
+    """
+    if not text or not tag_names:
+        return text or ""
+    alt = "|".join(re.escape(t) for t in tag_names if t)
+    if not alt:
+        return text
+    header_rx = re.compile(rf"\[(?:{alt})\s*:\s*", flags=re.IGNORECASE)
+    out_chunks: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = header_rx.search(text, pos)
+        if not m:
+            out_chunks.append(text[pos:])
+            break
+        out_chunks.append(text[pos:m.start()])
+        idx = m.end()
+        depth = 1
+        while idx < n and depth > 0:
+            ch = text[idx]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    idx += 1
+                    break
+            idx += 1
+        while idx < n and text[idx] in (" ", "\t"):
+            idx += 1
+        pos = idx
+    return "".join(out_chunks)
+
+
 def extract_inline_state_delta(text: str) -> List[str]:
-    """Extracts any [STATE_DELTA: ...] blocks emitted by the narrative turn as a list of diff strings."""
+    """
+    Extracts any `[STATE_DELTA: ...]` blocks emitted by the narrative turn as a list of diff strings,
+    normalizing ambiguous relative biological tokens like `"[-] energy: 1"` into explicit `DELTA`
+    instructions so the State-Sync LLM subtracts 1 from `energy` rather than setting `energy = 1`.
+    """
     if not text:
         return []
-    matches = re.findall(r"\[STATE_DELTA:\s*([^\]]+)\]", text, flags=re.IGNORECASE | re.DOTALL)
+    matches = _extract_balanced_tag_blocks(text, ("STATE_DELTA",))
     deltas: List[str] = []
     for raw_block in matches:
         for part in re.split(r"[|\n;]+", raw_block):
             clean_p = part.strip()
-            if clean_p:
+            if not clean_p:
+                continue
+            parsed_bio = parse_unambiguous_bio_state_change_token(clean_p)
+            if parsed_bio and parsed_bio.get("op") == "DELTA":
+                m_name = parsed_bio["metric"]
+                d_val = int(parsed_bio["value"])
+                sign_str = f"+{d_val}" if d_val >= 0 else str(d_val)
+                verb_str = f"add {abs(d_val)} to" if d_val >= 0 else f"subtract {abs(d_val)} from"
+                deltas.append(
+                    f"[DELTA] bio_needs.delta_{m_name}={sign_str} (RELATIVE ADJUSTMENT: {verb_str} current {m_name}; DO NOT set {m_name}={abs(d_val)}!)"
+                )
+            else:
                 deltas.append(clean_p)
     return deltas
 
@@ -2819,11 +3062,210 @@ def _normalize_location_token_for_match(loc_str: str) -> str:
     return s.strip(" .,-—/()")
 
 
+_normalize_location_match_key = _normalize_location_token_for_match
+
+
+LOCATION_INSTANCE_QUALIFIER_TOKENS = frozenset({
+    "new",
+    "old",
+    "original",
+    "former",
+    "previous",
+    "prior",
+    "ancient",
+    "second",
+    "secondary",
+    "first",
+    "primary",
+    "upper",
+    "lower",
+    "inner",
+    "outer",
+    "north",
+    "south",
+    "east",
+    "west",
+    "rebuilt",
+    "newly",
+    "fresh",
+    "temporary",
+    "makeshift",
+    "permanent",
+    "restored",
+    "expanded",
+    "third",
+    "tertiary",
+    "auxiliary",
+    "annex",
+    "wing",
+    "alpha",
+    "beta",
+    "gamma",
+    "delta",
+})
+
+
+def extract_location_possessive_owner(loc_str: str) -> str:
+    """
+    Dynamically extracts a possessive owner stem (`<Owner>'s <Room>`) from any location string
+    so rooms belonging to different characters (e.g. `"Kael's Quarters"` vs `"Lyra's Quarters"`)
+    never alias or co-locate onto one another.
+    """
+    m = re.search(r"\b([a-z][a-z0-9_-]{1,30})['’`]s\s+[a-z]", str(loc_str or "").strip(), flags=re.IGNORECASE)
+    if not m:
+        return ""
+    owner = m.group(1).lower()
+    if owner in {"player", "protagonist", "someone", "anyone", "nobody", "everyone", "ship", "station", "crew"}:
+        return ""
+    return owner
+
+
+def extract_location_instance_qualifiers(loc_str: str) -> Set[str]:
+    """
+    Dynamic Location Instance Disambiguator:
+    Extracts instance-distinguishing qualifiers (`new`, `old`, `original`, `second`, `upper`, `lower`,
+    `annex`, `wing`, `alpha`, `beta`, etc. plus numeric/Roman room indices like `#2`, `mk2`, `ii`)
+    so newly constructed or numbered rooms never collapse into older instances sharing a base noun.
+    """
+    norm = re.sub(r"['’`]", "", str(loc_str or "").strip().lower())
+    if not norm:
+        return set()
+    words = set(re.findall(r"[a-z0-9]+", norm))
+    quals = {w for w in words if w in LOCATION_INSTANCE_QUALIFIER_TOKENS}
+    for m_num in re.finditer(r"(?:#\s*(\d+)|\b(?:instance|room|bay|suite|dome|lab|deck|mk|mark)\s*(\d+)\b|\b(ii|iii|iv)\b)", norm):
+        tok = m_num.group(1) or m_num.group(2) or m_num.group(3)
+        if tok:
+            quals.add(f"idx_{tok}")
+    return quals
+
+
+def locations_have_conflicting_instance_qualifiers(loc_a: str, loc_b: str) -> bool:
+    """
+    Returns True when two location names carry conflicting instance qualifiers (`new` vs unqualified/old,
+    `#2` vs `#1`, `upper` vs `lower`, `annex`, etc.) or belong to different possessive owners.
+    """
+    owner_a = extract_location_possessive_owner(loc_a)
+    owner_b = extract_location_possessive_owner(loc_b)
+    if owner_a and owner_b and owner_a != owner_b:
+        return True
+    qa = extract_location_instance_qualifiers(loc_a)
+    qb = extract_location_instance_qualifiers(loc_b)
+    if not qa and not qb:
+        return False
+    idx_a = {x for x in qa if x.startswith("idx_")}
+    idx_b = {x for x in qb if x.startswith("idx_")}
+    if idx_a != idx_b and (idx_a or idx_b):
+        return True
+    if qa != qb:
+        return True
+    return False
+
+
+def format_dynamic_location_display_name(raw_loc: str) -> str:
+    """
+    Formats a dynamic location phrase into clean canonical title case while preserving possessive
+    apostrophes (`'s`), room numbers (`#2`), and hyphenated suffixes.
+    """
+    cleaned = re.sub(r"\s+", " ", str(raw_loc or "").strip(" .,!?;:\"'`()[]{}"))
+    if not cleaned:
+        return ""
+    small_words = {"of", "the", "and", "in", "on", "at", "to", "for", "by", "from"}
+    tokens = cleaned.split(" ")
+    out_tokens: List[str] = []
+    for idx, tok in enumerate(tokens):
+        m_poss = re.match(r"^([A-Za-z0-9_-]+)(['’`]s)$", tok, flags=re.IGNORECASE)
+        if m_poss:
+            stem = m_poss.group(1)
+            out_tokens.append(f"{stem[:1].upper()}{stem[1:] if stem[1:].isupper() else stem[1:].lower()}'s")
+            continue
+        low_tok = tok.lower()
+        if idx > 0 and low_tok in small_words:
+            out_tokens.append(low_tok)
+        elif tok.isupper() and len(tok) <= 5:
+            out_tokens.append(tok)
+        elif tok.startswith("#"):
+            out_tokens.append(tok.upper())
+        else:
+            out_tokens.append(tok[:1].upper() + (tok[1:] if any(ch.isupper() for ch in tok[1:]) else tok[1:].lower()))
+    return " ".join(out_tokens)
+
+
+def _compute_hashed_3d_coordinates(seed_text: str, probe: int = 0) -> Tuple[float, float, float]:
+    key = f"{seed_text}#{probe}" if probe > 0 else seed_text
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    slot = (int(digest[0:6], 16) % 360) + 1 + (probe * 13)
+    angle = slot * 2.399963229728653
+    radius = 14.0 + ((int(digest[6:10], 16) + probe * 7) % 19) * 4.5
+    hx = round(math.cos(angle) * radius, 1)
+    hy = round(math.sin(angle) * radius, 1)
+    hz = float(((int(digest[10:14], 16) + probe * 3) % 17) - 8)
+    if abs(hx) < 0.5 and abs(hy) < 0.5:
+        hx = 16.5
+    return (hx, hy, hz)
+
+
+def resolve_non_overlapping_location_coordinates(
+    location_name: str,
+    raw_x: float = 0.0,
+    raw_y: float = 0.0,
+    raw_z: float = 0.0,
+    existing_locations: Optional[List[Dict[str, Any]]] = None,
+    is_origin_hub: bool = False,
+) -> Tuple[float, float, float]:
+    """
+    Dynamic Non-Overlapping Spatial Coordinate Allocator:
+    Assigns deterministic SHA-256 golden-angle 3D coordinates to any dynamically generated location
+    whose coordinates default to `(0.0, 0.0, 0.0)` (or collide with an already-registered distinct room
+    in `existing_locations`), stepping deterministically until guaranteed collision-free.
+    """
+    rx = float(raw_x or 0.0)
+    ry = float(raw_y or 0.0)
+    rz = float(raw_z or 0.0)
+    nm_clean = re.sub(r"\s+", " ", re.sub(r"['’`]", "'", str(location_name or "").strip().lower()))
+    if not nm_clean:
+        return (round(rx, 2), round(ry, 2), round(rz, 2))
+    if is_origin_hub:
+        return (0.0, 0.0, 0.0)
+
+    occupied_other_coords: List[Tuple[float, float, float]] = []
+    for other in (existing_locations or []):
+        if not isinstance(other, dict):
+            continue
+        other_nm = str(other.get("name") or other.get("location_name") or "").strip()
+        if not other_nm:
+            continue
+        other_low = re.sub(r"\s+", " ", re.sub(r"['’`]", "'", other_nm.lower()))
+        if other_low == nm_clean:
+            continue
+        ox = float(other.get("coord_x") or 0.0)
+        oy = float(other.get("coord_y") or 0.0)
+        oz = float(other.get("coord_z") or 0.0)
+        if ox == 0.0 and oy == 0.0 and oz == 0.0:
+            continue
+        occupied_other_coords.append((ox, oy, oz))
+
+    def _collides(cx: float, cy: float, cz: float) -> bool:
+        for ox, oy, oz in occupied_other_coords:
+            if math.sqrt((cx - ox) ** 2 + (cy - oy) ** 2 + (cz - oz) ** 2) < 1.5:
+                return True
+        return False
+
+    if (rx != 0.0 or ry != 0.0 or rz != 0.0) and not _collides(rx, ry, rz):
+        return (round(rx, 2), round(ry, 2), round(rz, 2))
+
+    for probe in range(64):
+        cand_x, cand_y, cand_z = _compute_hashed_3d_coordinates(nm_clean, probe)
+        if not _collides(cand_x, cand_y, cand_z):
+            return (cand_x, cand_y, cand_z)
+    return _compute_hashed_3d_coordinates(nm_clean, 65)
+
+
 def locations_are_colocated(npc_loc: str, pc_loc: str) -> bool:
     """
     Determines whether an NPC's stored location and the Player Character's current location
     refer to the same room/area, including hierarchical sub-location formatting such as
-    'The Rusty Anchor Tavern' vs 'Rusty Anchor Tavern - Main Floor' or 'Bridge (Command Deck)' vs 'Bridge'.
+    'The Rusty Anchor Tavern' vs 'Rusty Anchor Tavern - Main Floor' or 'Bridge (Command Deck)' vs 'Bridge',
+    while strictly separating distinct instances like `"Vespera's New Sanctuary"` vs `"Vespera's Sanctuary"`.
     """
     n_norm = _normalize_location_token_for_match(npc_loc)
     p_norm = _normalize_location_token_for_match(pc_loc)
@@ -2833,6 +3275,8 @@ def locations_are_colocated(npc_loc: str, pc_loc: str) -> bool:
         return False
     if n_norm == p_norm:
         return True
+    if locations_have_conflicting_instance_qualifiers(n_norm, p_norm):
+        return False
 
     # Split hierarchical segments on ' - ', ' — ', ' / ', ':', ' (', ')'
     n_parts = [_normalize_location_token_for_match(x) for x in re.split(r"\s*[-—/:()]\s*", n_norm) if _normalize_location_token_for_match(x)]
@@ -3299,6 +3743,10 @@ def determine_subjective_hygiene_word(
 
     if tier == "fastidious" and dom_cov >= 60:
         return "ICK!"
+    if any(w in dom_name for w in ("sulphur", "sulfur", "brimstone")):
+        return "sulphurous" if tier != "fastidious" else "ICK!"
+    if any(w in dom_name for w in ("copper", "cupric", "verdigris", "metallic")):
+        return "metallic"
     if any(w in dom_name for w in ("mud", "mire", "silt")):
         return "muddy"
     if any(w in dom_name for w in ("dust", "ash", "soot", "powder")):
@@ -3307,11 +3755,60 @@ def determine_subjective_hygiene_word(
         return "wet"
     if any(w in dom_name for w in ("sticky", "sap", "syrup", "honey", "slime", "resin")):
         return "sticky"
-    if any(w in dom_name for w in ("oil", "grease", "lubricant", "tar")):
+    if any(w in dom_name for w in ("oil", "grease", "sebum", "lubricant", "tar")):
         return "oily"
+    if any(w in dom_name for w in ("dead skin", "sloughed")):
+        return "clammy" if tier == "fastidious" else "stale"
     if any(w in dom_name for w in ("sweat", "perspir")):
         return "sweaty" if tier == "fastidious" else "dirty"
     return "dirty"
+
+
+ENCLOSED_SUIT_WORN_REGEX = re.compile(
+    r"\b(?:enclosed\s+suit|sealed\s+suit|eva\s+suit|enviro[\-\s]?suit|hazmat\s+suit|pressure\s+suit|"
+    r"space\s*suit|void\s+suit|vac[\-\s]?suit|exosuit|bio[\-\s]?suit|hermetic(?:ally)?\s+sealed\s+(?:suit|armor))\b",
+    re.IGNORECASE,
+)
+
+SULPHUROUS_IMMERSION_OR_VAPOR_REGEX = re.compile(
+    r"\b(?:"
+    r"(?:immers(?:ed|ing|ion)|submerg(?:ed|ing)|wad(?:ed|ing)|soaked|drenched|splashed|steeped|bathed|covered|coated|dripping)\b[^.!?\n]{0,80}\b(?:sulphur(?:ous|ic)?|sulfur(?:ous|ic)?|brimstone)|"
+    r"(?:sulphur(?:ous|ic)?|sulfur(?:ous|ic)?|brimstone)\s+(?:liquid(?:s)?|pool(?:s)?|fluid(?:s)?|water(?:s)?|bath|mire|sludge|vapor(?:s)?|fumes?|mist|condensate|spring(?:s)?)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+COPPER_ATMOSPHERE_OR_AEROSOL_REGEX = re.compile(
+    r"\b(?:"
+    r"(?:atmosphere(?:s)?|air|mist|haze|fog|vapor(?:s)?|plume(?:s)?|fumes?|aerosol(?:s)?|dust|wind)\b[^.!?\n]{0,65}\b(?:tinged\s+with\s+copper|copper[\-\s]?tinged|coppery|cupric|metallic\s+copper)|"
+    r"(?:tinged\s+with\s+copper|copper[\-\s]?tinged|cupric|coppery)\s+(?:atmosphere(?:s)?|air|mist|haze|vapor(?:s)?|fumes?|aerosol(?:s)?|taste|scent|sheen)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_wearing_enclosed_suit(turn_text: str = "", items_or_equipment: Optional[List[Dict[str, Any]]] = None) -> bool:
+    """
+    Session #47 Enclosed-Suit Detector:
+    Detects whether the character is wearing an enclosed/sealed suit (EVA, hazmat, pressure, enviro-suit)
+    from active turn text or carried/equipped inventory rows. Even a completely enclosed suit traps body
+    heat and moisture inside its lining, accelerating endogenous sweat, skin grease (sebum), and sloughed
+    dead-skin buildup on the wearer's skin and inner suit lining while exterior suit surfaces collect
+    environmental residues (such as sulphurous liquids and copper-tinged atmospheric particulates).
+    """
+    if turn_text and ENCLOSED_SUIT_WORN_REGEX.search(turn_text):
+        if not re.search(r"\b(?:removed|doffed|took\s+off|stripped\s+off)\s+(?:the\s+|my\s+|his\s+|her\s+)?(?:\w+\s+)?suit\b", turn_text, re.IGNORECASE):
+            return True
+    for it in (items_or_equipment or []):
+        if not isinstance(it, dict):
+            continue
+        nm = str(it.get("name") or it.get("device_name") or "").strip()
+        desc = str(it.get("description") or it.get("status") or "").strip()
+        scope = str(it.get("container_scope") or it.get("holder_or_location") or "").lower()
+        if ENCLOSED_SUIT_WORN_REGEX.search(f"{nm} {desc}"):
+            if any(k in f"{scope} {desc.lower()}" for k in ("carried_on_person", "worn", "equipped", "sealed", "active", "mortimer", "player")):
+                return True
+    return False
 
 
 def extract_deterministic_turn_contaminants(
@@ -3319,10 +3816,18 @@ def extract_deterministic_turn_contaminants(
     existing_contaminants: List[Dict[str, Any]],
     warmth: int = 15,
     extra_spawned_contaminants: Optional[List[Dict[str, Any]]] = None,
+    elapsed_hours: float = 0.0,
+    endogenous_accumulated_hours: float = 0.0,
+    enclosed_suit_worn: bool = False,
 ) -> Tuple[List[Dict[str, Any]], bool, bool]:
     """
-    Deterministically updates surface contaminants from the turn transcript, environmental conditions,
-    bathing/washing actions, and any >100 need involuntary accidents.
+    Deterministically updates surface contaminants from:
+      1. Turn transcript environmental immersion & atmospheric exposure (including sulphurous liquids
+         and atmospheres tinged with copper — coating outer suit/clothing or bare skin).
+      2. Natural endogenous human skin buildup (`Sweat & Perspiration`, `Sebum & Skin Grease`, and
+         `Sloughed Dead Skin Cells`) over elapsed time/exertion — forming even inside a completely
+         enclosed suit (`Skin & Inner Suit Lining`, accelerated by trapped heat/humidity).
+      3. Bathing/washing actions and >100 need involuntary accidents.
     Returns `(updated_contaminants_list, bathed_this_turn, contam_changed)`.
     """
     txt = turn_text or ""
@@ -3339,12 +3844,14 @@ def extract_deterministic_turn_contaminants(
             if c_nm and cov > 0 and c_nm.lower() not in ("none", "clean", "washed"):
                 by_key[(t_sf.lower(), c_nm.lower())] = dict(c)
 
-    def _upsert_contam(surface: str, t_type: str, name: str, cov_add: int, hazard: str, risks: str):
+    def _upsert_contam(surface: str, t_type: str, name: str, cov_add: int, hazard: str, risks: str, min_floor: int = 8):
         nonlocal changed
+        if cov_add <= 0:
+            return
         changed = True
         k = (surface.lower(), name.lower())
         if k in by_key:
-            by_key[k]["coverage_level"] = min(100, _safe_int(by_key[k].get("coverage_level"), 20) + cov_add)
+            by_key[k]["coverage_level"] = min(100, _safe_int(by_key[k].get("coverage_level"), min_floor) + cov_add)
             by_key[k]["biohazard_level"] = hazard
             by_key[k]["effects_and_risks"] = risks
         else:
@@ -3352,68 +3859,166 @@ def extract_deterministic_turn_contaminants(
                 "target_surface": surface,
                 "target_type": t_type,
                 "contaminant_name": name,
-                "coverage_level": min(100, max(15, cov_add)),
+                "coverage_level": min(100, max(min_floor, cov_add)),
                 "biohazard_level": hazard,
                 "effects_and_risks": risks,
             }
 
-    # Check pattern rules in turn text (only add new environmental contaminants if the turn didn't end with a full bath,
-    # or if an accident happened)
+    suit_active = bool(enclosed_suit_worn or is_wearing_enclosed_suit(txt))
+    outer_env_surface = "Outer Suit Shell, Seals & Visor" if suit_active else "Skin, Hair & Outer Clothing"
+    outer_env_type = "Equipment" if suit_active else "Clothing"
+    inner_skin_surface = "Skin & Inner Suit Lining" if suit_active else "Skin & Underclothes"
+
     if not bathed:
+        # 1. Environmental & Hazardous Liquid / Atmospheric Contaminants
+        if SULPHUROUS_IMMERSION_OR_VAPOR_REGEX.search(txt):
+            _upsert_contam(
+                outer_env_surface,
+                outer_env_type,
+                "Sulphurous Liquid Residue",
+                55 if re.search(r"\b(?:immers(?:ed|ing|ion)|submerg(?:ed|ing)|waded|soaked|drenched)\b", txt_low) else 32,
+                "Chemical_Irritant_&_Acrid_Sulfur_Odor",
+                (
+                    "Yellowish acidic sulfur salts and pungent hydrogen-sulfide residue clinging to "
+                    + ("suit exterior, seals, and joints; corrodes gaskets and off-gasses when unsealing." if suit_active else "skin and fabric; stings eyes/mucosa and exudes an acrid brimstone odor.")
+                ),
+                min_floor=25,
+            )
+            if not suit_active:
+                _upsert_contam(
+                    "Exposed Skin & Pores",
+                    "Body_Part",
+                    "Sulphurous Film",
+                    35,
+                    "Chemical_Skin_Irritant",
+                    "Acrid sulfur film absorbed into skin pores and hair; causes dermal irritation and persistent sulfurous smell until scrubbed with soap.",
+                    min_floor=20,
+                )
+
+        if COPPER_ATMOSPHERE_OR_AEROSOL_REGEX.search(txt):
+            _upsert_contam(
+                outer_env_surface,
+                outer_env_type,
+                "Cupric Atmospheric Particulates",
+                28,
+                "Metallic_Particulate_&_Oxide_Film",
+                (
+                    "Fine copper-tinged metallic aerosol and verdigris dust deposited across "
+                    + ("visor optics, suit seams, and breather housing." if suit_active else "exposed skin, lips, hair, and outer garments; leaves a sharp coppery tang and greenish-bronze residue.")
+                ),
+                min_floor=18,
+            )
+
         if re.search(r"\b(?:sewage|sewer\s+(?:water|sludge|filth)|cesspool|latrine\s+pit|septic\s+waste|raw\s+waste|fetid\s+sludge)\b", txt_low):
             _upsert_contam(
                 "Lower Body & Clothing", "Clothing", "Raw Sewage", 65,
                 "Severe_Pathogen_&_Septic_Hazard",
                 "High risk of septic wound infection in any open cuts, severe gastrointestinal pathogen hazard, overpowering stench.",
+                min_floor=15,
             )
         if re.search(r"\b(?:covered\s+in\s+blood|blood\s+splatter(?:ed)?|drenched\s+in\s+blood|arterial\s+spray|gore\s+splatter|bleeding\s+heavily|bloodied)\b", txt_low):
             _upsert_contam(
                 "Skin & Clothing", "Body_Part", "Blood", 45,
                 "Biohazard_Bloodborne",
                 "Coagulating blood on skin and fabric; metallic odor, attracts predators/flies, infection risk on open wounds.",
+                min_floor=15,
             )
         if re.search(r"\b(?:mud|muddy|trudged\s+through\s+mire|swamp\s+muck|marsh\s+mud|splattered\s+with\s+mud|crawled\s+through\s+dirt)\b", txt_low):
             _upsert_contam(
                 "Boots, Legs & Clothes", "Clothing", "Mud", 40,
                 "Minor_Soil_Bacteria",
                 "Caked mud and damp soil bacteria; can infect untreated open wounds on lower limbs.",
+                min_floor=15,
             )
         if re.search(r"\b(?:dust(?:y)?|coal\s+dust|thick\s+soot|ash\s+and\s+dust|grime|rubble\s+dust|covered\s+in\s+dust)\b", txt_low):
             _upsert_contam(
                 "Clothes, Hair & Skin", "Body_Part", "Dust & Grime", 35,
                 "Low_Particulate",
                 "Dry particulate dust and soot clinging to skin, hair, and clothing.",
+                min_floor=15,
             )
         if re.search(r"\b(?:drenched\s+in\s+sweat|pouring\s+sweat|sweat[-\s]+soaked|beads\s+of\s+sweat|perspiring\s+heavily)\b", txt_low) or warmth >= 65:
             _upsert_contam(
-                "Skin & Underclothes", "Body_Part", "Sweat", 30,
-                "Mild_Odor",
-                "Damp perspiration and salt residue on skin and underlayers.",
+                inner_skin_surface, "Body_Part", "Sweat & Perspiration", 28,
+                "Mild_Odor_&_Salt_Chafing",
+                "Damp perspiration and salt residue trapped against skin and inner layers.",
+                min_floor=15,
             )
         if re.search(r"\b(?:soaked\s+to\s+the\s+bone|drenched\s+by\s+(?:the\s+)?rain|waded\s+through\s+water|dripping\s+wet|splashed\s+with\s+water|downpour\s+soaked)\b", txt_low):
             _upsert_contam(
                 "Hair, Skin & Clothing", "Clothing", "Water & Dampness", 50,
                 "Harmless_Dampness",
                 "Wet clothing and damp skin; increases chill in cold weather.",
+                min_floor=15,
             )
         if re.search(r"\b(?:motor\s+oil|engine\s+grease|greasy\s+sludge|hydraulic\s+fluid|smeared\s+with\s+(?:oil|grease)|oily\s+residue)\b", txt_low):
             _upsert_contam(
                 "Hands & Work Clothes", "Body_Part", "Oil & Grease", 40,
                 "Chemical_Residue",
                 "Slick hydrocarbon grease clinging to hands and fabric; requires soap or solvent to remove.",
+                min_floor=15,
             )
         if re.search(r"\b(?:sticky\s+(?:sap|syrup|residue|slime|honey|resin|ichor)|coated\s+in\s+slime|spilled\s+syrup)\b", txt_low):
             _upsert_contam(
                 "Hands & Skin", "Body_Part", "Sticky Residue", 35,
                 "Sticky_Irritant",
                 "Tacky residue making grip uncomfortable and attracting dust.",
+                min_floor=15,
             )
         if re.search(r"\b(?:vomited|threw\s+up|spilled\s+bile|retched\s+onto)\b", txt_low):
             _upsert_contam(
                 "Chest & Mouth", "Clothing", "Vomit & Bile", 50,
                 "Moderate_Biohazard_&_Acid_Odor",
                 "Sour gastric residue on clothing; strong odor and social penalty.",
+                min_floor=15,
             )
+
+        # 2. Natural Endogenous Bodily Contaminants (Sweat, Sebum/Skin Grease, Sloughed Dead Skin)
+        #    Forms continuously over elapsed waking/sleeping hours even inside a completely enclosed suit!
+        eff_endo_hrs = max(float(elapsed_hours or 0.0), float(endogenous_accumulated_hours or 0.0))
+        exertion_boost = 1.45 if re.search(r"\b(?:sprint(?:ed|ing)?|ran|climb(?:ed|ing)|fight(?:ing)?|combat|hauling|carrying|exert(?:ed|ing|ion))\b", txt_low) else 1.0
+        suit_microclimate_mult = 1.40 if suit_active else 1.0
+        effective_grime_hours = eff_endo_hrs * exertion_boost * suit_microclimate_mult
+        if effective_grime_hours >= 0.45:
+            sweat_inc = max(3, min(25, int(round(effective_grime_hours * 4.5))))
+            sebum_inc = max(2, min(20, int(round(effective_grime_hours * 3.2))))
+            dead_skin_inc = max(2, min(16, int(round(effective_grime_hours * 2.4))))
+            _upsert_contam(
+                inner_skin_surface,
+                "Body_Part",
+                "Sweat & Perspiration",
+                sweat_inc,
+                "Mild_Odor_&_Salt_Residue",
+                (
+                    "Enclosed-suit microclimate perspiration trapped against skin and inner suit lining; causes clamminess and salt chafing."
+                    if suit_active
+                    else "Natural perspiration and dried salt film accumulating on skin and underlayers."
+                ),
+                min_floor=8,
+            )
+            _upsert_contam(
+                "Scalp, Face & Skin Pores" if not suit_active else "Face, Scalp & Inner Suit Collar",
+                "Body_Part",
+                "Sebum & Skin Grease",
+                sebum_inc,
+                "Endogenous_Lipid_Film",
+                "Natural sebaceous skin oils and greasy buildup on skin, hair, and collar contact surfaces.",
+                min_floor=6,
+            )
+            if effective_grime_hours >= 0.90 or any("dead skin" in k[1] for k in by_key):
+                _upsert_contam(
+                    inner_skin_surface,
+                    "Body_Part",
+                    "Sloughed Dead Skin Cells",
+                    dead_skin_inc,
+                    "Endogenous_Epidermal_Detritus",
+                    (
+                        "Shed epidermal skin flakes trapped inside the sealed suit lining, feeding skin flora and stale body odor."
+                        if suit_active
+                        else "Naturally shed dead skin cells accumulating in fabric weave and skin folds until washed."
+                    ),
+                    min_floor=6,
+                )
 
     # Always apply any extra spawned contaminants (e.g., involuntary >100 bladder/solids accidents)
     for ext in (extra_spawned_contaminants or []):
@@ -3424,6 +4029,7 @@ def extract_deterministic_turn_contaminants(
             _safe_int(ext.get("coverage_level"), 75),
             str(ext.get("biohazard_level") or "Moderate_Biohazard"),
             str(ext.get("effects_and_risks") or "Active surface contamination."),
+            min_floor=15,
         )
 
     return list(by_key.values()), bathed, changed
@@ -5137,6 +5743,106 @@ def resolve_effective_thinking_config(
     }
 
 
+_ANTAGONIST_NEGATED_NEUTRALIZATION_RE = re.compile(
+    r"\b(?:not|never|no\s+longer|far\s+from|refuses?\s+to\s+be|failed\s+to\s+keep)\s+"
+    r"(?:deceased|dead|defeated|incapacitated|comatose|unconscious|subdued|captured|imprisoned|"
+    r"restrained|pacified|contained|immobilized|neutralized|disabled|dormant|paralyzed)\b|"
+    r"\b(?:escaped\s+(?:containment|captivity)|broke\s+free|regained\s+consciousness)\b",
+    re.IGNORECASE,
+)
+
+_ANTAGONIST_PERMANENT_ELIMINATION_RE = re.compile(
+    r"\b(?:deceased|dead|slain|killed|recycled|eliminated|destroyed|disintegrated|annihilated|erased|corpse|permanently[\s_-]+disabled)\b",
+    re.IGNORECASE,
+)
+
+_ANTAGONIST_INCAPACITATED_OR_CONTAINED_RE = re.compile(
+    r"\b(?:incapacitated|comatose|unconscious|subdued|captured|imprisoned|incarcerated|restrained|"
+    r"pacified|contained|immobilized|dormant|catatonic|paralyzed|sedated|stasis|cryostasis|helpless|"
+    r"knocked[\s_-]+out|neutralized|disabled|defeated|befriended|allied|redeemed|reformed|truce|inactive)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_antagonist_neutralization_state(
+    status_text: str = "",
+    person_row: Optional[Dict[str, Any]] = None,
+    corpus_text: str = "",
+    antagonist_name: str = "",
+) -> Dict[str, Any]:
+    """
+    Systemic Antagonist Neutralization & Incapacitation Classifier:
+    Evaluates `campaigns.antagonist_status`, optional matching `people` record fields, and optional
+    scoped narrative/milestone text to determine whether the primary antagonist is either:
+      1. Permanently eliminated (`DECEASED`, `DEAD`, `RECYCLED`, `ELIMINATED`, `DESTROYED`, etc.), or
+      2. Non-lethally incapacitated / contained / pacified (`INCAPACITATED`, `COMATOSE`, `UNCONSCIOUS`,
+         `SUBDUED`, `CAPTURED`, `IMPRISONED`, `RESTRAINED`, `PACIFIED`, `CONTAINED`, `IMMOBILIZED`,
+         `DORMANT`, `CATATONIC`, `PARALYZED`, `SEDATED`, `STASIS`, `NEUTRALIZED`, `BEFRIENDED`, etc.).
+    """
+    raw_status = str(status_text or "").strip()
+    cleaned_status = _ANTAGONIST_NEGATED_NEUTRALIZATION_RE.sub(" ", raw_status)
+    perm_match = _ANTAGONIST_PERMANENT_ELIMINATION_RE.search(cleaned_status)
+    incap_match = _ANTAGONIST_INCAPACITATED_OR_CONTAINED_RE.search(cleaned_status)
+
+    person_perm = None
+    person_incap = None
+    if isinstance(person_row, dict):
+        p_blob = " ".join(
+            str(person_row.get(k) or "")
+            for k in ("disposition", "current_activity", "description", "anatomical_impairments_summary", "hibernation_reason")
+        )
+        p_clean = _ANTAGONIST_NEGATED_NEUTRALIZATION_RE.sub(" ", p_blob)
+        person_perm = _ANTAGONIST_PERMANENT_ELIMINATION_RE.search(p_clean)
+        person_incap = _ANTAGONIST_INCAPACITATED_OR_CONTAINED_RE.search(p_clean)
+
+    corpus_perm = None
+    corpus_incap = None
+    if corpus_text and str(corpus_text).strip():
+        antag_tok = re.escape(str(antagonist_name or "").strip()) if str(antagonist_name or "").strip() else ""
+        subj_pat = rf"(?:{antag_tok}|(?:the\s+)?antagonist|(?:the\s+)?rival)" if antag_tok else r"(?:(?:the\s+)?antagonist|(?:the\s+)?rival)"
+        for sent in re.split(r"[.!?\n]+", str(corpus_text)):
+            if not re.search(subj_pat, sent, re.IGNORECASE):
+                continue
+            s_clean = _ANTAGONIST_NEGATED_NEUTRALIZATION_RE.sub(" ", sent)
+            if not corpus_perm:
+                corpus_perm = _ANTAGONIST_PERMANENT_ELIMINATION_RE.search(s_clean)
+            if not corpus_incap:
+                corpus_incap = _ANTAGONIST_INCAPACITATED_OR_CONTAINED_RE.search(s_clean)
+
+    is_perm = bool(perm_match or person_perm or corpus_perm)
+    is_incap = bool((not is_perm) and (incap_match or person_incap or corpus_incap))
+    is_neut = bool(is_perm or is_incap)
+
+    matched_tok = ""
+    for m in (perm_match, person_perm, corpus_perm, incap_match, person_incap, corpus_incap):
+        if m:
+            matched_tok = m.group(0).strip().upper().replace(" ", "_")
+            break
+
+    if is_perm:
+        canon_status = raw_status.upper() if perm_match and len(raw_status) <= 32 else "DECEASED"
+        posture = "DECEASED_OR_NEUTRALIZED"
+        reason = f"Antagonist permanently eliminated ({matched_tok or canon_status}) — Hostilities Terminated"
+    elif is_incap:
+        canon_status = raw_status.upper() if incap_match and len(raw_status) <= 32 else (matched_tok or "INCAPACITATED")
+        posture = "INCAPACITATED_OR_CONTAINED"
+        reason = f"Antagonist non-lethally neutralized ({matched_tok or canon_status}) — Hostilities Suspended"
+    else:
+        canon_status = raw_status or "Active"
+        posture = "ACTIVE"
+        reason = "Antagonist active"
+
+    return {
+        "is_neutralized": is_neut,
+        "is_permanently_eliminated": is_perm,
+        "is_incapacitated": is_incap,
+        "matched_token": matched_tok,
+        "canonical_status": canon_status,
+        "posture_code": posture,
+        "reason": reason,
+    }
+
+
 def compute_antagonist_focus_and_posture(
     focus_score: int,
     priority_label: str = "Moderate",
@@ -5149,33 +5855,28 @@ def compute_antagonist_focus_and_posture(
     trigger_action: str = "",
     antagonist_anger_turns: int = 0,
     antagonist_status: str = "Active",
+    antagonist_person_row: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Determines an antagonist's variable focus on the PC and resultant simulation posture
     based on current priority, competing affairs, recent player visibility, establishment status,
     canonical difficulty tier (`Story`, `Standard`, `Brutal`, `Hardcore`), whether the
     difficulty-gated grace period or Hardcore extended anger (`antagonist_anger_turns`) is active,
-    and whether the antagonist has been defeated/deceased (`antagonist_status`).
+    and whether the antagonist has been eliminated or incapacitated (`antagonist_status` / `antagonist_person_row`).
     """
     canon_diff = normalize_difficulty_level(difficulty)
-    stat_norm = str(antagonist_status or "Active").strip().upper()
-    if stat_norm in (
-        "DECEASED",
-        "DEAD",
-        "DEFEATED",
-        "RECYCLED",
-        "NEUTRALIZED",
-        "ELIMINATED",
-        "DISABLED",
-        "PERMANENTLY_DISABLED",
-        "BEFRIENDED",
-        "INACTIVE",
-    ):
+    neut_info = classify_antagonist_neutralization_state(
+        status_text=antagonist_status,
+        person_row=antagonist_person_row,
+    )
+    if neut_info["is_neutralized"]:
+        stat_norm = neut_info["canonical_status"]
+        prio_prefix = "Terminated" if neut_info["is_permanently_eliminated"] else "Incapacitated"
         return {
             "effective_focus": 0,
-            "priority": f"Terminated ({stat_norm})",
-            "busy_with": busy_with or f"Antagonist is {stat_norm} — Threat Terminated",
-            "recommended_posture": "DECEASED_OR_NEUTRALIZED",
+            "priority": f"{prio_prefix} ({stat_norm})",
+            "busy_with": busy_with or neut_info["reason"],
+            "recommended_posture": neut_info["posture_code"],
             "antagonist_established": bool(antagonist_established),
             "hostilities_active": False,
             "grace_period_active": False,
@@ -5988,6 +6689,187 @@ def update_nutritional_substances_from_text(
     return micro, bio_deltas
 
 
+def tick_physiological_metabolism_excretion_and_nutrition(
+    current_bio: Dict[str, Any],
+    elapsed_hours: float = 0.08,
+    turn_text: str = "",
+    is_sleeping: bool = False,
+    enclosed_suit_worn: bool = False,
+    fractional_ledger: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """
+    Session #47 Continuous Fractional Metabolic, Excretion (`bladder`, `solids`), Hygiene (`filth`),
+    and Dynamic Nutritional (`calories_kcal`, `macro_balance`, `micro_status`) Progression Engine:
+    - Eliminates sub-9-minute (`elapsed_hours < 0.15`) metabolic starvation by accumulating fractional
+      need/calorie/contaminant points across short turns in `fractional_ledger` (`bio_metabolic_fractional_ledger_json`).
+    - Advances `bladder` and `solids` both passively over time AND deterministically from digested food/drink
+      (`ate` -> `+10..16 solids`, `+350..650 kcal`, macro/micro replenishment; `drank` -> `+14..22 bladder`, electrolyte hydration).
+    - Continuously updates `calories_kcal` (~95 kcal/hr waking, ~62 kcal/hr sleeping, ~155 kcal/hr exertion),
+      `macro_balance` (`Protein`, `Carbs`, `Fats`, `Fiber`), and `micro_status` (`Vitamin C`, `B-Complex`, `Iron`, `Electrolytes`).
+    - Accumulates `endogenous_grime_hours` (reset on bathing) so natural sweat, sebum/grease, and dead skin
+      gradually worsen `filth` and spawn endogenous contaminants even inside an enclosed suit.
+    """
+    hrs = max(0.0, min(24.0, float(elapsed_hours or 0.0)))
+    txt = str(turn_text or "")
+    low = txt.lower()
+    ledger: Dict[str, float] = {}
+    for k_l, v_l in (fractional_ledger or {}).items():
+        try:
+            ledger[str(k_l)] = float(v_l or 0.0)
+        except Exception:
+            ledger[str(k_l)] = 0.0
+
+    bathed = bool(BATHING_TRANSCRIPT_REGEX.search(txt))
+    exertion = bool(re.search(r"\b(?:sprint(?:ed|ing)?|ran|climb(?:ed|ing)|fight(?:ing)?|combat|hauling|carrying|exert(?:ed|ing|ion))\b", low))
+    blocked = bool(BIO_NEED_ACTION_BLOCKED_OR_REFUSED_REGEX.search(txt))
+
+    ate_meal = (not blocked) and bool(re.search(
+        r"\b(?:ate|eat(?:ing|s)?|devour(?:ed|ing)?|chew(?:ed)?\s+and\s+swallow(?:ed)?|"
+        r"finished\s+(?:the|my|her|his|a|an)\s+(?:meal|stew|ration|food|breakfast|dinner|lunch|porridge|bread|bar|soup|fruit|meat)|"
+        r"consum(?:ed|ing)\s+(?:a\s+|the\s+|some\s+)?(?:ration|meal|nutrient\s+paste|protein\s+bar|food|stew|fruit))\b",
+        low,
+    ))
+    drank_liquid = (not blocked) and bool(re.search(
+        r"\b(?:drank|drink(?:ing|s)?|sipp?(?:ed|ing)|gulp(?:ed)?(?:\s+down)?|chug(?:ged|ging)?|quench(?:ed)?|"
+        r"hydrat(?:ed|ing)|downed\s+(?:a|the|some)\s+(?:glass|cup|mug|bottle|canteen|water|tea|coffee|juice|broth))\b",
+        low,
+    ))
+
+    # Hourly rates (waking vs sleeping vs exertion)
+    if is_sleeping:
+        rates = {
+            "hunger": 2.6,
+            "thirst": 3.4,
+            "bladder": 3.8,
+            "solids": 2.1,
+            "filth": 1.35 if enclosed_suit_worn else 0.95,
+            "kcal_burn": 62.0,
+        }
+    else:
+        ex_mult = 1.45 if exertion else 1.0
+        rates = {
+            "hunger": 4.4 * ex_mult,
+            "thirst": 6.0 * ex_mult,
+            "bladder": 5.2,
+            "solids": 2.9,
+            "filth": (2.35 if enclosed_suit_worn else 1.55) * ex_mult,
+            "kcal_burn": 155.0 if exertion else 96.0,
+        }
+
+    int_deltas: Dict[str, int] = {}
+    for metric_key in ("hunger", "thirst", "bladder", "solids", "filth"):
+        acc = ledger.get(metric_key, 0.0) + (rates[metric_key] * hrs)
+        whole = int(acc)
+        ledger[metric_key] = round(acc - whole, 5)
+        int_deltas[metric_key] = whole
+
+    kcal_acc = ledger.get("kcal_burn", 0.0) + (rates["kcal_burn"] * hrs)
+    kcal_burn_int = int(kcal_acc)
+    ledger["kcal_burn"] = round(kcal_acc - kcal_burn_int, 5)
+
+    if bathed:
+        ledger["endogenous_grime_hours"] = 0.0
+        ledger["filth"] = 0.0
+        int_deltas["filth"] = 0
+    else:
+        ledger["endogenous_grime_hours"] = round(min(72.0, ledger.get("endogenous_grime_hours", 0.0) + hrs), 4)
+
+    # Meal & drink digestive/excretory & caloric impacts
+    kcal_gained = 0
+    if ate_meal:
+        heavy_meal = bool(re.search(r"\b(?:feast|full\s+meal|hearty|stew|steak|ration\s+pack|dinner|lunch|breakfast|buffet)\b", low))
+        kcal_gained += 580 if heavy_meal else 360
+        int_deltas["solids"] += 14 if heavy_meal else 9
+        int_deltas["bladder"] += 4
+    if drank_liquid:
+        large_drink = bool(re.search(r"\b(?:gulp(?:ed)?|chug(?:ged)?|bottle|canteen|pint|two\s+cups|tall\s+glass|broth)\b", low))
+        int_deltas["bladder"] += 18 if large_drink else 12
+        if re.search(r"\b(?:juice|broth|milk|smoothie|shake|latte|mocha|soup|soda|alcohol|beer|wine|ale)\b", low):
+            kcal_gained += 140
+
+    prev_kcal = _safe_int(current_bio.get("calories_kcal"), 2000)
+    new_kcal = max(0, min(6000, prev_kcal - kcal_burn_int + kcal_gained))
+
+    # Track numerical nutrient reserves (0..100%) in fractional ledger for dynamic /needs & /health display
+    prot = ledger.get("nutr_protein", 78.0) - (hrs * (1.8 if exertion else 1.2))
+    carbs = ledger.get("nutr_carbs", 76.0) - (hrs * (3.4 if exertion else 2.2))
+    fats = ledger.get("nutr_fats", 80.0) - (hrs * 1.0)
+    fiber = ledger.get("nutr_fiber", 74.0) - (hrs * 1.3)
+    vit_c = ledger.get("nutr_vit_c", 82.0) - (hrs * 0.9)
+    b_comp = ledger.get("nutr_b_complex", 80.0) - (hrs * 1.1)
+    iron = ledger.get("nutr_iron", 84.0) - (hrs * 0.5)
+    elec = ledger.get("nutr_electrolytes", 80.0) - (hrs * (3.2 if (exertion or enclosed_suit_worn) else 1.5))
+
+    if ate_meal:
+        has_protein_food = bool(re.search(r"\b(?:meat|protein|steak|fish|egg|bean|ration|nut|stew|jerky|paste)\b", low))
+        has_fruit_veg = bool(re.search(r"\b(?:fruit|berry|berries|citrus|salad|greens|vegetable|herb|botanical|nectar|apple|pomelo)\b", low))
+        prot += 24.0 if has_protein_food else 14.0
+        carbs += 26.0
+        fats += 16.0
+        fiber += 20.0 if has_fruit_veg else 12.0
+        vit_c += 24.0 if has_fruit_veg else 8.0
+        b_comp += 18.0
+        iron += 16.0 if has_protein_food else 8.0
+        elec += 12.0
+    if drank_liquid:
+        elec += 18.0 if re.search(r"\b(?:electrolyte|broth|juice|tea|isotonic|mineral|nutrient)\b", low) else 7.0
+        if re.search(r"\b(?:juice|citrus|nectar|herbal\s+tea)\b", low):
+            vit_c += 16.0
+
+    def _clamp_pct(v: float) -> float:
+        return round(max(5.0, min(100.0, v)), 1)
+
+    prot, carbs, fats, fiber = _clamp_pct(prot), _clamp_pct(carbs), _clamp_pct(fats), _clamp_pct(fiber)
+    vit_c, b_comp, iron, elec = _clamp_pct(vit_c), _clamp_pct(b_comp), _clamp_pct(iron), _clamp_pct(elec)
+
+    ledger["nutr_protein"] = prot
+    ledger["nutr_carbs"] = carbs
+    ledger["nutr_fats"] = fats
+    ledger["nutr_fiber"] = fiber
+    ledger["nutr_vit_c"] = vit_c
+    ledger["nutr_b_complex"] = b_comp
+    ledger["nutr_iron"] = iron
+    ledger["nutr_electrolytes"] = elec
+
+    def _tier_label(pct: float) -> str:
+        if pct >= 70.0:
+            return f"optimal ({int(round(pct))}%)"
+        if pct >= 45.0:
+            return f"moderate ({int(round(pct))}%)"
+        if pct >= 25.0:
+            return f"low ({int(round(pct))}%)"
+        return f"deficient ({int(round(pct))}%)"
+
+    macro_str = (
+        f"Protein: {_tier_label(prot)}, Carbs: {_tier_label(carbs)}, "
+        f"Fats: {_tier_label(fats)}, Fiber: {_tier_label(fiber)}"
+    )
+
+    existing_micro = str(current_bio.get("micro_status") or "")
+    caf_mg = int(round(extract_caffeine_mg_from_micro_status(existing_micro)))
+    m_tox = re.search(r"Active\s+Drugs/Toxins\s*:\s*([^,;]+)", existing_micro, re.IGNORECASE)
+    tox_val = m_tox.group(1).strip() if m_tox else "none"
+    micro_str = (
+        f"Vitamin C: {_tier_label(vit_c)}, B-Complex: {_tier_label(b_comp)}, "
+        f"Iron: {_tier_label(iron)}, Electrolytes: {_tier_label(elec)}, "
+        f"Caffeine: {caf_mg}mg, Active Drugs/Toxins: {tox_val}"
+    )
+
+    return {
+        "int_deltas": int_deltas,
+        "calories_kcal": new_kcal,
+        "kcal_burned": kcal_burn_int,
+        "kcal_gained": kcal_gained,
+        "macro_balance": macro_str,
+        "micro_status": micro_str,
+        "ate_meal": ate_meal,
+        "drank_liquid": drank_liquid,
+        "bathed": bathed,
+        "endogenous_grime_hours": ledger["endogenous_grime_hours"],
+        "fractional_ledger": ledger,
+    }
+
+
 EXPLICIT_LIBIDO_RELIEF_REGEX = re.compile(
     r"\b(?:"
     r"orgasm(?:ed|s|ing)?|climax(?:ed|es|ing)?|made\s+love|make\s+love|making\s+love|slept\s+together|sleep\s+together|"
@@ -6354,31 +7236,30 @@ def reconcile_deterministic_biological_resolution_hooks(
     emitted_bio_needs_payload: Optional[Dict[str, Any]] = None,
     world_state: Optional[Any] = None,
     recent_turns: Optional[List[Dict[str, Any]]] = None,
-    protagonist_name: str = "Mortimer Kramer",
+    protagonist_name: str = "Protagonist",
     libido_enabled: bool = True,
+    scan_world_state_relief_flags: bool = True,
 ) -> Dict[str, Any]:
     """
     Session #21 Deterministic Biological Resolution Hooks & Post-Narrative Bio-State Reconciliation:
     1. Scans `narrative_text`, `player_input`, and `recent_turns` for high-confidence biological
        satisfaction/resolution markers (e.g., 'total sexual saturation', 'saturation and release',
        'ejaculation', 'orgasm', 'climax', 'voided bladder', 'satiety', 'slept', or 'despite having satisfied it').
-    2. Scans `world_state` (`world_state_and_settings`) for string-recorded relief flags such as
-       `world_state['bio_needs'] = 'Mortimer Libido (Relieved)'` that failed to execute the numeric
-       decrement on `biological_needs`.
-    3. Cross-references detected satisfaction markers and `world_state` relief flags against
-       `current_bio_needs` and `emitted_bio_needs_payload` (`BioNeedsUpdate`). If a marker is present
-       but the payload was omitted or the DB value remains high (e.g. `libido = 100`), forces the
+    2. Scans current-turn emitted `world_state` (`scan_world_state_relief_flags=True`) for string-recorded
+       relief flags that failed to execute the numeric decrement on `biological_needs`, without re-reading
+       stale prior-turn `*_status = 'Relieved (0/100)'` flags across subsequent turns.
+    3. Cross-references detected satisfaction markers against `current_bio_needs` and
+       `emitted_bio_needs_payload` (`BioNeedsUpdate`). If a marker is present on this turn, forces the
        meter to its predefined Relief Constant (`libido -> 0`, `bladder -> 0`, `solids -> 0`,
        `hunger -> 0`, `thirst -> 0`, `sleep_debt -> 0`, `energy -> 100`).
-    4. Synchronizes `world_state` with the numeric relief values and emits a Post-Resolution Bio-State
-       Lock Directive (`[BIO_STATE_LOCK: ...]`) so subsequent turns treat the character as satisfied.
+    4. Synchronizes `world_state` with live numeric values so subsequent metabolic accumulation is never frozen.
     """
     p_txt = str(player_input or "").strip()
     n_txt = str(narrative_text or "").strip()
     cur_bio = dict(current_bio_needs or {})
     emitted_payload = dict(emitted_bio_needs_payload or {})
-    pc_name = str(protagonist_name or "Mortimer Kramer").strip() or "Protagonist"
-    pc_first = pc_name.split()[0] if pc_name.split() else "Mortimer"
+    pc_name = str(protagonist_name or "Protagonist").strip() or "Protagonist"
+    pc_first = pc_name.split()[0] if pc_name.split() else "Protagonist"
 
     # Normalize world_state into a mutable dictionary
     ws_dict: Dict[str, str] = {}
@@ -6415,22 +7296,23 @@ def reconcile_deterministic_biological_resolution_hooks(
     detected_hooks: Dict[str, str] = {}
     world_state_relief_flags: Dict[str, str] = {}
 
-    # 1. Scan world_state for string relief flags (e.g. bio_needs = 'Mortimer Libido (Relieved)')
-    for ws_k, ws_v in ws_dict.items():
-        ws_blob = f"{ws_k}: {ws_v}"
-        for m_ws in WORLD_STATE_BIO_RELIEF_FLAG_REGEX.finditer(ws_blob):
-            raw_need = m_ws.group(1).lower()
-            raw_flag = (m_ws.group(2) or m_ws.group(3) or "Relieved").strip()
-            if raw_need in ("bowel", "bowels"):
-                norm_need = "solids"
-            elif raw_need == "sleep":
-                norm_need = "sleep_debt"
-            else:
-                norm_need = raw_need
-            if norm_need == "libido" and not libido_enabled:
-                continue
-            world_state_relief_flags[norm_need] = f"{ws_k}='{ws_v}' ({raw_flag})"
-            detected_hooks.setdefault(norm_need, f"world_state:{ws_k}='{ws_v}'")
+    # 1. Scan world_state for string relief flags ONLY when world_state represents current-turn deltas
+    if scan_world_state_relief_flags:
+        for ws_k, ws_v in ws_dict.items():
+            ws_blob = f"{ws_k}: {ws_v}"
+            for m_ws in WORLD_STATE_BIO_RELIEF_FLAG_REGEX.finditer(ws_blob):
+                raw_need = m_ws.group(1).lower()
+                raw_flag = (m_ws.group(2) or m_ws.group(3) or "Relieved").strip()
+                if raw_need in ("bowel", "bowels"):
+                    norm_need = "solids"
+                elif raw_need == "sleep":
+                    norm_need = "sleep_debt"
+                else:
+                    norm_need = raw_need
+                if norm_need == "libido" and not libido_enabled:
+                    continue
+                world_state_relief_flags[norm_need] = f"{ws_k}='{ws_v}' ({raw_flag})"
+                detected_hooks.setdefault(norm_need, f"world_state:{ws_k}='{ws_v}'")
 
     # 2. Scan narrative, player input, and recent turn history for high-confidence resolution markers
     if not was_blocked and full_scan_blob:
@@ -6514,6 +7396,11 @@ def reconcile_deterministic_biological_resolution_hooks(
         if nk in detected_hooks or nk in forced_bio_needs_updates:
             rc = DETERMINISTIC_BIO_RELIEF_CONSTANTS.get(nk, 0)
             synchronized_world_state[f"{nk}_status"] = f"Relieved ({rc}/100)"
+        else:
+            live_nk_val = _safe_int(updated_bio_needs.get(nk), 0)
+            existing_nk_st = str(synchronized_world_state.get(f"{nk}_status") or "")
+            if live_nk_val > 0 and "relieved" in existing_nk_st.lower():
+                synchronized_world_state[f"{nk}_status"] = f"Active ({live_nk_val}/100)"
 
     # Session #28 Bio-Need Precision Alignment (`bio_needs.libido` vs `world_state.libido_status`):
     # If `world_state` (`libido_status` or `bio_needs`) holds `'Relieved (0/100)'` while numeric `libido`
@@ -7253,6 +8140,13 @@ STALE_HORROR_SITUATIONAL_NEED_KEYWORDS = (
     "biological concrete tomb",
     "fused monument",
     "sanguine ichor",
+    "checking the filters",
+    "checking the filter",
+    "air filter",
+    "respiratory filtration",
+    "filter saturation",
+    "high-particulate air",
+    "searing resonance in your throat",
 )
 
 ABSOLUTE_PREDATORY_ZENITH_THERMAL_CONSTANT: float = 95.0
@@ -7363,36 +8257,339 @@ MORTIMERS_QUARTERS_INTENT_REGEX = re.compile(
 )
 
 
+NON_SPATIAL_PROSE_FRAGMENT_REGEX = re.compile(
+    r"(?:"
+    r"\b(?:a\s+)?blur\s+of\s+(?:medical|diagnostic|motion|speed|action|activity|expertise|checks?)\b|"
+    r"\b(?:a|an|the|his|her|their|my|our)?\s*(?:state|condition|sense|feeling|wave|surge|rush|moment|period|phase|stage|sequence|series|burst|fit|aura|haze|fog|blur|flicker|spark|rhythm|cadence|posture|stance|mindset|stupor|trance)\s+of\b|"
+    r"\b(?:wakefulness|sleepiness|drowsiness|consciousness|unconsciousness|semi[\s\-]?consciousness|alertness|awareness|readiness|stillness|slumber|oblivion|delirium|euphoria)\b|"
+    r"\b(?:high|low|top|second|third)\s+gear\b|"
+    r"\bwith\s+synchronized\s+precision\b|"
+    r"\bsynchronized\s+precision\b|"
+    r"\bneed\s+more\s+than\s+a\s+medkit\b|"
+    r"\bmore\s+than\s+a\s+medkit\b|"
+    r"\b(?:a\s+)?low\s+drip\s+to\s+maintain\b|"
+    r"\bmaintain\s+(?:her|his|their|my|the)\s+glucose\s+levels?\b|"
+    r"\bglucose\s+levels?\b|"
+    r"\bdiagnostic\s+checks?\b|"
+    r"\bmedical\s+expertise\b|"
+    r"\b(?:a\s+)?sequence\s+of\s+rapid[\s\-]?fire\s+assessments?\b|"
+    r"\brapid[\s\-]?fire\s+assessments?\b|"
+    r"\bat\s+a\s+later\s+time\b|"
+    r"\bin\s+the\s+future\b|"
+    r"^(?:with|in|into|at|by)\s+(?:a\s+|an\s+)?(?:blur|state|condition|sense|wave|moment|sequence|series|synchronized|clinical|surgical|rapid|frantic|desperate|steady|careful|measured|quiet|silent)\b|"
+    r"^(?:need|needing|have|having|take|taking|make|making|give|giving|get|getting|do|doing|be|being|"
+    r"see|seeing|find|finding|check|checking|apply|applying|administer|administering|stabilize|stabilizing|"
+    r"treat|treating|save|saving|keep|keeping|maintain|maintaining|monitor|monitoring|run|running|"
+    r"start|starting|stop|stopping|prevent|preventing|lose|losing|die|dying|survive|surviving|"
+    r"use|using|prepare|preparing|perform|performing|reapply|reapplying|adjust|adjusting|hook|hooking|"
+    r"place|placing|put|putting|pull|pulling|push|pushing|hold|holding|wait|waiting|talk|talking|"
+    r"speak|speaking|ask|asking|tell|telling|look|looking|watch|watching|listen|listening|think|thinking|"
+    r"ponder|pondering|examine|examining)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+ARCHITECTURAL_SPATIAL_NOUN_REGEX = re.compile(
+    r"\b(?:intensive\s+care\s+unit|icu|unit|ward|clinic|medbay|medical\s+bay|infirmary|hospital|triage|"
+    r"sanctuary|concourse|quarters?|hub|aperture|core|sector|artery|vault|workbench|chamber|lab|laboratory|"
+    r"office|desk|bay|hall|corridor|atrium|citadel|bastion|promenade|deck|plaza|bridge|station|room|alcove|"
+    r"hangar|dock|airlock|portal|commons|arbor|arboretum|arboreal|matriarch|approach|reach|observatory|reactor|mess|galley|brig|armory|"
+    r"archives?|cryo|suite|wing|pavilion|rotunda|nexus|terminal|platform|shaft|tunnel|junction|"
+    r"cabin|cottage|house|building|street|road|path|trail|forest|woods|cave|clearing|park|city|town|village|camp|"
+    r"shop|store|market|tavern|inn|bar|castle|temple|ruins|island|beach|mountain|valley|river|lake|ship|vessel|shuttle|"
+    r"car|vehicle|elevator|lift|stairwell|rooftop|basement|cellar|garden|courtyard|alley|outpost|bunker|cell|arena|"
+    r"studio|loft|apartment|bedroom|bathroom|kitchen|lobby|warehouse|factory|library|museum|palace|tower|gate|ring|zone|district|region|planet|moon|orbit)\b",
+    re.IGNORECASE,
+)
+
+DEFERRED_FUTURE_DESTINATION_QUALIFIER_REGEX = re.compile(
+    r"\b(?:at\s+a\s+later\s+time|later\s+on|some\s+other\s+time|another\s+time|someday|eventually|in\s+the\s+future|one\s+day|when\s+we\s+have\s+time)\b",
+    re.IGNORECASE,
+)
+
+TRAILING_TEMPORAL_ADVERB_STRIP_REGEX = re.compile(
+    r"(?:\s+\b(?:right\s+now|now|immediately|at\s+once|presently|currently|today|tonight|first|soon|already)\b)+$",
+    re.IGNORECASE,
+)
+
+ICU_CANONICAL_SYNONYM_REGEX = re.compile(
+    r"^(?:the\s+)?"
+    r"(?:"
+    r"intensive\s+care\s+unit(?:['’]?s\s+front\s+portal|\s+front\s+portal|\s+portal|\s+ward|\s+bay)?|"
+    r"icu(?:['’]?s\s+front\s+portal|\s+front\s+portal|\s+portal|\s+ward|\s+bay)?|"
+    r"transit\s+to\s+(?:the\s+)?(?:icu|intensive\s+care\s+unit)|"
+    r"station\s+icu|medical\s+icu"
+    r")$",
+    re.IGNORECASE,
+)
+
+INTENSIVE_CARE_UNIT_CANONICAL_DESCRIPTION: str = (
+    "High-acuity clinical critical-care ward equipped with automated IV/glucose infusion pumps, "
+    "neural- trauma stabilizers, bio-monitors, and sterile surgical bays."
+)
+
+
+def strip_trailing_temporal_adverbs_from_location(raw_location: str) -> str:
+    """
+    Session #44 Destination Sanitizer:
+    Strips trailing temporal adverbs like `' now'`, `' right now'`, `' immediately'` from extracted
+    destination strings (e.g., `'Arboreal Matriarch now'` -> `'Arboreal Matriarch'`).
+    """
+    s = str(raw_location or "").strip(" .,!?;:\"'`()[]{}")
+    if not s:
+        return ""
+    s = TRAILING_TEMPORAL_ADVERB_STRIP_REGEX.sub("", s).strip(" .,!?;:\"'`()[]{}")
+    return s
+
+
+def is_deferred_future_destination_phrase(raw_text: str) -> bool:
+    """
+    Session #44 Deferred-Future Destination Gate:
+    Returns True if `raw_text` contains a deferred future qualifier such as `'at a later time'`,
+    `'someday'`, `'eventually'`, or `'in the future'` (e.g. `'Ophiuchus Reach at a later time'`),
+    so it is never treated as an active current-turn spatial transition!
+    """
+    if not raw_text:
+        return False
+    return bool(DEFERRED_FUTURE_DESTINATION_QUALIFIER_REGEX.search(str(raw_text)))
+
+
+def is_valid_spatial_location_candidate(raw_candidate: Optional[str]) -> bool:
+    """
+    Session #40, #44 & #46 Spatial Candidate Validator:
+    Rejects metaphorical idioms, abstract mental/physiological state phrases ('A state of wakefulness',
+    'a state of alertness'), action clauses, future-tense 'going to <verb>' captures,
+    deferred future destinations ('Ophiuchus Reach at a later time'), and medical procedure prose fragments
+    (e.g., 'High gear', 'A blur of medical expertise', 'A sequence of rapid-fire assessments',
+    'A blur of diagnostic checks', 'With synchronized precision', 'a low drip to maintain her glucose levels',
+    'Need more than a medkit') so they can never be committed as physical locations.
+    """
+    if not raw_candidate:
+        return False
+    raw_str = str(raw_candidate).strip()
+    if raw_str.count("(") != raw_str.count(")") or raw_str.count("[") != raw_str.count("]"):
+        return False
+    if is_deferred_future_destination_phrase(raw_str):
+        return False
+    s = strip_trailing_temporal_adverbs_from_location(raw_str)
+    if "->" in s:
+        s = s.split("->")[-1].strip(" .,!?;:\"'`()[]{}")
+    s_no_prep = re.sub(
+        r"^(?:at|in|inside|to|into|toward|towards)\s+",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    ).strip(" .,!?;:\"'`()[]{}")
+    s = re.sub(
+        r"^(?:the|at|in|inside|to|into|toward|towards)\s+",
+        "",
+        s_no_prep,
+        flags=re.IGNORECASE,
+    ).strip(" .,!?;:\"'`()[]{}")
+    s = strip_trailing_temporal_adverbs_from_location(s)
+    if not s or len(s) < 2 or len(s) > 72:
+        return False
+    low = re.sub(r"['’`]", "'", s.lower()).strip()
+    if low in ("it", "them", "him", "her", "us", "me", "you", "there", "here", "where", "none", "n/a", "unknown", "same"):
+        return False
+    if NON_SPATIAL_PROSE_FRAGMENT_REGEX.search(low) or NON_SPATIAL_PROSE_FRAGMENT_REGEX.search(s_no_prep.lower()):
+        return False
+    if re.search(r"\b(?:her|his|my|our|their)\s+(?:glucose|blood|pulse|heart|vitals|breathing|wound|injury|injuries|condition|treatment|medkit|drip|mind|eyes|body|state)\b", low):
+        return False
+    has_spatial_noun = bool(ARCHITECTURAL_SPATIAL_NOUN_REGEX.search(low))
+    if re.match(r"^(?:a|an)\s+", s_no_prep, re.IGNORECASE) and not has_spatial_noun:
+        return False
+    words = low.split()
+    if len(words) >= 2 and s_no_prep == s_no_prep.lower() and not has_spatial_noun:
+        return False
+    if len(words) > 6 and not has_spatial_noun:
+        return False
+    return True
+
+
+def is_corrupted_or_non_spatial_location(raw_location: Optional[str]) -> bool:
+    """
+    Returns True if `raw_location` is a known non-spatial prose fragment, an abstract state noun
+    ('A state of wakefulness'), a deferred-future phrase ('Ophiuchus Reach at a later time'),
+    a trailing-adverb artifact ('Arboreal Matriarch now'), or an uncompleted ICU transit/portal string
+    that should be healed to a canonical station room.
+    """
+    if not raw_location:
+        return False
+    s = str(raw_location).strip()
+    if not s:
+        return False
+    if "->" in s:
+        return True
+    if is_deferred_future_destination_phrase(s):
+        return True
+    if TRAILING_TEMPORAL_ADVERB_STRIP_REGEX.search(s):
+        return True
+    low = re.sub(r"['’`]", "'", s.lower()).strip()
+    if low in (
+        "transit to icu",
+        "intensive care unit's front portal",
+        "icu's front portal",
+        "a sequence of rapid-fire assessments",
+        "a state of wakefulness",
+        "state of wakefulness",
+    ):
+        return True
+    if not is_valid_spatial_location_candidate(s):
+        return True
+    return False
+
+
+def resolve_prior_valid_spatial_anchor(
+    world_state: Optional[Any] = None,
+    recent_turns: Optional[List[Dict[str, Any]]] = None,
+    known_locations: Optional[List[Dict[str, Any]]] = None,
+    raw_corrupted: str = "",
+    default_fallback: str = "Starting Area",
+    *,
+    locations: Optional[List[Dict[str, Any]]] = None,
+    **_extra_kwargs: Any,
+) -> str:
+    """
+    Campaign-Agnostic Prior-Valid Spatial Anchor Resolver:
+    Deterministically recovers the protagonist's true last valid physical coordinate when `current_location`
+    or `movement_vector_lock_target` was polluted by a non-spatial prose fragment, checking
+    `movement_vector_lock_origin`, `protagonist_authoritative_location`, occupied `locations` rows,
+    recent `[HUD_SYNC: loc=...]` tags, and registered campaign locations before falling back to `default_fallback`.
+    """
+    ws_dict: Dict[str, str] = {}
+    if isinstance(world_state, dict):
+        ws_dict = {str(k): str(v) for k, v in world_state.items() if k is not None and v is not None}
+    elif isinstance(world_state, list):
+        for item in world_state:
+            if isinstance(item, dict) and item.get("state_key") is not None:
+                ws_dict[str(item["state_key"])] = str(item.get("state_value") or "")
+
+    candidates: List[str] = []
+    raw_lock_json = str(ws_dict.get("movement_vector_lock_json") or "").strip()
+    if raw_lock_json:
+        try:
+            parsed_l = json.loads(raw_lock_json)
+            if isinstance(parsed_l, dict):
+                candidates.append(str(parsed_l.get("origin_location") or "").strip())
+                candidates.append(str(parsed_l.get("target_location") or "").strip())
+        except Exception:
+            pass
+    candidates.append(str(ws_dict.get("movement_vector_lock_origin") or "").strip())
+    candidates.append(str(ws_dict.get("protagonist_authoritative_location") or "").strip())
+    candidates.append(str(ws_dict.get("narrative_arrival_authority_location") or "").strip())
+
+    loc_rows_list = list(known_locations if known_locations is not None else (locations or []))
+    fallback_registered_locs: List[str] = []
+    for lr in loc_rows_list:
+        if isinstance(lr, dict):
+            l_nm = str(lr.get("name") or lr.get("location_name") or "").strip()
+            l_st = str(lr.get("status") or lr.get("current_status") or "").strip().lower()
+            if l_nm:
+                if "occupied by protagonist" in l_st:
+                    candidates.append(l_nm)
+                elif not bool(lr.get("is_destroyed")):
+                    fallback_registered_locs.append(l_nm)
+
+    for rt in list(recent_turns or [])[:5]:
+        if isinstance(rt, dict):
+            nout = str(rt.get("narrative_output") or rt.get("narrativeOutput") or "")
+            m_h = re.search(r"\bloc\s*=\s*([^\]|\n]+)", nout, re.IGNORECASE)
+            if m_h:
+                candidates.append(str(m_h.group(1) or "").strip())
+
+    candidates.extend(fallback_registered_locs)
+
+    for cand in candidates:
+        if not cand or is_corrupted_or_non_spatial_location(cand):
+            continue
+        norm_c = normalize_canonical_station_location_name(cand) or cand
+        if norm_c and not is_corrupted_or_non_spatial_location(norm_c):
+            return norm_c
+
+    return default_fallback
+
+
+def heal_corrupted_spatial_location(
+    raw_location: Optional[str],
+    fallback_location: str = "Starting Area",
+    world_state: Optional[Any] = None,
+    recent_turns: Optional[List[Dict[str, Any]]] = None,
+    known_locations: Optional[List[Dict[str, Any]]] = None,
+    **_extra_kwargs: Any,
+) -> str:
+    """
+    Campaign-Agnostic Self-Healing Coordinate Resolver:
+    Deterministically repairs corrupted DB locations (abstract prose fragments, deferred future clauses,
+    or arrow-chained transition logs) into their canonical physical room using dynamic campaign state.
+    """
+    eff_fallback = fallback_location
+    if world_state is not None or recent_turns is not None or known_locations is not None:
+        eff_fallback = resolve_prior_valid_spatial_anchor(
+            world_state=world_state,
+            recent_turns=recent_turns,
+            known_locations=known_locations,
+            raw_corrupted=str(raw_location or ""),
+            default_fallback=fallback_location,
+        )
+    s = str(raw_location or "").strip()
+    if not s:
+        return eff_fallback
+    if "->" in s:
+        parts = [p.strip() for p in s.split("->") if p.strip()]
+        for p_seg in reversed(parts):
+            norm_seg = normalize_canonical_station_location_name(p_seg)
+            if norm_seg and not is_corrupted_or_non_spatial_location(norm_seg):
+                return norm_seg
+        return eff_fallback
+    if is_deferred_future_destination_phrase(s):
+        return eff_fallback
+    norm = normalize_canonical_station_location_name(s)
+    if norm and not is_corrupted_or_non_spatial_location(norm):
+        return norm
+    return eff_fallback
+
+
 def resolve_deterministic_location_id(location_id: Any, location_name: str) -> int:
     """
     Returns an explicit positive integer Location ID for a location row, or derives a
     deterministic stable numeric ID from `location_name` (e.g. 102 for 'Transit Hub - Teleporter Aperture',
     105 for 'Central Concourse', 108 for 'Industrial Sector', 109 for 'The Core',
-    204 for "Vespera's Sanctuary", 308 for "Mortimer's Quarters", 505 for "The Rival's Vault")
+    204 for "Vespera's Sanctuary", 308 for "Mortimer's Quarters", 410 for 'Intensive Care Unit',
+    412 for 'Arboreal Matriarch Approach', 505 for "The Rival's Vault")
     so Location-State Namespace prefixes (`LOC<id>_<STATE>`) are always unique.
     """
     parsed = _safe_int(location_id, 0)
     if parsed > 0:
         return parsed
     nm_low = re.sub(r"['’`]", "'", str(location_name or "").strip().lower())
-    if "transit hub" in nm_low or "teleporter aperture" in nm_low:
-        return 102
-    if "central concourse" in nm_low or nm_low == "concourse":
-        return 105
-    if "industrial sector" in nm_low or "reinforced bulkhead" in nm_low:
-        return 108
-    if nm_low in ("the core", "core", "station core") or "the core" in nm_low:
-        return 109
-    if "mortimer's quarter" in nm_low or "mortimers quarter" in nm_low or "mortimer's private quarter" in nm_low or "personal quarter" in nm_low or "private quarter" in nm_low:
-        return 308
-    if "rival's vault" in nm_low or "rivals vault" in nm_low:
-        return 505
-    if "vespera's sanctuary" in nm_low or "vesperas sanctuary" in nm_low or "velvet workbench" in nm_low:
-        return 204
-    if "service access corridor" in nm_low or "rival's sphere" in nm_low:
-        return 504
+    has_qual = bool(extract_location_instance_qualifiers(nm_low))
+    if not has_qual:
+        if "transit hub" in nm_low or "teleporter aperture" in nm_low:
+            return 102
+        if "central concourse" in nm_low or nm_low == "concourse":
+            return 105
+        if "industrial sector" in nm_low or "reinforced bulkhead" in nm_low:
+            return 108
+        if nm_low in ("the core", "core", "station core") or "the core" in nm_low:
+            return 109
+        if "mortimer's quarter" in nm_low or "mortimers quarter" in nm_low or "mortimer's private quarter" in nm_low:
+            return 308
+        if "intensive care unit" in nm_low or nm_low == "icu" or "transit to icu" in nm_low:
+            return 410
+        if "arboreal matriarch" in nm_low:
+            return 412
+        if "rival's vault" in nm_low or "rivals vault" in nm_low:
+            return 505
+        if "vespera's sanctuary" in nm_low or "vesperas sanctuary" in nm_low or "velvet workbench" in nm_low:
+            return 204
+        if "service access corridor" in nm_low or "rival's sphere" in nm_low:
+            return 504
     digest = hashlib.sha256(nm_low.encode("utf-8")).hexdigest()
-    return 100 + (int(digest[:6], 16) % 899)
+    cand_id = 100 + (int(digest[:6], 16) % 899)
+    if cand_id in {102, 105, 108, 109, 204, 308, 410, 412, 504, 505}:
+        cand_id = 100 + ((cand_id + 37) % 899)
+    return cand_id
 
 
 def format_namespaced_location_state(
@@ -7401,12 +8598,13 @@ def format_namespaced_location_state(
     base_state: str,
 ) -> str:
     """
-    Session #32, #35 & #36 Location-State Namespace Formatter:
+    Session #32, #35, #36, #40 & #47 Location-State Namespace Formatter:
     Prefixes environmental state strings with their unique LocationID (`LOC<id>_<STATE>`, e.g.
     `LOC102_VERDANT_ARBORETUM`, `LOC105_CENTRAL_CONCOURSE_PROMENADE`, `LOC108_INDUSTRIAL_SECTOR_HARMONIZED`,
-    `LOC109_THE_CORE_VERDANT_HARMONY`, `LOC204_VESPERAS_SANCTUARY_HARMONY`, `LOC308_MORTIMERS_QUARTERS_SANCTUARY`,
-    vs `LOC505_STATIC_SYMBIOTIC_VAULT`) to prevent cross-location state-sync errors when distinct physical
-    rooms share thematic descriptors.
+    `LOC109_THE_CORE_VERDANT_HARMONY`, `LOC204_VESPERAS_SANCTUARY_HARMONY`, `LOC205_VESPERAS_NEW_SANCTUARY_HARMONY`,
+    `LOC308_MORTIMERS_QUARTERS_SANCTUARY`, `LOC410_INTENSIVE_CARE_UNIT_CLINICAL`, `LOC412_ARBOREAL_MATRIARCH_APPROACH`,
+    vs `LOC505_STATIC_SYMBIOTIC_VAULT`)
+    to prevent cross-location state-sync errors when distinct physical rooms share thematic descriptors.
     """
     loc_id_num = resolve_deterministic_location_id(location_id, location_name)
     raw_st = str(base_state or "ACTIVE").strip().upper()
@@ -7417,16 +8615,20 @@ def format_namespaced_location_state(
 
 def normalize_canonical_station_location_name(raw_name: str) -> str:
     """
-    Session #35 & #36 Location-Agnostic Canonical Station Coordinate Normalizer:
-    Maps common room variants (e.g. `'Central Concourse'`, `'the Central Concourse'`, `'concourse geometry'`,
-    `"Mortimer's Private Quarters"`, `"Mortimer's Quarters"`, `'Transit Hub'`, `"Vespera's Sanctuary"`,
-    `"Vespera's Sanctuary - Velvet Workbench"`, `'The Core'`, `'Industrial Sector'`)
-    to their canonical physical room name while preserving any arbitrary custom location name.
-    - Session #36 Fix: Splits multi-room conjunctions (e.g. `"Vespera's Sanctuary and the Industrial Sector"`)
-      so the primary narrative anchor (`"Vespera's Sanctuary"`) is cleanly resolved, and distinguishes
-      `"Vespera's Sanctuary"` from `"Vespera's Sanctuary - Velvet Workbench"` unless `"velvet workbench"` is explicitly named.
+    Session #35, #36, #40, #44 & #47 Location-Agnostic Canonical Station Coordinate Normalizer:
+    Maps common room variants to their canonical physical room name while preserving distinct newly-created
+    room instances (such as `"Vespera's New Sanctuary"` vs. `"Vespera's Sanctuary"`), unwrapping
+    `"Transit from <A> to <B>"` phrases, and rejecting non-spatial prose fragments and deferred future phrases.
     """
-    s = str(raw_name or "").strip(" .,!?;:\"'`()[]{}")
+    raw_s = str(raw_name or "").strip(" .,!?;:\"'`()[]{}")
+    if is_deferred_future_destination_phrase(raw_s):
+        return ""
+    s = strip_trailing_temporal_adverbs_from_location(raw_s)
+    m_tr_from_to = re.match(r"^transit\s+from\s+.+?\s+to\s+(.+)$", s, flags=re.IGNORECASE)
+    if m_tr_from_to:
+        s = m_tr_from_to.group(1).strip(" .,!?;:\"'`()[]{}")
+    if "->" in s:
+        s = s.split("->")[-1].strip(" .,!?;:\"'`()[]{}")
     s = re.sub(r"^(?:the|at|in|inside|to|into|toward|towards)\s+", "", s, flags=re.IGNORECASE).strip(" .,!?;:\"'`()[]{}")
     for stop_tok in (
         ", but ",
@@ -7435,6 +8637,9 @@ def normalize_canonical_station_location_name(raw_name: str) -> str:
         " where ",
         " while ",
         " because ",
+        " at a later time",
+        " later on",
+        " in the future",
         " and purge ",
         " and the ",
         " and '",
@@ -7446,16 +8651,27 @@ def normalize_canonical_station_location_name(raw_name: str) -> str:
         idx = s.lower().find(stop_tok)
         if idx != -1:
             s = s[:idx].strip(" .,!?;:\"'`()[]{}")
+    s = strip_trailing_temporal_adverbs_from_location(s)
     if " and " in s.lower():
         first_part = s.split(" and ", 1)[0].strip(" .,!?;:\"'`()[]{}")
         if any(
             rk in first_part.lower()
-            for rk in ("sanctuary", "concourse", "quarter", "transit hub", "aperture", "core", "sector", "vault", "workbench")
+            for rk in ("sanctuary", "concourse", "quarter", "transit hub", "aperture", "core", "sector", "vault", "workbench", "intensive care", "icu", "arboreal", "matriarch")
         ):
-            s = first_part
+            s = strip_trailing_temporal_adverbs_from_location(first_part)
     if not s:
         return ""
     low = re.sub(r"['’`]", "'", s.lower()).strip()
+    if ICU_CANONICAL_SYNONYM_REGEX.match(low) or "intensive care unit" in low or low in ("icu", "the icu", "transit to icu"):
+        return "Intensive Care Unit"
+    if not is_valid_spatial_location_candidate(s):
+        return ""
+    quals = extract_location_instance_qualifiers(s)
+    owner = extract_location_possessive_owner(s)
+    if quals or (owner and owner not in {"mortimer", "vespera", "rival"}):
+        return format_dynamic_location_display_name(s)
+    if "arboreal matriarch" in low and "sanctuary" not in low:
+        return "Arboreal Matriarch Approach"
     if "central concourse" in low or low in ("concourse", "the central concourse", "concourse geometry"):
         return "Central Concourse"
     if (
@@ -7463,8 +8679,7 @@ def normalize_canonical_station_location_name(raw_name: str) -> str:
         or "mortimers quarter" in low
         or "mortimer's private quarter" in low
         or "mortimers private quarter" in low
-        or "personal quarter" in low
-        or "private quarter" in low
+        or low in ("personal quarters", "private quarters", "my quarters", "quarters")
     ):
         return "Mortimer's Quarters"
     if "transit hub" in low or "teleporter aperture" in low:
@@ -7483,8 +8698,8 @@ def normalize_canonical_station_location_name(raw_name: str) -> str:
 
 
 # ==============================================================================
-# SESSION #37: POSITION-TRACKING & POSITION-CHANGING DEBUG LOGGING SUBSYSTEM
-# & ACCUMULATED ONE-TIME FIX CONFLICT ATTRIBUTION ENGINE (PACKAGED INTO /analysis)
+# SESSION #37 & #44: POSITION-TRACKING & POSITION-CHANGING DEBUG LOGGING SUBSYSTEM
+# & ONE-TIME FIX SINGLE-EXECUTION / INERTNESS REGISTRY (OBSOLETE ROOM OVERRIDES REMOVED)
 # ==============================================================================
 POSITION_DEBUG_LOG_RING_MAX_ENTRIES: int = 600
 POSITION_DEBUG_LOG_RING: List[Dict[str, Any]] = []
@@ -7492,83 +8707,96 @@ POSITION_DEBUG_LOG_SEQUENCE: int = 0
 POSITION_DEBUG_LOGGING_ENABLED: Optional[bool] = None
 _ACTIVE_POSITION_DEBUG_DB_REF: Optional[Any] = None
 
-SPATIAL_ONE_TIME_FIX_CATALOG: Dict[str, Dict[str, Any]] = {
-    "session_20_campaign6_vespera_sanctuary_arrival_override": {
-        "fix_id": "session_20_campaign6_vespera_sanctuary_arrival_override",
-        "session_introduced": "Session #20",
-        "target_location": "Vespera's Sanctuary",
-        "trigger_functions": [
-            "detect_transit_action_and_target_destination",
-            "evaluate_and_complete_transit_target_state",
-            "reconcile_and_complete_transit_target_state",
-        ],
-        "description": "Forces transit arrival completion to Vespera's Sanctuary when corridor transit stagnates.",
-    },
-    "session_23_campaign6_arrival_completed_sanctuary_override": {
-        "fix_id": "session_23_campaign6_arrival_completed_sanctuary_override",
-        "session_introduced": "Session #23",
-        "target_location": "Vespera's Sanctuary",
-        "trigger_functions": [
-            "evaluate_and_complete_transit_target_state",
-            "reconcile_and_complete_transit_target_state",
-        ],
-        "description": "Synthesizes [TRANSIT_STATE: ARRIVAL_COMPLETED] and overwrites protagonist location with Vespera's Sanctuary.",
-    },
-    "session_29_campaign6_transit_hub_movement_vector_lock_override": {
-        "fix_id": "session_29_campaign6_transit_hub_movement_vector_lock_override",
-        "session_introduced": "Session #29",
-        "target_location": "Transit Hub - Teleporter Aperture",
-        "trigger_functions": [
-            "evaluate_and_enforce_movement_vector_lock",
-            "reconcile_movement_vector_lock_and_immediate_arrival",
-        ],
-        "description": "Enforces immediate arrival and movement_vector_lock_target at Transit Hub - Teleporter Aperture while evicting Service Access Corridor / Rival's Vault.",
-    },
-    "session_32_campaign6_rivals_vault_semantic_collision_override": {
-        "fix_id": "session_32_campaign6_rivals_vault_semantic_collision_override",
-        "session_introduced": "Session #32",
-        "target_location": "Transit Hub - Teleporter Aperture",
-        "trigger_functions": [
-            "evaluate_spatial_anchor_map_and_namespace_isolation",
-            "reconcile_environmental_epoch_transition_and_state_lock",
-        ],
-        "description": "Relocates protagonist out of The Rival's Vault to Transit Hub - Teleporter Aperture on semantic collision.",
-    },
-    "session_34_campaign6_mortimers_quarters_rubberband_override": {
-        "fix_id": "session_34_campaign6_mortimers_quarters_rubberband_override",
-        "session_introduced": "Session #34",
-        "target_location": "Mortimer's Quarters",
-        "trigger_functions": [
-            "detect_expected_or_quarters_destination_from_context",
-            "evaluate_spatial_anchor_map_and_namespace_isolation",
-            "reconcile_environmental_epoch_transition_and_state_lock",
-        ],
-        "description": "Redirects protagonist from The Rival's Vault / Transit Hub to Mortimer's Quarters on quarters intent.",
-    },
-    "session_35_campaign6_central_concourse_rubberband_override": {
-        "fix_id": "session_35_campaign6_central_concourse_rubberband_override",
-        "session_introduced": "Session #35",
-        "target_location": "Central Concourse",
-        "trigger_functions": [
-            "detect_expected_or_quarters_destination_from_context",
-            "evaluate_spatial_anchor_map_and_namespace_isolation",
-            "reconcile_environmental_epoch_transition_and_state_lock",
-        ],
-        "description": "Evicts Mortimer's Private Quarters and anchors protagonist at Central Concourse when concourse cues appear.",
-    },
-    "session_36_campaign6_the_core_to_vesperas_sanctuary_post_lifecycle_override": {
-        "fix_id": "session_36_campaign6_the_core_to_vesperas_sanctuary_post_lifecycle_override",
-        "session_introduced": "Session #36",
-        "target_location": "Vespera's Sanctuary",
-        "trigger_functions": [
-            "evaluate_post_lifecycle_spatial_validation_and_equipment_consolidation",
-            "detect_expected_or_quarters_destination_from_context",
-            "evaluate_spatial_anchor_map_and_namespace_isolation",
-            "reconcile_environmental_epoch_transition_and_state_lock",
-        ],
-        "description": "Treats The Core as a blackout divergence after Restful Sleep lifecycle completion and relocates protagonist to Vespera's Sanctuary.",
-    },
+# Session #44 One-Time Fix Single-Execution & Inertness Registry:
+# Any one-time fix triggers at most ONCE, is recorded in `_EXECUTED_ONE_TIME_FIX_IDS` and
+# `world_state['executed_one_time_fixes_json']`, and immediately becomes permanently inert.
+# All obsolete Session #20-#36 hardcoded room-eviction overrides are retired and marked permanently inert.
+RETIRED_AND_REMOVED_ONE_TIME_FIX_IDS: Set[str] = {
+    "session_20_campaign6_vespera_sanctuary_arrival_override",
+    "session_23_campaign6_arrival_completed_sanctuary_override",
+    "session_29_campaign6_transit_hub_movement_vector_lock_override",
+    "session_32_campaign6_rivals_vault_semantic_collision_override",
+    "session_34_campaign6_mortimers_quarters_rubberband_override",
+    "session_35_campaign6_central_concourse_rubberband_override",
+    "session_36_campaign6_the_core_to_vesperas_sanctuary_post_lifecycle_override",
 }
+_EXECUTED_ONE_TIME_FIX_IDS: Set[str] = set(RETIRED_AND_REMOVED_ONE_TIME_FIX_IDS)
+
+SPATIAL_ONE_TIME_FIX_CATALOG: Dict[str, Dict[str, Any]] = {
+    fid: {
+        "fix_id": fid,
+        "session_introduced": "Retired in Session #44",
+        "target_location": "REMOVED_AND_INERT",
+        "status": "RETIRED_AND_REMOVED",
+        "trigger_functions": [],
+        "description": "Retired and removed in Session #44 so one-time spatial fixes never re-trigger or fight over protagonist location.",
+    }
+    for fid in sorted(RETIRED_AND_REMOVED_ONE_TIME_FIX_IDS)
+}
+
+
+def is_one_time_fix_executed_or_inert(
+    fix_id: str,
+    world_state: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """
+    Session #44 One-Time Fix Inertness Gate:
+    Returns True if `fix_id` is in `RETIRED_AND_REMOVED_ONE_TIME_FIX_IDS`, has already executed once
+    in `_EXECUTED_ONE_TIME_FIX_IDS`, or is recorded in `world_state['executed_one_time_fixes_json']`.
+    Once a one-time fix has triggered once, it becomes permanently inert!
+    """
+    fid = str(fix_id or "").strip()
+    if not fid:
+        return False
+    if fid in RETIRED_AND_REMOVED_ONE_TIME_FIX_IDS or fid in _EXECUTED_ONE_TIME_FIX_IDS:
+        return True
+    if isinstance(world_state, dict):
+        raw_json = str(world_state.get("executed_one_time_fixes_json") or "").strip()
+        if raw_json:
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, list) and fid in parsed:
+                    _EXECUTED_ONE_TIME_FIX_IDS.add(fid)
+                    return True
+                if isinstance(parsed, dict) and parsed.get(fid):
+                    _EXECUTED_ONE_TIME_FIX_IDS.add(fid)
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def mark_one_time_fix_executed_and_inert(
+    fix_id: str,
+    world_state: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Session #44 One-Time Fix Single-Execution Marker:
+    Records `fix_id` as executed in `_EXECUTED_ONE_TIME_FIX_IDS` and updates
+    `world_state['executed_one_time_fixes_json']` so the one-time fix never triggers again.
+    """
+    fid = str(fix_id or "").strip()
+    if fid:
+        _EXECUTED_ONE_TIME_FIX_IDS.add(fid)
+    ws_out = dict(world_state or {})
+    existing_list: List[str] = []
+    raw_json = str(ws_out.get("executed_one_time_fixes_json") or "").strip()
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, list):
+                existing_list = [str(x) for x in parsed if x]
+            elif isinstance(parsed, dict):
+                existing_list = [str(k) for k, v in parsed.items() if k and v]
+        except Exception:
+            existing_list = []
+    for k_id in sorted(_EXECUTED_ONE_TIME_FIX_IDS):
+        if k_id not in existing_list:
+            existing_list.append(k_id)
+    if fid and fid not in existing_list:
+        existing_list.append(fid)
+    ws_out["executed_one_time_fixes_json"] = json.dumps(existing_list)
+    return ws_out
 
 
 def _coerce_bool(val: Any, default: bool = False) -> bool:
@@ -7664,13 +8892,12 @@ def detect_one_time_fix_attribution(
     details: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Identifies whether a position-tracking or position-changing event is attributable to one of
-    the historical Session #20–#36 spatial one-time fixes (or a conflict between them).
+    Identifies whether a position-tracking or position-changing event is attributable to an
+    explicitly tagged one-time fix.
+    - Session #44 Invariant: Normal movement vector lock transitions, post-lifecycle spatial checks,
+      and active-turn movements are general spatial invariants and MUST NOT be falsely tagged with
+      retired Session #20–#36 one-time fix IDs unless an explicit `one_time_fix_id` was provided.
     """
-    fn = str(function_name or "").strip()
-    reason_low = str(trigger_reason or "").strip().lower()
-    pre_low = str(pre_location or "").strip().lower()
-    cand_low = str(candidate_location or "").strip().lower()
     det = details if isinstance(details, dict) else {}
     explicit_fix_id = str(det.get("one_time_fix_id") or "").strip()
     if explicit_fix_id and explicit_fix_id in SPATIAL_ONE_TIME_FIX_CATALOG:
@@ -7682,53 +8909,6 @@ def detect_one_time_fix_attribution(
             "target_location": meta["target_location"],
             "description": meta["description"],
         }
-
-    matched_fix_id = ""
-    if (
-        "post_lifecycle" in fn.lower()
-        or "post_lifecycle" in reason_low
-        or "blackout_divergence" in reason_low
-        or ("the core" in pre_low and "vespera's sanctuary" in cand_low)
-    ):
-        matched_fix_id = "session_36_campaign6_the_core_to_vesperas_sanctuary_post_lifecycle_override"
-    elif "central concourse" in cand_low and (
-        "quarter" in pre_low
-        or "concourse" in reason_low
-        or "expected" in reason_low
-        or "rubberband" in reason_low
-    ):
-        matched_fix_id = "session_35_campaign6_central_concourse_rubberband_override"
-    elif ("mortimer's quarters" in cand_low or "mortimer's private quarters" in cand_low) and (
-        "quarter" in reason_low
-        or "rival's vault" in pre_low
-        or "transit hub" in pre_low
-        or "expected" in reason_low
-    ):
-        matched_fix_id = "session_34_campaign6_mortimers_quarters_rubberband_override"
-    elif "semantic_collision" in reason_low or (
-        "rival's vault" in pre_low and "transit hub" in cand_low and "anchor_map" in fn.lower()
-    ):
-        matched_fix_id = "session_32_campaign6_rivals_vault_semantic_collision_override"
-    elif (
-        "movement_vector_lock" in fn.lower()
-        or "movement_vector_lock" in reason_low
-        or ("transit hub" in cand_low and ("vector_lock" in reason_low or "persisted_movement_vector_lock" in reason_low))
-    ):
-        matched_fix_id = "session_29_campaign6_transit_hub_movement_vector_lock_override"
-    elif "transit_target_state" in fn.lower() and "vespera's sanctuary" in cand_low:
-        matched_fix_id = "session_23_campaign6_arrival_completed_sanctuary_override"
-    elif "detect_transit_action" in fn.lower() and "vespera's sanctuary" in cand_low:
-        matched_fix_id = "session_20_campaign6_vespera_sanctuary_arrival_override"
-
-    if matched_fix_id and matched_fix_id in SPATIAL_ONE_TIME_FIX_CATALOG:
-        meta = SPATIAL_ONE_TIME_FIX_CATALOG[matched_fix_id]
-        return {
-            "is_one_time_fix": True,
-            "one_time_fix_id": matched_fix_id,
-            "session_introduced": meta["session_introduced"],
-            "target_location": meta["target_location"],
-            "description": meta["description"],
-        }
     return {
         "is_one_time_fix": False,
         "one_time_fix_id": "",
@@ -7736,6 +8916,64 @@ def detect_one_time_fix_attribution(
         "target_location": candidate_location,
         "description": "",
     }
+
+
+def deduplicate_position_debug_logs(
+    entries: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """
+    Session #46 Position Debug Log Deduplicator:
+    Collapses redundant consecutive and same-turn duplicate position-tracking entries that share the same
+    (campaign_id, turn_number, function_name, action_type, entity_name, pre_location, candidate_location,
+     post_location, location_changed, blocked_override, one_time_fix_id), incrementing `repeat_count` on
+    the retained canonical entry so `/analysis` stays concise and high-signal.
+    """
+    if not entries:
+        return []
+    deduped: List[Dict[str, Any]] = []
+    recent_turn_sig_map: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+    last_sig: Optional[Tuple[Any, ...]] = None
+
+    for raw in entries:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        cid = int(item.get("campaign_id") or 0)
+        t_num = int(item.get("turn_index") if item.get("turn_index") is not None else (item.get("turn_number") or 0))
+        fn = str(item.get("function_name") or "").strip()
+        act = str(item.get("action_type") or item.get("operation_type") or "").strip()
+        ent = str(item.get("entity_name") or "Mortimer Kramer").strip().lower()
+        pre_l = str(item.get("pre_location") or item.get("from_location") or "").strip().lower()
+        cand_l = str(item.get("candidate_location") or item.get("to_location") or item.get("post_location") or "").strip().lower()
+        post_l = str(item.get("post_location") or item.get("to_location") or "").strip().lower()
+        is_chg = bool(item.get("location_changed") or item.get("position_changed"))
+        is_blk = bool(item.get("blocked_override")) or ("BLOCKED" in act.upper())
+        fix_id = str(item.get("one_time_fix_id") or "").strip()
+
+        base_sig = (cid, fn, act, ent, pre_l, cand_l, post_l, is_chg, is_blk, fix_id)
+        turn_sig = (cid, t_num) + base_sig
+        inc = max(1, int(item.get("repeat_count") or 1))
+
+        if deduped and last_sig == base_sig:
+            prev = deduped[-1]
+            prev["repeat_count"] = max(1, int(prev.get("repeat_count") or 1)) + inc
+            prev["last_timestamp_utc"] = str(item.get("timestamp_utc") or prev.get("timestamp_utc") or "")
+            continue
+
+        if t_num > 0 and turn_sig in recent_turn_sig_map:
+            existing = recent_turn_sig_map[turn_sig]
+            existing["repeat_count"] = max(1, int(existing.get("repeat_count") or 1)) + inc
+            existing["last_timestamp_utc"] = str(item.get("timestamp_utc") or existing.get("timestamp_utc") or "")
+            last_sig = base_sig
+            continue
+
+        item["repeat_count"] = inc
+        deduped.append(item)
+        last_sig = base_sig
+        if t_num > 0:
+            recent_turn_sig_map[turn_sig] = item
+
+    return deduped
 
 
 def record_position_debug_log(
@@ -7769,10 +9007,13 @@ def record_position_debug_log(
     """
     Records a structured position-tracking or position-changing event into the in-memory ring buffer
     `POSITION_DEBUG_LOG_RING` (and persists to `position_debug_logs` in MariaDB when connected).
-    Accepts both top-level keyword conventions (`action_type`, `pre_location`, `post_location`, `trigger_reason`,
-    `turn_index`, `details`) and `CampaignDatabase` keyword conventions (`operation_type`, `from_location`,
-    `to_location`, `reason`, `caller`, `entity_type`, `turn_number`, `position_changed`, `one_time_fix_id`,
-    `one_time_fix_session`, `metadata`).
+    Session #46:
+    - Stamps `app_version` (`get_application_version_fingerprint()`) on every entry so `/analysis` can
+      isolate position telemetry to the current application version.
+    - When `debug_logging` is `OFF` and `not force_record`, skips read-only / `Changed = NO` check rows
+      unless an actual location mutation (`loc_changed`) or `is_blocked_override` occurred.
+    - Suppresses redundant duplicate entries within the recent window of the same turn, incrementing
+      `repeat_count` instead of polluting `POSITION_DEBUG_LOG_RING` and MariaDB.
     """
     global POSITION_DEBUG_LOG_SEQUENCE, POSITION_DEBUG_LOG_RING, _ACTIVE_POSITION_DEBUG_DB_REF
     dbg_on = is_debug_logging_enabled()
@@ -7785,7 +9026,14 @@ def record_position_debug_log(
     caller_s = str(caller or function_name or "").strip()
     ent_name_s = str(entity_name or "Mortimer Kramer").strip() or "Mortimer Kramer"
     ent_type_s = str(entity_type or "Protagonist").strip() or "Protagonist"
-    eff_turn = turn_index if turn_index is not None else (turn_number if turn_number is not None else 0)
+    eff_turn = int(turn_index if turn_index is not None else (turn_number if turn_number is not None else 0) or 0)
+    eff_cid = int(campaign_id) if campaign_id is not None else 0
+    fn_clean = str(function_name or "").strip()
+
+    try:
+        cur_app_ver = get_application_version_fingerprint()
+    except Exception:
+        cur_app_ver = ""
 
     if position_changed is not None:
         loc_changed = bool(position_changed)
@@ -7803,9 +9051,11 @@ def record_position_debug_log(
         merged_details.update(extra_kwargs)
     if one_time_fix_id and "one_time_fix_id" not in merged_details:
         merged_details["one_time_fix_id"] = one_time_fix_id
+    if cur_app_ver and "app_version" not in merged_details:
+        merged_details["app_version"] = cur_app_ver
 
     fix_attr = detect_one_time_fix_attribution(
-        function_name=function_name,
+        function_name=fn_clean,
         trigger_reason=reason_s,
         pre_location=pre_s,
         candidate_location=cand_s or post_s,
@@ -7816,14 +9066,14 @@ def record_position_debug_log(
     eff_is_fix = bool(eff_fix_id or fix_attr.get("is_one_time_fix"))
     is_blocked_override = "BLOCKED" in act_s.upper() or "BLOCKED" in reason_s.upper()
 
-    # When debug_logging is OFF and not forced, we still record actual position mutations, blocked overrides,
-    # and one-time-fix attributions in the ring buffer so `/analysis` never comes up empty, while skipping
-    # noisy no-op read polls unless debug_logging is ON.
-    if not dbg_on and not force_record and not loc_changed and not eff_is_fix and not is_blocked_override:
+    # Session #46: When debug_logging is OFF and not forced, only record actual position mutations or
+    # blocked overrides (never persist Changed=NO read-only detector or check rows).
+    if not dbg_on and not force_record and not loc_changed and not is_blocked_override:
         return {
             "recorded": False,
             "debug_logging_enabled": False,
-            "function_name": str(function_name or ""),
+            "app_version": cur_app_ver,
+            "function_name": fn_clean,
             "action_type": act_s,
             "operation_type": act_s,
             "pre_location": pre_s,
@@ -7835,18 +9085,56 @@ def record_position_debug_log(
             "position_changed": loc_changed,
         }
 
+    # Suppress redundant duplicate entries across the recent ring window for the same campaign/turn
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    dup_sig = (
+        eff_cid,
+        eff_turn,
+        fn_clean,
+        act_s,
+        ent_name_s.lower(),
+        pre_s.lower(),
+        cand_s.lower(),
+        post_s.lower(),
+        loc_changed,
+        is_blocked_override,
+        eff_fix_id,
+    )
+    for recent_entry in reversed(POSITION_DEBUG_LOG_RING[-8:]):
+        if not isinstance(recent_entry, dict):
+            continue
+        r_sig = (
+            int(recent_entry.get("campaign_id") or 0),
+            int(recent_entry.get("turn_index") if recent_entry.get("turn_index") is not None else (recent_entry.get("turn_number") or 0)),
+            str(recent_entry.get("function_name") or "").strip(),
+            str(recent_entry.get("action_type") or recent_entry.get("operation_type") or "").strip(),
+            str(recent_entry.get("entity_name") or "Mortimer Kramer").strip().lower(),
+            str(recent_entry.get("pre_location") or recent_entry.get("from_location") or "").strip().lower(),
+            str(recent_entry.get("candidate_location") or recent_entry.get("to_location") or recent_entry.get("post_location") or "").strip().lower(),
+            str(recent_entry.get("post_location") or recent_entry.get("to_location") or "").strip().lower(),
+            bool(recent_entry.get("location_changed") or recent_entry.get("position_changed")),
+            bool(recent_entry.get("blocked_override")),
+            str(recent_entry.get("one_time_fix_id") or "").strip(),
+        )
+        if r_sig == dup_sig:
+            recent_entry["repeat_count"] = max(1, int(recent_entry.get("repeat_count") or 1)) + 1
+            recent_entry["last_timestamp_utc"] = now_iso
+            return recent_entry
+
     POSITION_DEBUG_LOG_SEQUENCE += 1
     entry: Dict[str, Any] = {
         "seq_id": POSITION_DEBUG_LOG_SEQUENCE,
-        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "timestamp_utc": now_iso,
+        "app_version": cur_app_ver,
+        "repeat_count": 1,
         "debug_logging_enabled": dbg_on,
-        "campaign_id": int(campaign_id) if campaign_id is not None else 0,
-        "turn_index": int(eff_turn or 0),
-        "turn_number": int(eff_turn or 0),
+        "campaign_id": eff_cid,
+        "turn_index": eff_turn,
+        "turn_number": eff_turn,
         "world_clock_hours": round(float(world_clock_hours), 3) if world_clock_hours is not None else 0.0,
         "entity_name": ent_name_s,
         "entity_type": ent_type_s,
-        "function_name": str(function_name or "").strip(),
+        "function_name": fn_clean,
         "action_type": act_s,
         "operation_type": act_s,
         "pre_location": pre_s,
@@ -7870,7 +9158,7 @@ def record_position_debug_log(
     if len(POSITION_DEBUG_LOG_RING) > POSITION_DEBUG_LOG_RING_MAX_ENTRIES:
         POSITION_DEBUG_LOG_RING = POSITION_DEBUG_LOG_RING[-POSITION_DEBUG_LOG_RING_MAX_ENTRIES:]
 
-    if _ACTIVE_POSITION_DEBUG_DB_REF is not None and (dbg_on or loc_changed or eff_is_fix or is_blocked_override):
+    if _ACTIVE_POSITION_DEBUG_DB_REF is not None and (dbg_on or loc_changed or is_blocked_override):
         try:
             persist_fn = getattr(_ACTIVE_POSITION_DEBUG_DB_REF, "_persist_position_debug_log_row", None)
             if callable(persist_fn):
@@ -7887,24 +9175,44 @@ def get_position_debug_logs(
     *,
     only_changes: bool = False,
     include_db: bool = True,
+    current_version_only: bool = False,
+    current_app_version: Optional[str] = None,
+    deduplicate: bool = True,
     **extra_kwargs: Any,
 ) -> List[Dict[str, Any]]:
     """
     Returns chronological position debug log entries from `POSITION_DEBUG_LOG_RING` (and merges any
     MariaDB `position_debug_logs` rows when `include_db=True` and available).
+    When `current_version_only=True`, strictly excludes rows from prior application versions (including
+    legacy unversioned rows) so `/analysis` only inspects telemetry from the active codebase build.
     """
+    eff_cur_ver = str(current_app_version or "").strip()
+    if current_version_only and not eff_cur_ver:
+        try:
+            eff_cur_ver = get_application_version_fingerprint()
+        except Exception:
+            eff_cur_ver = ""
+
     rows = list(POSITION_DEBUG_LOG_RING)
     if include_db and _ACTIVE_POSITION_DEBUG_DB_REF is not None:
         try:
             db_fetch = getattr(_ACTIVE_POSITION_DEBUG_DB_REF, "get_position_debug_logs_db", None)
             if callable(db_fetch):
-                db_rows = db_fetch(limit=limit, campaign_id=campaign_id, only_changes=only_changes)
+                db_rows = db_fetch(
+                    limit=limit,
+                    campaign_id=campaign_id,
+                    only_changes=only_changes,
+                    current_version_only=current_version_only,
+                    current_app_version=eff_cur_ver,
+                    deduplicate=False,
+                )
                 if isinstance(db_rows, list) and db_rows:
                     seen_keys = {
                         (
                             str(r.get("timestamp_utc") or "")[:19],
                             str(r.get("function_name") or ""),
                             str(r.get("action_type") or r.get("operation_type") or ""),
+                            str(r.get("entity_name") or ""),
                             str(r.get("pre_location") or r.get("from_location") or ""),
                             str(r.get("post_location") or r.get("to_location") or ""),
                         )
@@ -7917,6 +9225,7 @@ def get_position_debug_logs(
                             str(dbr.get("timestamp_utc") or "")[:19],
                             str(dbr.get("function_name") or ""),
                             str(dbr.get("action_type") or dbr.get("operation_type") or ""),
+                            str(dbr.get("entity_name") or ""),
                             str(dbr.get("pre_location") or dbr.get("from_location") or ""),
                             str(dbr.get("post_location") or dbr.get("to_location") or ""),
                         )
@@ -7929,6 +9238,17 @@ def get_position_debug_logs(
     if campaign_id is not None and int(campaign_id) > 0:
         cid = int(campaign_id)
         rows = [r for r in rows if int(r.get("campaign_id") or 0) in (0, cid)]
+    if current_version_only and eff_cur_ver:
+        rows = [
+            r
+            for r in rows
+            if str(
+                r.get("app_version")
+                or (r.get("metadata") or {}).get("app_version")
+                or (r.get("details") or {}).get("app_version")
+                or ""
+            ).strip() == eff_cur_ver
+        ]
     if only_changes or only_changes_or_fixes:
         rows = [
             r
@@ -7937,7 +9257,9 @@ def get_position_debug_logs(
             or bool(r.get("is_one_time_fix") or r.get("one_time_fix_id"))
             or bool(r.get("blocked_override"))
         ]
-    rows.sort(key=lambda r: (int(r.get("seq_id") or 0), str(r.get("timestamp_utc") or "")))
+    rows.sort(key=lambda r: (str(r.get("timestamp_utc") or ""), int(r.get("seq_id") or 0)))
+    if deduplicate:
+        rows = deduplicate_position_debug_logs(rows)
     if limit and limit > 0 and len(rows) > limit:
         rows = rows[-limit:]
     return rows
@@ -7977,15 +9299,46 @@ def clear_position_debug_logs(
 def summarize_position_debug_logs_and_one_time_fix_conflicts(
     logs: Optional[List[Dict[str, Any]]] = None,
     current_location: str = "",
+    *,
+    current_version_only: bool = False,
+    current_app_version: Optional[str] = None,
+    deduplicate: bool = True,
 ) -> Dict[str, Any]:
     """
     Analyzes recorded position debug logs to detect:
     1. All functions that tracked or modified protagonist/NPC position.
     2. Which historical one-time fixes (`Session #20`–`Session #36`) fired or were blocked.
-    3. Multi-fix oscillation / tug-of-war chains (e.g. `The Core -> Transit Hub -> Mortimer's Quarters -> Central Concourse -> Vespera's Sanctuary`)
-       caused by accumulated one-time fixes competing across turn reconciliation or passive `export_full_state()` calls.
+    3. Multi-fix oscillation / tug-of-war chains caused by competing spatial rules.
     """
-    entries = list(logs if logs is not None else get_position_debug_logs(limit=250))
+    raw_entries = list(
+        logs
+        if logs is not None
+        else get_position_debug_logs(
+            limit=250,
+            current_version_only=current_version_only,
+            current_app_version=current_app_version,
+            deduplicate=deduplicate,
+        )
+    )
+    eff_cur_ver = str(current_app_version or "").strip()
+    if current_version_only and not eff_cur_ver:
+        try:
+            eff_cur_ver = get_application_version_fingerprint()
+        except Exception:
+            eff_cur_ver = ""
+    if current_version_only and eff_cur_ver and logs is not None:
+        raw_entries = [
+            r
+            for r in raw_entries
+            if isinstance(r, dict)
+            and str(
+                r.get("app_version")
+                or (r.get("metadata") or {}).get("app_version")
+                or (r.get("details") or {}).get("app_version")
+                or ""
+            ).strip() == eff_cur_ver
+        ]
+    entries = deduplicate_position_debug_logs(raw_entries) if deduplicate else raw_entries
     total_events = len(entries)
     mutation_events: List[Dict[str, Any]] = []
     blocked_override_events: List[Dict[str, Any]] = []
@@ -8032,15 +9385,15 @@ def summarize_position_debug_logs_and_one_time_fix_conflicts(
     )
 
     root_cause_diagnosis = (
-        "Accumulated Session #20-#36 one-time spatial fixes (Transit Hub movement-vector lock, Rival's Vault eviction, "
-        "Mortimer's Quarters rubber-band repair, Central Concourse eviction, and Post-Lifecycle The Core -> Vespera's Sanctuary hook) "
-        "previously executed unconditionally during both active turns and passive export_full_state() calls, scanning historical recent_turns "
-        "and hardcoded room eviction lists. Passive state exports and non-movement turns are now guarded so stale one-time fixes are blocked "
-        "(logged as BLOCKED_STALE_ONE_TIME_FIX_OVERRIDE) and every position-tracking or position-changing function is recorded for /analysis."
+        "Position debug telemetry is version-scoped (`app_version`) and deduplicated so `/analysis` isolates "
+        "actual spatial mutations and blocked overrides from the current application version without redundant "
+        "read-only detector polls or cross-version historical noise."
     )
 
     return {
         "debug_logging_enabled": is_debug_logging_enabled(),
+        "current_version_only": current_version_only,
+        "app_version_filter": eff_cur_ver,
         "current_location": str(current_location or "").strip(),
         "total_logged_events": total_events,
         "total_log_entries": total_events,
@@ -8068,26 +9421,69 @@ def format_position_debug_logs_markdown(
     *,
     debug_enabled: Optional[bool] = None,
     max_rows: int = 80,
+    current_version_only: bool = False,
+    current_app_version: Optional[str] = None,
+    deduplicate: bool = True,
     **extra_kwargs: Any,
 ) -> str:
     """
-    Formats all position-tracking and position-changing debug logs plus the accumulated one-time-fix
-    conflict diagnosis into a Markdown section ready to be packaged into `/analysis` reports.
+    Formats position-tracking and position-changing debug logs into a Markdown section for `/analysis` reports.
+    Supports `current_version_only=True` and `deduplicate=True` so redundant or prior-version entries are excluded.
     """
-    entries = list(logs if logs is not None else get_position_debug_logs(limit=max(200, int(max_rows or 80))))
+    eff_cur_ver = str(current_app_version or "").strip()
+    if current_version_only and not eff_cur_ver:
+        try:
+            eff_cur_ver = get_application_version_fingerprint()
+        except Exception:
+            eff_cur_ver = ""
+
+    raw_entries = list(
+        logs
+        if logs is not None
+        else get_position_debug_logs(
+            limit=max(200, int(max_rows or 80)),
+            current_version_only=current_version_only,
+            current_app_version=eff_cur_ver,
+            deduplicate=deduplicate,
+        )
+    )
+    if current_version_only and eff_cur_ver and logs is not None:
+        raw_entries = [
+            r
+            for r in raw_entries
+            if isinstance(r, dict)
+            and str(
+                r.get("app_version")
+                or (r.get("metadata") or {}).get("app_version")
+                or (r.get("details") or {}).get("app_version")
+                or ""
+            ).strip() == eff_cur_ver
+        ]
+    entries = deduplicate_position_debug_logs(raw_entries) if deduplicate else raw_entries
     eff_dbg = debug_logging_enabled if debug_logging_enabled is not None else debug_enabled
     dbg_flag = is_debug_logging_enabled() if eff_dbg is None else bool(eff_dbg)
-    summary = summarize_position_debug_logs_and_one_time_fix_conflicts(entries, current_location=current_location)
-    status_label = "ENABLED (`on`)" if dbg_flag else "DISABLED (`off` — mutation & one-time-fix guard telemetry still captured)"
+    summary = summarize_position_debug_logs_and_one_time_fix_conflicts(
+        entries,
+        current_location=current_location,
+        current_version_only=False,
+        deduplicate=False,
+    )
+    status_label = "ENABLED (`on`)" if dbg_flag else "DISABLED (`off` — mutation & guard telemetry only)"
+    scope_label = (
+        f"Current Version Only (`{eff_cur_ver}`, deduplicated)"
+        if current_version_only and eff_cur_ver
+        else ("All Versions (deduplicated)" if deduplicate else "All Versions (raw)")
+    )
 
     lines: List[str] = [
         f"## Position Tracking & Teleportation Debug Log Package (Debug Logging: {status_label})",
-        f"- **Debug Logging Setting (`/settings debug_logging`)**: `{ 'on' if dbg_flag else 'off' }` (toggle via `/settings debug_logging on|off|toggle` or `/settings \"Debug logging\" on|off|toggle`)",
+        f"- **Debug Logging Setting (`/settings debug_logging`)**: `{'on' if dbg_flag else 'off'}` (toggle via `/settings debug_logging on|off|toggle` or `/settings \"Debug logging\" on|off|toggle`)",
+        f"- **Log Scope**: {scope_label}",
         f"- **Authoritative Current Location**: `{summary['current_location'] or 'Unknown'}`",
         f"- **Total Position Debug Events Packaged**: `{summary['total_logged_events']}` (`{summary['total_mutation_events']}` location mutation(s), `{summary['total_blocked_stale_fix_overrides']}` blocked stale one-time-fix override(s))",
         f"- **Observed Transition Chain**: `{' -> '.join(summary['transition_chain']) if summary['transition_chain'] else (summary['current_location'] or 'No location mutations recorded')}`",
         f"- **Multi-Fix Tug-of-War / Oscillation Detected**: `{'YES' if summary['oscillation_or_tug_of_war_detected'] else 'NO'}`",
-        f"- **Accumulated One-Time Fix Diagnosis**: {summary['root_cause_diagnosis']}",
+        f"- **Telemetry Scope & Deduplication Summary**: {summary['root_cause_diagnosis']}",
     ]
 
     if summary["function_call_counts"]:
@@ -8108,13 +9504,19 @@ def format_position_debug_logs_markdown(
     lines.append("")
     lines.append("### Chronological Position-Tracking & Position-Changing Debug Log")
     if not entries:
-        lines.append("- *(No position debug events recorded yet in this session.)*")
+        lines.append(
+            f"- *(No position debug events recorded yet under current application version `{eff_cur_ver}`.)*"
+            if current_version_only and eff_cur_ver
+            else "- *(No position debug events recorded yet in this session.)*"
+        )
     else:
         row_cap = max(1, int(max_rows or 80))
         lines.append("| # | Timestamp (UTC) | Function | Action | Entity | Pre-Location | Candidate | Post-Location | Changed | One-Time Fix Attribution | Trigger Reason |")
         lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
         for row in entries[-row_cap:]:
             seq = row.get("seq_id", "")
+            rep_cnt = max(1, int(row.get("repeat_count") or 1))
+            seq_lbl = f"{seq} (x{rep_cnt})" if rep_cnt > 1 else f"{seq}"
             ts = str(row.get("timestamp_utc") or "")[-15:]
             fn = str(row.get("function_name") or "")
             act = str(row.get("action_type") or row.get("operation_type") or "")
@@ -8129,7 +9531,7 @@ def format_position_debug_logs_markdown(
             if row.get("one_time_fix_session"):
                 fix_lbl = f"{row.get('one_time_fix_session')}: {fix_lbl}"
             reason_txt = str(row.get("trigger_reason") or row.get("reason") or "—").replace("|", "/").replace("\n", " ")[:110]
-            lines.append(f"| `{seq}` | `{ts}` | `{fn}` | `{act}` | `{ent}` | `{pre_l}` | `{cand_l}` | `{post_l}` | `{chg}` | `{fix_lbl}` | {reason_txt} |")
+            lines.append(f"| `{seq_lbl}` | `{ts}` | `{fn}` | `{act}` | `{ent}` | `{pre_l}` | `{cand_l}` | `{post_l}` | `{chg}` | `{fix_lbl}` | {reason_txt} |")
 
     return "\n".join(lines)
 
@@ -8291,29 +9693,8 @@ def evaluate_post_lifecycle_spatial_validation_and_equipment_consolidation(
             has_completed_sleep_lifecycle = True
             break
 
-    combined_low = f"{player_input or ''} {narrative_text or ''}".lower()
-    if not expected_anchor and (
-        "vespera's sanctuary" in combined_low
-        or "vesperas sanctuary" in combined_low
-    ):
-        if cur_can.lower() == "the core" or has_completed_sleep_lifecycle or not cur_can:
-            expected_anchor = "Vespera's Sanctuary"
-        else:
-            record_position_debug_log(
-                function_name="evaluate_post_lifecycle_spatial_validation_and_equipment_consolidation",
-                action_type="BLOCKED_STALE_ONE_TIME_FIX_OVERRIDE",
-                pre_location=cur_can,
-                candidate_location="Vespera's Sanctuary",
-                post_location=cur_can,
-                trigger_reason="blocked_passive_sanctuary_mention_from_overriding_settled_location",
-                entity_name=pc_nm,
-                details={
-                    "one_time_fix_id": "session_36_campaign6_the_core_to_vesperas_sanctuary_post_lifecycle_override",
-                    "has_completed_sleep_lifecycle": has_completed_sleep_lifecycle,
-                },
-            )
-
-    authoritative_anchor = expected_anchor or cur_can or "Vespera's Sanctuary"
+    # Session #44: Retired Session #36 "The Core" -> "Vespera's Sanctuary" one-time fix removed.
+    authoritative_anchor = expected_anchor or cur_can or "Arboreal Matriarch Approach"
     blackout_divergence_repaired = bool(
         expected_anchor and cur_can and cur_can.lower() != expected_anchor.lower()
     )
@@ -8332,11 +9713,6 @@ def evaluate_post_lifecycle_spatial_validation_and_equipment_consolidation(
         details={
             "has_completed_sleep_lifecycle": has_completed_sleep_lifecycle,
             "blackout_divergence_repaired": blackout_divergence_repaired,
-            "one_time_fix_id": (
-                "session_36_campaign6_the_core_to_vesperas_sanctuary_post_lifecycle_override"
-                if blackout_divergence_repaired and "vespera's sanctuary" in authoritative_anchor.lower()
-                else ""
-            ),
         },
     )
 
@@ -8453,9 +9829,10 @@ def detect_expected_or_quarters_destination_from_context(
     world_state: Optional[Dict[str, str]] = None,
     world_clock_hours: float = 0.0,
     situational_needs: Optional[List[Dict[str, Any]]] = None,
+    known_locations: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """
-    Session #34, #35, #36 & #37 Location-Agnostic Expected-Location & Narrative Arrival Authority Detector:
+    Session #34, #35, #36, #37 & #40 Location-Agnostic Expected-Location & Narrative Arrival Authority Detector:
     Detects when the player, narrative arrival cue, `[HUD_SYNC: loc=...]`, or location-coupled
     `situational_needs` indicates the protagonist has moved to or expects to be at a specific destination.
     - CRITICAL SESSION #37 ANTI-TUG-OF-WAR INVARIANT:
@@ -8463,13 +9840,20 @@ def detect_expected_or_quarters_destination_from_context(
       (`player_input == ""` and `narrative_text == ""`) or when a room name is passively mentioned without
       movement verbs, `[HUD_SYNC: loc=...]`, or `EXPECTED_LOCATION_CORRECTION_REGEX`, logging
       `BLOCKED_STALE_ONE_TIME_FIX_OVERRIDE` via `record_position_debug_log`.
+    - CRITICAL SESSION #40 NON-SPATIAL PROSE-FRAGMENT & ICU TRANSIT HEALER:
+      Detects when `current_location` was polluted by a non-spatial prose fragment (e.g. `'Need more than a medkit'`,
+      `'A blur of medical expertise'`, `'A blur of diagnostic checks'`, `'High gear'`, `'a low drip to maintain her glucose levels'`,
+      `'Transit to ICU'`, `"Intensive Care Unit's front portal"`) and deterministically heals it to `'Intensive Care Unit'`.
     """
     p_txt = str(player_input or "").strip()
     n_txt = str(narrative_text or "").strip()
-    cur_loc = normalize_canonical_station_location_name(current_location) or str(current_location or "").strip()
+    raw_cur = str(current_location or "").strip()
+    cur_is_corrupted_prose = is_corrupted_or_non_spatial_location(raw_cur)
+    cur_loc = normalize_canonical_station_location_name(raw_cur)
     is_passive_call = not p_txt and not n_txt
     cur_is_valid_non_vault = bool(
         cur_loc
+        and not cur_is_corrupted_prose
         and not any(vk in cur_loc.lower() for vk in ("rival's vault", "rivals vault", "rival's sphere", "service access corridor"))
     )
 
@@ -8499,9 +9883,10 @@ def detect_expected_or_quarters_destination_from_context(
                 record_position_debug_log(
                     function_name="detect_expected_or_quarters_destination_from_context",
                     action_type="EXPECTED_LOCATION_CORRECTION_MATCH",
-                    pre_location=cur_loc,
+                    pre_location=raw_cur or cur_loc,
                     candidate_location=cand_exp,
-                    post_location=cand_exp,
+                    post_location=raw_cur or cur_loc,
+                    position_changed=False,
                     trigger_reason=f"EXPECTED_LOCATION_CORRECTION_REGEX matched '{cand_exp}' (complained_stale_loc='{complained_stale_loc}')",
                     world_clock_hours=world_clock_hours,
                 )
@@ -8520,9 +9905,10 @@ def detect_expected_or_quarters_destination_from_context(
                 record_position_debug_log(
                     function_name="detect_expected_or_quarters_destination_from_context",
                     action_type="HUD_SYNC_LOCATION_AUTHORITY",
-                    pre_location=cur_loc,
+                    pre_location=raw_cur or cur_loc,
                     candidate_location=hud_loc,
-                    post_location=hud_loc,
+                    post_location=raw_cur or cur_loc,
+                    position_changed=False,
                     trigger_reason=f"Current-turn [HUD_SYNC: loc={hud_loc}] authority",
                     world_clock_hours=world_clock_hours,
                 )
@@ -8532,6 +9918,50 @@ def detect_expected_or_quarters_destination_from_context(
     for blob in (p_txt, n_txt):
         if not blob:
             continue
+        m_icu = re.search(
+            r"\b(?:go(?:ing)?|went|walk(?:ing|ed|s)?|head(?:ing|ed|s)?|mov(?:ing|ed|es|e)?|step(?:ping|ped|s)?|"
+            r"enter(?:ing|ed|s)?|arriv(?:ing|ed|es|e)?|reach(?:ing|ed|es)?|rush(?:ing|ed|es)?|sprint(?:ing|ed|s)?|"
+            r"carry(?:ing)?|carried|bring(?:ing)?|brought|transport(?:ing|ed)?|in|at|into|to|toward(?:s)?|inside)\s+"
+            r"(?:the\s+)?(?:intensive\s+care\s+unit(?:['’]?s\s+front\s+portal)?|icu)\b",
+            blob,
+            re.IGNORECASE,
+        )
+        if m_icu and (not complained_stale_loc or "intensive care" not in complained_stale_loc.lower()):
+            record_position_debug_log(
+                function_name="detect_expected_or_quarters_destination_from_context",
+                action_type="EXPLICIT_MOVEMENT_TO_ICU",
+                pre_location=raw_cur or cur_loc,
+                candidate_location="Intensive Care Unit",
+                post_location=raw_cur or cur_loc,
+                position_changed=False,
+                trigger_reason="Explicit movement/arrival phrase to Intensive Care Unit in active turn",
+                world_clock_hours=world_clock_hours,
+            )
+            return "Intensive Care Unit"
+        m_qualified_dest = re.search(
+            r"\b(?:go(?:ing)?|went|walk(?:ing|ed|s)?|head(?:ing|ed|s)?|mov(?:ing|ed|es|e)?|step(?:ping|ped|s)?|"
+            r"enter(?:ing|ed|s)?|arriv(?:ing|ed|es|e)?|reach(?:ing|ed|es)?|inside|into|toward(?:s)?)\s+"
+            r"(?:the\s+|his\s+|her\s+|their\s+|our\s+|my\s+)?"
+            r"((?:[A-Z][a-z0-9_-]+['’]s\s+)?(?:new|newly\s+built|rebuilt|second|third|upper|lower|north|south|east|west|inner|outer|auxiliary)\s+"
+            r"[A-Za-z][A-Za-z0-9_-]{2,}(?:\s+(?:bay|lab|laboratory|sanctuary|quarters|chamber|suite|ward|observatory|dome|workshop|hall|wing|annex|vault|core|deck|room))?)\b",
+            blob,
+            re.IGNORECASE,
+        )
+        if m_qualified_dest:
+            raw_qual_cand = m_qualified_dest.group(1).strip()
+            resolved_qual = resolve_canonical_destination_location(raw_qual_cand, known_locations=known_locations) or format_dynamic_location_display_name(raw_qual_cand)
+            if resolved_qual and is_valid_spatial_location_candidate(resolved_qual):
+                record_position_debug_log(
+                    function_name="detect_expected_or_quarters_destination_from_context",
+                    action_type="EXPLICIT_MOVEMENT_TO_QUALIFIED_LOCATION",
+                    pre_location=raw_cur or cur_loc,
+                    candidate_location=resolved_qual,
+                    post_location=raw_cur or cur_loc,
+                    position_changed=False,
+                    trigger_reason=f"Explicit movement/arrival phrase to qualified location '{resolved_qual}' in active turn",
+                    world_clock_hours=world_clock_hours,
+                )
+                return resolved_qual
         m_sanctuary = re.search(
             r"\b(?:go(?:ing)?|went|walk(?:ing|ed|s)?|head(?:ing|ed|s)?|mov(?:ing|ed|es|e)?|step(?:ping|ped|s)?|"
             r"enter(?:ing|ed|s)?|arriv(?:ing|ed|es|e)?|reach(?:ing|ed|es)?|wake|woke|waking|in|at|into|to|toward(?:s)?)\s+"
@@ -8544,9 +9974,10 @@ def detect_expected_or_quarters_destination_from_context(
             record_position_debug_log(
                 function_name="detect_expected_or_quarters_destination_from_context",
                 action_type="EXPLICIT_MOVEMENT_TO_SANCTUARY",
-                pre_location=cur_loc,
+                pre_location=raw_cur or cur_loc,
                 candidate_location=dest_s,
-                post_location=dest_s,
+                post_location=raw_cur or cur_loc,
+                position_changed=False,
                 trigger_reason="Explicit movement/arrival phrase to Vespera's Sanctuary in active turn",
                 world_clock_hours=world_clock_hours,
             )
@@ -8562,9 +9993,10 @@ def detect_expected_or_quarters_destination_from_context(
             record_position_debug_log(
                 function_name="detect_expected_or_quarters_destination_from_context",
                 action_type="EXPLICIT_MOVEMENT_TO_CONCOURSE",
-                pre_location=cur_loc,
+                pre_location=raw_cur or cur_loc,
                 candidate_location="Central Concourse",
-                post_location="Central Concourse",
+                post_location=raw_cur or cur_loc,
+                position_changed=False,
                 trigger_reason="Explicit movement/arrival phrase to Central Concourse in active turn",
                 world_clock_hours=world_clock_hours,
             )
@@ -8574,164 +10006,55 @@ def detect_expected_or_quarters_destination_from_context(
                 record_position_debug_log(
                     function_name="detect_expected_or_quarters_destination_from_context",
                     action_type="EXPLICIT_MOVEMENT_TO_QUARTERS",
-                    pre_location=cur_loc,
+                    pre_location=raw_cur or cur_loc,
                     candidate_location="Mortimer's Quarters",
-                    post_location="Mortimer's Quarters",
+                    post_location=raw_cur or cur_loc,
+                    position_changed=False,
                     trigger_reason="MORTIMERS_QUARTERS_INTENT_REGEX matched active turn",
                     world_clock_hours=world_clock_hours,
                 )
                 return "Mortimer's Quarters"
 
-    # 4. Check location-coupled situational_needs or explicit narrative context mentions
-    #    Session #37 Guard: Only allow bare room substring mentions to override `cur_loc` if:
-    #    (a) the user explicitly complained about `complained_stale_loc`, OR
-    #    (b) `cur_loc` is empty / Rival's Vault / The Core during a sanctuary complaint, OR
-    #    (c) `cur_loc` already matches that room.
-    combined_low = f"{p_txt} {n_txt}".lower()
-    allow_context_mention_override = bool(
-        complained_stale_loc
-        or not cur_is_valid_non_vault
-        or cur_loc.lower() == "the core"
-    )
-    if "vespera's sanctuary" in combined_low or "vesperas sanctuary" in combined_low:
-        if not complained_stale_loc or "sanctuary" not in complained_stale_loc.lower():
-            cand_sanc = "Vespera's Sanctuary - Velvet Workbench" if "velvet workbench" in combined_low else "Vespera's Sanctuary"
-            if allow_context_mention_override or cur_loc.lower() == cand_sanc.lower():
-                record_position_debug_log(
-                    function_name="detect_expected_or_quarters_destination_from_context",
-                    action_type="CONTEXT_MENTION_SANCTUARY_OVERRIDE",
-                    pre_location=cur_loc,
-                    candidate_location=cand_sanc,
-                    post_location=cand_sanc,
-                    trigger_reason="Narrative/complaint context mention of Vespera's Sanctuary with stale/core/unanchored pre-location",
-                    world_clock_hours=world_clock_hours,
-                    details={"one_time_fix_id": "session_36_campaign6_the_core_to_vesperas_sanctuary_post_lifecycle_override"},
+    # 3b. Session #40, #44 & #46 Self-Healing for Corrupted Non-Spatial Prose Fragments or State Phrases
+    if cur_is_corrupted_prose:
+        prior_anchor = resolve_prior_valid_spatial_anchor(
+            world_state=world_state,
+            recent_turns=recent_turns,
+            raw_corrupted=raw_cur,
+            default_fallback=(
+                "Arboreal Matriarch Approach"
+                if (
+                    "rapid-fire" in raw_cur.lower()
+                    or "wakefulness" in raw_cur.lower()
+                    or "state of " in raw_cur.lower()
+                    or "arboreal matriarch" in f"{p_txt} {n_txt}".lower()
+                    or "ophiuchus reach at a later time" in raw_cur.lower()
                 )
-                return cand_sanc
-            else:
-                record_position_debug_log(
-                    function_name="detect_expected_or_quarters_destination_from_context",
-                    action_type="BLOCKED_STALE_ONE_TIME_FIX_OVERRIDE",
-                    pre_location=cur_loc,
-                    candidate_location=cand_sanc,
-                    post_location=cur_loc,
-                    trigger_reason="Blocked bare mention of Vespera's Sanctuary from overriding valid stationary location without movement verb",
-                    world_clock_hours=world_clock_hours,
-                    details={"one_time_fix_id": "session_36_campaign6_the_core_to_vesperas_sanctuary_post_lifecycle_override"},
-                )
-    if "central concourse" in combined_low or "concourse geometry" in combined_low:
-        if not complained_stale_loc or complained_stale_loc.lower() != "central concourse":
-            if allow_context_mention_override or cur_loc.lower() in ("mortimer's quarters", "mortimer's private quarters", "central concourse"):
-                record_position_debug_log(
-                    function_name="detect_expected_or_quarters_destination_from_context",
-                    action_type="CONTEXT_MENTION_CONCOURSE_OVERRIDE",
-                    pre_location=cur_loc,
-                    candidate_location="Central Concourse",
-                    post_location="Central Concourse",
-                    trigger_reason="Context mention of Central Concourse / concourse geometry",
-                    world_clock_hours=world_clock_hours,
-                    details={"one_time_fix_id": "session_35_campaign6_central_concourse_rubberband_override"},
-                )
-                return "Central Concourse"
-            else:
-                record_position_debug_log(
-                    function_name="detect_expected_or_quarters_destination_from_context",
-                    action_type="BLOCKED_STALE_ONE_TIME_FIX_OVERRIDE",
-                    pre_location=cur_loc,
-                    candidate_location="Central Concourse",
-                    post_location=cur_loc,
-                    trigger_reason="Blocked bare mention of Central Concourse from overriding valid stationary location without movement verb",
-                    world_clock_hours=world_clock_hours,
-                    details={"one_time_fix_id": "session_35_campaign6_central_concourse_rubberband_override"},
-                )
-    for sn in list(situational_needs or []):
-        if not isinstance(sn, dict):
-            continue
-        sn_blob = f"{sn.get('need_name', '')} {sn.get('trigger_context', '')}".lower()
-        if "concourse geometry" in sn_blob and ("concourse" in combined_low or "crystalline lattice" in combined_low):
-            if not complained_stale_loc or complained_stale_loc.lower() != "central concourse":
-                return "Central Concourse"
-
-    # 5. Inspect recent_turns[:2] ONLY when NOT a passive state export over an already-settled non-vault location,
-    #    or when cur_loc is still stuck on the complained_stale_loc from that turn.
-    for idx_rt, rt in enumerate(list(recent_turns or [])[:2]):
-        if not isinstance(rt, dict):
-            continue
-        rt_u = str(rt.get("user_input") or rt.get("userInput") or "").strip()
-        rt_n = str(rt.get("narrative_output") or rt.get("narrativeOutput") or "").strip()
-        rt_stale_match = STALE_INDICATED_LOCATION_COMPLAINT_REGEX.search(f"{rt_u} {rt_n}")
-        rt_complained_loc = (
-            normalize_canonical_station_location_name(rt_stale_match.group(1) or "")
-            if rt_stale_match
-            else ""
+                else "Intensive Care Unit"
+            ),
         )
-        if rt_u:
-            m_rt_exp = EXPECTED_LOCATION_CORRECTION_REGEX.search(rt_u)
-            if m_rt_exp:
-                rt_cand = normalize_canonical_station_location_name(m_rt_exp.group(1) or "")
-                if (
-                    rt_cand
-                    and "rival's vault" not in rt_cand.lower()
-                    and (not complained_stale_loc or rt_cand.lower() != complained_stale_loc.lower())
-                ):
-                    # Only apply historical recent_turns correction if cur_loc is empty, Rival's Vault, or still stuck at the complained location
-                    if not cur_is_valid_non_vault or (rt_complained_loc and cur_loc.lower() == rt_complained_loc.lower()) or cur_loc.lower() == rt_cand.lower():
-                        record_position_debug_log(
-                            function_name="detect_expected_or_quarters_destination_from_context",
-                            action_type="RECENT_TURN_EXPECTED_CORRECTION",
-                            pre_location=cur_loc,
-                            candidate_location=rt_cand,
-                            post_location=rt_cand,
-                            trigger_reason=f"recent_turns[{idx_rt}] expected-location correction applied for stuck location '{cur_loc}'",
-                            world_clock_hours=world_clock_hours,
-                        )
-                        return rt_cand
-                    else:
-                        record_position_debug_log(
-                            function_name="detect_expected_or_quarters_destination_from_context",
-                            action_type="BLOCKED_STALE_ONE_TIME_FIX_OVERRIDE",
-                            pre_location=cur_loc,
-                            candidate_location=rt_cand,
-                            post_location=cur_loc,
-                            trigger_reason=(
-                                f"Blocked historical recent_turns[{idx_rt}] expected-location fix ('{rt_cand}') from overriding "
-                                f"already-settled location '{cur_loc}' (is_passive_call={is_passive_call})"
-                            ),
-                            world_clock_hours=world_clock_hours,
-                        )
-        if rt_n and idx_rt == 0:
-            m_rt_hud = re.search(r"\bloc\s*=\s*([^\]|\n]+)", rt_n, re.IGNORECASE)
-            if m_rt_hud:
-                rt_hud_loc = normalize_canonical_station_location_name(m_rt_hud.group(1) or "")
-                if (
-                    rt_hud_loc
-                    and "rival's vault" not in rt_hud_loc.lower()
-                    and (not complained_stale_loc or rt_hud_loc.lower() != complained_stale_loc.lower())
-                ):
-                    if not is_passive_call or not cur_is_valid_non_vault:
-                        record_position_debug_log(
-                            function_name="detect_expected_or_quarters_destination_from_context",
-                            action_type="RECENT_TURN_HUD_SYNC_FALLBACK",
-                            pre_location=cur_loc,
-                            candidate_location=rt_hud_loc,
-                            post_location=rt_hud_loc,
-                            trigger_reason="recent_turns[0] [HUD_SYNC: loc=...] applied",
-                            world_clock_hours=world_clock_hours,
-                        )
-                        return rt_hud_loc
-                    elif rt_hud_loc.lower() != cur_loc.lower():
-                        record_position_debug_log(
-                            function_name="detect_expected_or_quarters_destination_from_context",
-                            action_type="BLOCKED_STALE_ONE_TIME_FIX_OVERRIDE",
-                            pre_location=cur_loc,
-                            candidate_location=rt_hud_loc,
-                            post_location=cur_loc,
-                            trigger_reason=(
-                                f"Blocked passive recent_turns[0] HUD_SYNC ('{rt_hud_loc}') from overriding settled DB location '{cur_loc}'"
-                            ),
-                            world_clock_hours=world_clock_hours,
-                        )
+        healed_loc = heal_corrupted_spatial_location(
+            raw_cur,
+            fallback_location=prior_anchor,
+            world_state=world_state,
+            recent_turns=recent_turns,
+        )
+        record_position_debug_log(
+            function_name="detect_expected_or_quarters_destination_from_context",
+            action_type="NON_SPATIAL_PROSE_FRAGMENT_HEALED",
+            pre_location=raw_cur,
+            candidate_location=healed_loc,
+            post_location=healed_loc,
+            position_changed=bool(raw_cur.lower() != healed_loc.lower()),
+            trigger_reason=f"Healed non-spatial prose fragment or state phrase '{raw_cur}' -> '{healed_loc}'",
+            world_clock_hours=world_clock_hours,
+        )
+        return healed_loc
 
+    # Session #44: Retired Session #34/#35/#36 bare room-mention overrides and historical recent_turns
+    # room-eviction overrides have been permanently removed from EternalFiction.py so only current-turn
+    # explicit movement verbs, current-turn [HUD_SYNC: loc=...], explicit expected-location corrections,
+    # or corrupted-prose healing can relocate the protagonist.
     return ""
 
 
@@ -8749,18 +10072,21 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
     situational_needs: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
-    Session #32, #34, #35, #36 & #37 Location-Agnostic Spatial Anchor Validation, Location-State Namespace,
+    Session #32, #34, #35, #36, #37 & #40 Location-Agnostic Spatial Anchor Validation, Location-State Namespace,
     Narrative Arrival Authority & Position Debug Telemetry Engine:
     1. Decouples physical Location IDs (`location_id`, `location_uid`) from semantic names (`physical_name`,
        `semantic_name`, `namespaced_state`) in `spatial_anchor_map`.
-    2. Supports ANY valid station destination (including `"Vespera's Sanctuary"`, `'Central Concourse'`,
-       `'Mortimer's Quarters'`, `'Transit Hub - Teleporter Aperture'`, `'The Core'`, `'Industrial Sector'`,
-       or any dynamic location) as an authoritative protagonist anchor without sticky-locking to a previous room.
-    3. Records every anchor resolution, semantic collision check, and expected-location relocation via
-       `record_position_debug_log`.
+    2. Supports ANY valid station destination (including `'Intensive Care Unit'`, `"Vespera's Sanctuary"`,
+       `'Central Concourse'`, `'Mortimer's Quarters'`, `'Transit Hub - Teleporter Aperture'`, `'The Core'`,
+       `'Industrial Sector'`, or any dynamic location) as an authoritative protagonist anchor without
+       sticky-locking to a previous room.
+    3. Rejects and heals non-spatial prose fragments (e.g., `'Need more than a medkit'`, `'A blur of medical expertise'`,
+       `'High gear'`, `'a low drip to maintain her glucose levels'`, `'Transit to ICU'`) to `'Intensive Care Unit'`.
     """
     p_low = str(player_input or "").strip().lower()
-    cur_loc_str = normalize_canonical_station_location_name(current_location) or str(current_location or "").strip()
+    raw_cur_loc = str(current_location or "").strip()
+    cur_loc_is_corrupted = is_corrupted_or_non_spatial_location(raw_cur_loc)
+    cur_loc_str = normalize_canonical_station_location_name(raw_cur_loc)
     explicit_vault_transit_requested = bool(
         re.search(
             r"\b(?:go(?:ing)?|walk(?:ing)?|head(?:ing)?|move|moving|travel(?:ing)?|teleport(?:ing)?|enter(?:ing)?|return(?:ing)?)\s+"
@@ -8773,6 +10099,8 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
 
     pc_in_vault = False
     pc_person_loc = ""
+    pc_raw_person_loc = ""
+    companion_stuck_in_icu_transit = False
     for pr in list(people or []):
         if not isinstance(pr, dict):
             continue
@@ -8786,10 +10114,14 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
             or "protagonist" in p_role
             or "player character" in p_role
         ):
-            if p_loc and not pc_person_loc:
-                pc_person_loc = normalize_canonical_station_location_name(p_loc) or p_loc
+            if p_loc and not pc_raw_person_loc:
+                pc_raw_person_loc = p_loc
+                pc_person_loc = normalize_canonical_station_location_name(p_loc)
             if "rival's vault" in p_loc_low or "rivals vault" in p_loc_low or "rival's sphere" in p_loc_low:
                 pc_in_vault = True
+        else:
+            if "transit to icu" in p_loc_low or "intensive care unit" in p_loc_low or p_loc_low == "icu":
+                companion_stuck_in_icu_transit = True
 
     loc_is_vault = any(
         vk in cur_loc_str.lower()
@@ -8805,7 +10137,7 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
     )
 
     expected_dest = detect_expected_or_quarters_destination_from_context(
-        current_location=cur_loc_str or pc_person_loc,
+        current_location=raw_cur_loc or pc_raw_person_loc,
         player_input=player_input,
         narrative_text=narrative_text,
         recent_turns=recent_turns,
@@ -8822,8 +10154,24 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
     if expected_dest:
         authoritative_anchor = expected_dest
         anchor_reason = f"expected_destination_resolved ({expected_dest})"
+    elif cur_loc_is_corrupted or (pc_raw_person_loc and is_corrupted_or_non_spatial_location(pc_raw_person_loc)):
+        corrupted_src = raw_cur_loc or pc_raw_person_loc
+        prior_anchor = resolve_prior_valid_spatial_anchor(
+            world_state=world_state,
+            recent_turns=recent_turns,
+            known_locations=[str(lr.get("name") or "") for lr in list(locations or []) if isinstance(lr, dict)],
+            raw_corrupted=corrupted_src,
+            default_fallback="Arboreal Matriarch Approach" if ("wakefulness" in corrupted_src.lower() or "state of " in corrupted_src.lower()) else "Intensive Care Unit",
+        )
+        authoritative_anchor = heal_corrupted_spatial_location(
+            corrupted_src,
+            fallback_location=prior_anchor,
+            world_state=world_state,
+            recent_turns=recent_turns,
+        )
+        anchor_reason = f"healed_corrupted_non_spatial_location ({corrupted_src} -> {authoritative_anchor})"
     elif collision_detected or not cur_loc_str:
-        authoritative_anchor = "Transit Hub - Teleporter Aperture"
+        authoritative_anchor = "Intensive Care Unit" if companion_stuck_in_icu_transit else "Transit Hub - Teleporter Aperture"
         anchor_reason = (
             "semantic_collision_relocated_from_rivals_vault"
             if collision_detected
@@ -8834,11 +10182,13 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
         anchor_reason = "preserved_current_location"
 
     relocated_to_expected = bool(
-        expected_dest
+        (expected_dest or cur_loc_is_corrupted)
         and (
             not cur_loc_str
-            or cur_loc_str.lower() != expected_dest.lower()
-            or (pc_person_loc and pc_person_loc.lower() != expected_dest.lower())
+            or cur_loc_is_corrupted
+            or cur_loc_str.lower() != authoritative_anchor.lower()
+            or (pc_person_loc and pc_person_loc.lower() != authoritative_anchor.lower())
+            or (pc_raw_person_loc and pc_raw_person_loc.lower() != authoritative_anchor.lower())
             or collision_detected
         )
     )
@@ -8850,7 +10200,7 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
             if relocated_to_expected
             else ("ANCHOR_VAULT_COLLISION_EVICTION" if collision_detected else "ANCHOR_MAP_EVALUATED")
         ),
-        pre_location=cur_loc_str or pc_person_loc,
+        pre_location=raw_cur_loc or pc_raw_person_loc,
         candidate_location=expected_dest or authoritative_anchor,
         post_location=authoritative_anchor,
         trigger_reason=anchor_reason,
@@ -8859,6 +10209,7 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
         details={
             "semantic_collision_detected": collision_detected,
             "protagonist_relocated_to_expected_location": relocated_to_expected,
+            "cur_loc_is_corrupted": cur_loc_is_corrupted,
             "pc_person_loc": pc_person_loc,
             "expected_dest": expected_dest,
         },
@@ -8870,12 +10221,16 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
     core_loc_id = 109
     sanctuary_loc_id = 204
     quarters_loc_id = 308
+    icu_loc_id = 410
     vault_loc_id = 505
     for lr in list(locations or []):
         if not isinstance(lr, dict):
             continue
-        ln_low = re.sub(r"['’`]", "'", str(lr.get("name") or lr.get("location_name") or "").strip().lower())
+        ln_raw = str(lr.get("name") or lr.get("location_name") or "").strip()
+        ln_low = re.sub(r"['’`]", "'", ln_raw.lower())
         lid_val = _safe_int(lr.get("location_id"), 0)
+        if extract_location_instance_qualifiers(ln_raw):
+            continue
         if ("transit hub" in ln_low or "teleporter aperture" in ln_low) and lid_val > 0:
             th_loc_id = lid_val
         elif ("central concourse" in ln_low or ln_low == "concourse") and lid_val > 0:
@@ -8888,6 +10243,8 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
             sanctuary_loc_id = lid_val
         elif ("mortimer's quarter" in ln_low or "mortimers quarter" in ln_low or "private quarter" in ln_low) and lid_val > 0:
             quarters_loc_id = lid_val
+        elif ("intensive care unit" in ln_low or ln_low == "icu") and lid_val > 0:
+            icu_loc_id = lid_val
         elif ("rival's vault" in ln_low or "rivals vault" in ln_low) and lid_val > 0:
             vault_loc_id = lid_val
 
@@ -8921,6 +10278,11 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
         "Mortimer's Quarters",
         "MORTIMERS_QUARTERS_SANCTUARY",
     )
+    icu_namespaced_state = format_namespaced_location_state(
+        icu_loc_id,
+        "Intensive Care Unit",
+        "INTENSIVE_CARE_UNIT_CLINICAL",
+    )
     vault_namespaced_state = format_namespaced_location_state(
         vault_loc_id,
         "The Rival's Vault",
@@ -8928,14 +10290,18 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
     )
 
     auth_low = re.sub(r"['’`]", "'", authoritative_anchor.lower())
-    is_at_th = auth_low == "transit hub - teleporter aperture"
-    is_at_concourse = auth_low == "central concourse"
-    is_at_sanctuary = "vespera's sanctuary" in auth_low or "vesperas sanctuary" in auth_low
-    is_at_core = auth_low in ("the core", "core")
-    is_at_industrial = "industrial sector" in auth_low
-    is_at_quarters = auth_low in ("mortimer's quarters", "mortimer's private quarters")
+    auth_has_qual = bool(extract_location_instance_qualifiers(authoritative_anchor))
+    is_at_th = (not auth_has_qual) and auth_low == "transit hub - teleporter aperture"
+    is_at_concourse = (not auth_has_qual) and auth_low == "central concourse"
+    is_at_sanctuary = (not auth_has_qual) and ("vespera's sanctuary" in auth_low or "vesperas sanctuary" in auth_low)
+    is_at_core = (not auth_has_qual) and auth_low in ("the core", "core")
+    is_at_industrial = (not auth_has_qual) and "industrial sector" in auth_low
+    is_at_quarters = (not auth_has_qual) and auth_low in ("mortimer's quarters", "mortimer's private quarters")
+    is_at_icu = (not auth_has_qual) and auth_low == "intensive care unit"
 
-    if is_at_sanctuary:
+    if is_at_icu:
+        active_namespaced_state = icu_namespaced_state
+    elif is_at_sanctuary:
         active_namespaced_state = sanctuary_namespaced_state
     elif is_at_concourse:
         active_namespaced_state = concourse_namespaced_state
@@ -8975,7 +10341,7 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
             "physical_name": "Vespera's Sanctuary",
             "semantic_name": "Vespera's Sanctuary (Symbiotic Botanical Sanctuary & Velvet Workbench Alcove)",
             "namespaced_state": sanctuary_namespaced_state,
-            "base_status": "OCCUPIED_BY_PROTAGONIST" if is_at_sanctuary else "SYMBIOTIC_BOTANICAL_SANCTUARY",
+            "base_status": "OCCUPIED_BY_PROTAGONIST" if is_at_sanctuary else "VISITED_VACATED_SANCTUARY",
             "is_active_protagonist_anchor": is_at_sanctuary,
         },
         {
@@ -9006,6 +10372,15 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
             "is_active_protagonist_anchor": is_at_quarters,
         },
         {
+            "location_id": icu_loc_id,
+            "location_uid": f"LOC_{icu_loc_id}_INTENSIVE_CARE_UNIT",
+            "physical_name": "Intensive Care Unit",
+            "semantic_name": "Intensive Care Unit (Clinical Critical-Care Ward & Automated Infusion Bay)",
+            "namespaced_state": icu_namespaced_state,
+            "base_status": "OCCUPIED_BY_PROTAGONIST" if is_at_icu else "CLINICAL_CRITICAL_CARE_WARD",
+            "is_active_protagonist_anchor": is_at_icu,
+        },
+        {
             "location_id": vault_loc_id,
             "location_uid": f"LOC_{vault_loc_id}_THE_RIVALS_VAULT",
             "physical_name": "The Rival's Vault",
@@ -9016,7 +10391,7 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
         },
     ]
 
-    if not (is_at_th or is_at_concourse or is_at_sanctuary or is_at_core or is_at_industrial or is_at_quarters) and authoritative_anchor:
+    if not (is_at_th or is_at_concourse or is_at_sanctuary or is_at_core or is_at_industrial or is_at_quarters or is_at_icu) and authoritative_anchor:
         dyn_id = resolve_deterministic_location_id(0, authoritative_anchor)
         dyn_slug = re.sub(r"[^A-Z0-9]+", "_", authoritative_anchor.upper()).strip("_") or "ACTIVE_ROOM"
         spatial_anchor_map_rows.append({
@@ -9033,8 +10408,8 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
         "semantic_collision_detected": collision_detected,
         "protagonist_relocated_from_rivals_vault": collision_detected,
         "protagonist_relocated_to_expected_location": relocated_to_expected,
-        "narrative_arrival_authority_active": bool(expected_dest),
-        "expected_destination_resolved": expected_dest,
+        "narrative_arrival_authority_active": bool(expected_dest or cur_loc_is_corrupted),
+        "expected_destination_resolved": expected_dest or (authoritative_anchor if cur_loc_is_corrupted else ""),
         "authoritative_protagonist_location": authoritative_anchor,
         "active_location_namespaced_state": active_namespaced_state,
         "transit_hub_location_id": th_loc_id,
@@ -9054,6 +10429,9 @@ def evaluate_spatial_anchor_map_and_namespace_isolation(
         "mortimers_quarters_location_id": quarters_loc_id,
         "mortimers_quarters_namespaced_state": quarters_namespaced_state,
         "mortimers_quarters_description": MORTIMERS_QUARTERS_CANONICAL_DESCRIPTION,
+        "intensive_care_unit_location_id": icu_loc_id,
+        "intensive_care_unit_namespaced_state": icu_namespaced_state,
+        "intensive_care_unit_description": INTENSIVE_CARE_UNIT_CANONICAL_DESCRIPTION,
         "rivals_vault_location_id": vault_loc_id,
         "rivals_vault_namespaced_state": vault_namespaced_state,
         "rivals_vault_description": RIVALS_VAULT_STATIC_SYMBIOTIC_DESCRIPTION,
@@ -9668,11 +11046,12 @@ def evaluate_and_reconcile_environmental_epoch_state_lock(
 
     auth_pc_loc = anchor_map_res["authoritative_protagonist_location"]
     auth_pc_low = re.sub(r"['’`]", "'", auth_pc_loc.lower())
-    is_at_quarters = auth_pc_low in ("mortimer's quarters", "mortimer's private quarters")
-    is_at_concourse = auth_pc_low == "central concourse"
-    is_at_sanctuary = "vespera's sanctuary" in auth_pc_low or "vesperas sanctuary" in auth_pc_low
-    is_at_core = auth_pc_low in ("the core", "core")
-    is_at_industrial = "industrial sector" in auth_pc_low
+    auth_pc_has_qual = bool(extract_location_instance_qualifiers(auth_pc_loc))
+    is_at_quarters = (not auth_pc_has_qual) and auth_pc_low in ("mortimer's quarters", "mortimer's private quarters")
+    is_at_concourse = (not auth_pc_has_qual) and auth_pc_low == "central concourse"
+    is_at_sanctuary = (not auth_pc_has_qual) and ("vespera's sanctuary" in auth_pc_low or "vesperas sanctuary" in auth_pc_low)
+    is_at_core = (not auth_pc_has_qual) and auth_pc_low in ("the core", "core")
+    is_at_industrial = (not auth_pc_has_qual) and "industrial sector" in auth_pc_low
 
     post_lifecycle_res = evaluate_post_lifecycle_spatial_validation_and_equipment_consolidation(
         current_location=loc_str,
@@ -9739,7 +11118,12 @@ def evaluate_and_reconcile_environmental_epoch_state_lock(
             or post_lifecycle_res["blackout_divergence_repaired"]
         ):
             world_state_updates["current_location"] = auth_pc_loc
-        if is_at_sanctuary:
+        if auth_pc_has_qual and auth_pc_loc:
+            world_state_updates["current_location"] = auth_pc_loc
+            world_state_updates["narrative_arrival_authority_active"] = "TRUE"
+            world_state_updates["narrative_arrival_authority_location"] = auth_pc_loc
+            world_state_updates["movement_intent_verified"] = "TRUE"
+        elif is_at_sanctuary:
             world_state_updates["current_location"] = auth_pc_loc
             world_state_updates["vesperas_sanctuary_namespaced_state"] = anchor_map_res["vesperas_sanctuary_namespaced_state"]
             world_state_updates["vesperas_sanctuary_status"] = (
@@ -9860,6 +11244,29 @@ def evaluate_and_reconcile_environmental_epoch_state_lock(
             l_row["semantic_name"] = "Transit Hub - Arboretum"
             l_row["description"] = verdant_desc
             l_row["is_locked"] = 0
+        elif state_lock_active and bool(extract_location_instance_qualifiers(l_name)):
+            is_active_dyn_inst = locations_are_colocated(l_name, auth_pc_loc)
+            target_dyn_status = "Occupied by Protagonist" if is_active_dyn_inst else "Visited / Vacated"
+            if l_stat != target_dyn_status:
+                locations_updated_count += 1
+            l_row["status"] = target_dyn_status
+            if "current_status" in l_row:
+                l_row["current_status"] = target_dyn_status
+            nx, ny, nz = resolve_non_overlapping_location_coordinates(
+                l_name,
+                _safe_float(l_row.get("coord_x"), 0.0),
+                _safe_float(l_row.get("coord_y"), 0.0),
+                _safe_float(l_row.get("coord_z"), 0.0),
+                existing_locations=updated_locations,
+            )
+            l_row["coord_x"], l_row["coord_y"], l_row["coord_z"] = nx, ny, nz
+            dyn_loc_id = resolve_deterministic_location_id(l_row.get("location_id"), l_name)
+            l_row["namespaced_state"] = format_namespaced_location_state(
+                dyn_loc_id,
+                l_name,
+                "OCCUPIED_BY_PROTAGONIST" if is_active_dyn_inst else "ACTIVE_INSTANCE",
+            )
+            l_row["is_locked"] = 0
         elif state_lock_active and ("vespera's sanctuary" in l_name_low or "vesperas sanctuary" in l_name_low or "velvet workbench" in l_name_low):
             found_vesperas_sanctuary_row = True
             target_vs_status = "Occupied by Protagonist" if is_at_sanctuary else "Visited / Vacated"
@@ -9868,6 +11275,14 @@ def evaluate_and_reconcile_environmental_epoch_state_lock(
             l_row["status"] = target_vs_status
             if "current_status" in l_row:
                 l_row["current_status"] = target_vs_status
+            ox, oy, oz = resolve_non_overlapping_location_coordinates(
+                l_name,
+                _safe_float(l_row.get("coord_x"), 0.0),
+                _safe_float(l_row.get("coord_y"), 0.0),
+                _safe_float(l_row.get("coord_z"), 0.0),
+                existing_locations=updated_locations,
+            )
+            l_row["coord_x"], l_row["coord_y"], l_row["coord_z"] = ox, oy, oz
             l_row["namespaced_state"] = anchor_map_res["vesperas_sanctuary_namespaced_state"]
             l_row["semantic_name"] = "Vespera's Sanctuary (Symbiotic Botanical Sanctuary & Velvet Workbench Alcove)"
             l_row["description"] = VESPERAS_SANCTUARY_CANONICAL_DESCRIPTION
@@ -9951,115 +11366,7 @@ def evaluate_and_reconcile_environmental_epoch_state_lock(
 
         updated_locations.append(l_row)
 
-    if state_lock_active and not found_transit_hub_row:
-        target_status = "VERDANT_ARBORETUM"
-        updated_locations.append({
-            "location_id": anchor_map_res["transit_hub_location_id"],
-            "name": "Transit Hub - Teleporter Aperture",
-            "location_name": "Transit Hub - Teleporter Aperture",
-            "semantic_name": "Transit Hub - Arboretum",
-            "namespaced_state": anchor_map_res["transit_hub_namespaced_state"],
-            "region": "Central Station Ring",
-            "status": target_status,
-            "current_status": target_status,
-            "description": VERDANT_ARBORETUM_CANONICAL_DESCRIPTION,
-            "is_locked": 0,
-        })
-        locations_updated_count += 1
-
-    if state_lock_active and is_at_sanctuary and not found_vesperas_sanctuary_row:
-        updated_locations.append({
-            "location_id": anchor_map_res["vesperas_sanctuary_location_id"],
-            "name": auth_pc_loc,
-            "location_name": auth_pc_loc,
-            "semantic_name": "Vespera's Sanctuary (Symbiotic Botanical Sanctuary & Velvet Workbench Alcove)",
-            "namespaced_state": anchor_map_res["vesperas_sanctuary_namespaced_state"],
-            "region": "Sanctuary Ring",
-            "status": "Occupied by Protagonist",
-            "current_status": "Occupied by Protagonist",
-            "description": VESPERAS_SANCTUARY_CANONICAL_DESCRIPTION,
-            "is_locked": 0,
-        })
-        locations_updated_count += 1
-
-    if state_lock_active and not found_the_core_row:
-        target_core_st = "Occupied by Protagonist" if is_at_core else "Visited / Vacated"
-        updated_locations.append({
-            "location_id": anchor_map_res["the_core_location_id"],
-            "name": "The Core",
-            "location_name": "The Core",
-            "semantic_name": "The Core (Harmonized Symbiotic Arboretum Core — Vacated)",
-            "namespaced_state": anchor_map_res["the_core_namespaced_state"],
-            "region": "Core Sector",
-            "status": target_core_st,
-            "current_status": target_core_st,
-            "description": THE_CORE_CANONICAL_DESCRIPTION,
-            "is_locked": 0,
-        })
-        locations_updated_count += 1
-
-    if state_lock_active and not found_industrial_sector_row:
-        target_ind_st = "Occupied by Protagonist" if is_at_industrial else "Visited / Vacated"
-        updated_locations.append({
-            "location_id": anchor_map_res["industrial_sector_location_id"],
-            "name": "Industrial Sector",
-            "location_name": "Industrial Sector",
-            "semantic_name": "Industrial Sector (Harmonized Symbiotic Reclamation Sector)",
-            "namespaced_state": anchor_map_res["industrial_sector_namespaced_state"],
-            "region": "Outer Reclamation Ring",
-            "status": target_ind_st,
-            "current_status": target_ind_st,
-            "description": INDUSTRIAL_SECTOR_CANONICAL_DESCRIPTION,
-            "is_locked": 0,
-        })
-        locations_updated_count += 1
-
-    if state_lock_active and is_at_concourse and not found_central_concourse_row:
-        updated_locations.append({
-            "location_id": anchor_map_res["central_concourse_location_id"],
-            "name": "Central Concourse",
-            "location_name": "Central Concourse",
-            "semantic_name": "Central Concourse (Verdant Arboretum Promenade & Crystalline Lattice Hub)",
-            "namespaced_state": anchor_map_res["central_concourse_namespaced_state"],
-            "region": "Central Station Ring",
-            "status": "Occupied by Protagonist",
-            "current_status": "Occupied by Protagonist",
-            "description": CENTRAL_CONCOURSE_CANONICAL_DESCRIPTION,
-            "is_locked": 0,
-        })
-        locations_updated_count += 1
-
-    if state_lock_active and is_at_quarters and not found_mortimers_quarters_row:
-        updated_locations.append({
-            "location_id": anchor_map_res["mortimers_quarters_location_id"],
-            "name": "Mortimer's Quarters",
-            "location_name": "Mortimer's Quarters",
-            "semantic_name": "Mortimer's Quarters (Personal Residential Sanctuary)",
-            "namespaced_state": anchor_map_res["mortimers_quarters_namespaced_state"],
-            "region": "Residential / Crew Deck",
-            "status": "Occupied by Protagonist",
-            "current_status": "Occupied by Protagonist",
-            "description": MORTIMERS_QUARTERS_CANONICAL_DESCRIPTION,
-            "is_locked": 0,
-        })
-        locations_updated_count += 1
-
-    if state_lock_active and not found_rivals_vault_row:
-        target_vault_status = anchor_map_res["rivals_vault_namespaced_state"]
-        updated_locations.append({
-            "location_id": anchor_map_res["rivals_vault_location_id"],
-            "name": "The Rival's Vault",
-            "location_name": "The Rival's Vault",
-            "semantic_name": "The Rival's Vault (Vacated Static Symbiotic Flora)",
-            "namespaced_state": target_vault_status,
-            "region": "Rival's Sphere (Decommissioned)",
-            "status": target_vault_status,
-            "current_status": target_vault_status,
-            "description": RIVALS_VAULT_STATIC_SYMBIOTIC_DESCRIPTION,
-            "is_locked": 0,
-        })
-        locations_updated_count += 1
-
+    # Dynamic entity invariant: never fabricate hardcoded campaign-specific location rows when absent from `locations`.
     purged_situational_need_names: List[str] = []
     remaining_situational_needs: List[Dict[str, Any]] = []
     for raw_sn in list(situational_needs or []):
@@ -10073,10 +11380,23 @@ def evaluate_and_reconcile_environmental_epoch_state_lock(
             "concourse geometry" in sn_blob_low
             or ("crystalline lattice" in sn_blob_low and "calcified" not in sn_blob_low and "tomb" not in sn_blob_low)
         )
-        is_stale_or_mushroom_sn = state_lock_active and not is_concourse_navigation_hazard and (
-            any(kw in sn_blob_low for kw in STALE_HORROR_SITUATIONAL_NEED_KEYWORDS)
-            or any(kw in sn_blob_low for kw in UNANCHORED_ENVIRONMENTAL_DIRECTIVE_KEYWORDS)
-            or "mushroom" in sn_blob_low
+        is_stale_or_mushroom_sn = (
+            (
+                state_lock_active
+                and not is_concourse_navigation_hazard
+                and (
+                    any(kw in sn_blob_low for kw in STALE_HORROR_SITUATIONAL_NEED_KEYWORDS)
+                    or any(kw in sn_blob_low for kw in UNANCHORED_ENVIRONMENTAL_DIRECTIVE_KEYWORDS)
+                    or "mushroom" in sn_blob_low
+                    or is_air_filter_situational_need(raw_sn)
+                )
+            )
+            or is_situational_need_obsolete_or_irrelevant(
+                raw_sn,
+                world_state=ws_dict,
+                current_location=auth_pc_loc,
+                turn_text=f"{p_txt}\n{n_txt}",
+            )
         )
         if is_stale_or_mushroom_sn:
             if sn_name and sn_name not in purged_situational_need_names:
@@ -10225,8 +11545,12 @@ def evaluate_and_reconcile_environmental_epoch_state_lock(
         "thermal_sensor_device": asset_gate_res["thermal_sensor_device"],
         "elena_state_sync": asset_gate_res["elena_state_sync"],
         "environmental_epoch_prompt_directive": prompt_directive,
-        "position_debug_logs": get_position_debug_logs(limit=100),
-        "position_debug_summary": summarize_position_debug_logs_and_one_time_fix_conflicts(current_location=auth_pc_loc),
+        "position_debug_logs": get_position_debug_logs(limit=100, current_version_only=True, deduplicate=True),
+        "position_debug_summary": summarize_position_debug_logs_and_one_time_fix_conflicts(
+            current_location=auth_pc_loc,
+            current_version_only=True,
+            deduplicate=True,
+        ),
     }
 
 
@@ -11457,11 +12781,54 @@ def classify_ongoing_action_profile(
     loc = str(location or "Unspecified").strip() or "Unspecified"
     actor = str(actor_name or "Protagonist").strip() or "Protagonist"
 
-    # 1. Sleep / Unconsciousness (Session #27 Mandatory State-Anchor & Minimum Viable Duration Floor >= 4.0h)
+    # 0. Session #44 Vocal_Social Dialogue Priority Gate:
+    # Check speech/conversation acts ("talking to Vespera", "asking Vespera if she slept in a bed", "conversing with...")
+    # BEFORE sleep classification so conversational questions about sleep never misclassify as `action_key = "sleeping"`!
     if re.search(
-        r"\b(?:go(?:ing)?\s+to\s+(?:sleep|bed)|fall(?:ing)?\s+asleep|sleep(?:ing)?|slept|restful\s+(?:period\s+of\s+)?(?:sleep|session|slumber)|"
-        r"take\s+a\s+nap|napping|slumber(?:ing)?|rejuvenat(?:ing|ion)\s+pod)\b",
+        r"\b(?:talk(?:ing)?\s+(?:to|with)\s+[a-z0-9_'\"\-\s]+|convers(?:ing|e)\s+with|chat(?:ting)?\s+with|speaking\s+(?:to|with)|"
+        r"ask(?:ed|s|ing)?\s+(?:if|whether|where|when|how|why)\s+(?:vespera|elena|clara|she|he|they)|"
+        r"ask(?:ed|s|ing)?\s+(?:vespera|elena|clara)\b)\b",
         low,
+    ):
+        m_who = re.search(
+            r"\b(?:talk(?:ing)?|convers(?:ing|e)|chat(?:ting)?|speaking)\s+(?:to|with)\s+([A-Za-z0-9_'\-\s]{2,32})",
+            raw,
+            flags=re.IGNORECASE,
+        )
+        if not m_who:
+            m_who = re.search(
+                r"\bask(?:ed|s|ing)?\s+(?:if|whether|where|when|how|why\s+)?(Vespera|Elena|Clara)\b",
+                raw,
+                flags=re.IGNORECASE,
+            )
+        who_lbl = m_who.group(1).strip(" .,;!?") if m_who else "someone"
+        for stop_w in (" while ", " and ", " as ", " then ", " if ", " whether ", " about "):
+            idx_sw = who_lbl.lower().find(stop_w)
+            if idx_sw != -1:
+                who_lbl = who_lbl[:idx_sw].strip()
+        return {
+            "action_key": "talking_to_someone",
+            "actor_name": actor,
+            "action_title": f"Talking to {who_lbl}",
+            "category": "Vocal_Social",
+            "channels": ["vocal"],
+            "posture_mode": "any",
+            "location": loc,
+            "requires_same_location": False,
+            "follows_companion_in_transit": True,
+            "interlocutor_name": who_lbl,
+            "requires_consciousness": True,
+            "is_multitaskable": True,
+            "progress_pct": -1.0,
+        }
+
+    # 1. Sleep / Unconsciousness (Session #27, #44 & #46 Mandatory State-Anchor & Strict Sleep/Locomotion Isolation)
+    if (
+        low in ("sleeping", "restful sleep", "slumbering", "napping")
+        or (
+            is_restful_sleep_attempt_or_session(raw, "")
+            and not is_awake_locomotion_or_conversation_turn(raw, "")
+        )
     ):
         return {
             "action_key": "sleeping",
@@ -11609,7 +12976,7 @@ def classify_ongoing_action_profile(
     if re.search(r"\b(?:talk(?:ing)?\s+(?:to|with)\s+[a-z0-9_'\"\-\s]+|convers(?:ing|e)\s+with|chat(?:ting)?\s+with|speaking\s+(?:to|with))\b", low):
         m_who = re.search(r"\b(?:talk(?:ing)?|convers(?:ing|e)|chat(?:ting)?|speaking)\s+(?:to|with)\s+([A-Za-z0-9_'\-\s]{2,32})", raw, flags=re.IGNORECASE)
         who_lbl = m_who.group(1).strip(" .,;!?") if m_who else "someone"
-        for stop_w in (" while ", " and ", " as ", " then "):
+        for stop_w in (" while ", " and ", " as ", " then ", " if ", " whether ", " about "):
             idx_sw = who_lbl.lower().find(stop_w)
             if idx_sw != -1:
                 who_lbl = who_lbl[:idx_sw].strip()
@@ -11621,7 +12988,9 @@ def classify_ongoing_action_profile(
             "channels": ["vocal"],
             "posture_mode": "any",
             "location": loc,
-            "requires_same_location": True,
+            "requires_same_location": False,
+            "follows_companion_in_transit": True,
+            "interlocutor_name": who_lbl,
             "requires_consciousness": True,
             "is_multitaskable": True,
             "progress_pct": -1.0,
@@ -11742,9 +13111,11 @@ def check_ongoing_actions_compatibility(
     moved_out_of_room: bool = False,
 ) -> Tuple[bool, str]:
     """
-    SUB-26: Determines whether `older_action` can continue simultaneously (or via multitasking alternation)
+    SUB-26 & Session #44: Determines whether `older_action` can continue simultaneously (or via multitasking alternation)
     when `newer_action` is started/continued, or whether `older_action` must be discontinued because
     the latest specified action (`newer_action`) or room transition makes it impossible to continue.
+    Session #44 Invariant: `Vocal_Social` (`talking_to_someone`, e.g. 'Talking to Vespera') continues
+    uninterrupted while walking/transiting/moving rooms with a co-travelling companion!
     Returns `(is_compatible, discontinued_reason)`.
     """
     old_key = str(older_action.get("action_key") or "").strip().lower()
@@ -11761,6 +13132,17 @@ def check_ongoing_actions_compatibility(
     if old_key and old_key == new_key:
         return True, ""
 
+    is_old_vocal_social = (
+        old_cat == "Vocal_Social"
+        or old_key == "talking_to_someone"
+        or bool(older_action.get("follows_companion_in_transit", False))
+    )
+    is_new_vocal_social = (
+        new_cat == "Vocal_Social"
+        or new_key == "talking_to_someone"
+        or bool(newer_action.get("follows_companion_in_transit", False))
+    )
+
     # 1. Room / Location Transition Check
     old_loc = str(older_action.get("location") or "").strip()
     cur_loc = str(current_location or "").strip()
@@ -11771,7 +13153,12 @@ def check_ongoing_actions_compatibility(
         and cur_loc.lower() not in ("unspecified", "unknown")
         and _normalize_room_key_for_action(old_loc) != _normalize_room_key_for_action(cur_loc)
     )
-    if room_changed and bool(older_action.get("requires_same_location", True)) and old_cat != "Autonomous_Process":
+    if (
+        room_changed
+        and bool(older_action.get("requires_same_location", True))
+        and old_cat != "Autonomous_Process"
+        and not is_old_vocal_social
+    ):
         return (
             False,
             f"Discontinued '{old_title}': impossible to continue after moving out of the room ({old_loc or 'previous room'} -> {cur_loc or 'new location'}).",
@@ -11799,8 +13186,9 @@ def check_ongoing_actions_compatibility(
             )
 
     # 4. Posture & Locomotion Incompatibility (e.g., sitting at a table while running a marathon)
+    # Note: Vocal_Social ('Talking to Vespera') is compatible with mobile_walk / mobile_run / locomotion!
     if new_posture in ("mobile_run", "mobile_walk") or "locomotion" in new_channels:
-        if (
+        if not is_old_vocal_social and (
             old_posture in ("seated_table", "seated_floor", "seated", "prone", "stationary", "sleeping")
             or bool(older_action.get("requires_same_location", False))
             or "posture" in old_channels
@@ -11811,7 +13199,7 @@ def check_ongoing_actions_compatibility(
             )
 
     if old_posture in ("mobile_run", "mobile_walk") or "locomotion" in old_channels:
-        if (
+        if not is_new_vocal_social and (
             new_posture in ("seated_table", "seated_floor", "seated", "prone", "stationary", "sleeping")
             or "posture" in new_channels
         ):
@@ -11852,7 +13240,8 @@ def check_ongoing_actions_compatibility(
 
 
 SLEEP_WAKE_UP_TEXT_REGEX = re.compile(
-    r"\b(?:wake(?:s|d)?\s+up|woke\s+up|waking\s+up|awaken(?:s|ed|ing)?|awake|awoke|"
+    r"\b(?:wake(?:s|d)?\s+up|woke\s+up|waking\s+up|awoke|"
+    r"awaken(?:s|ed|ing)?\s+from\s+(?:sleep|slumber|a\s+nap|his\s+sleep|her\s+sleep|my\s+sleep)|"
     r"consciousness\s+(?:snaps?\s+back|returns?|floods?\s+back)|snaps?\s+back\s+into\s+focus|"
     r"eyes?\s+(?:snap(?:ped)?|flutter(?:ed)?|flicker(?:ed)?|blink(?:ed)?)\s+open|"
     r"jolt(?:s|ed)?\s+awake|stir(?:s|red)?\s+awake|snap(?:s|ped)?\s+awake|bolt(?:s|ed)?\s+upright|"
@@ -11860,6 +13249,60 @@ SLEEP_WAKE_UP_TEXT_REGEX = re.compile(
     r"get(?:s|ting)?\s+out\s+of\s+bed|climb(?:s|ed)?\s+out\s+of\s+bed|rise(?:s)?\s+from\s+(?:sleep|slumber|bed))\b",
     re.IGNORECASE,
 )
+
+WAKE_UP_FALSE_POSITIVE_EXCLUSION_REGEX = re.compile(
+    r"\b(?:state\s+of\s+wakefulness|wide\s+awake|already\s+awake|stay(?:ing|ed)?\s+awake|keep(?:ing)?\s+.*\s+awake|"
+    r"interpreted\s+as\s+being\s+asleep|awakened\s+while\s+walking|asleep\s+and\s+awakened\s+while)\b",
+    re.IGNORECASE,
+)
+
+AWAKE_LOCOMOTION_OR_CONVERSATION_REGEX = re.compile(
+    r"\b(?:walk(?:ing|ed|s)?|stroll(?:ing|ed|s)?|stride|striding|pace|pacing|step(?:ping|ped|s)?|"
+    r"head(?:ing|ed|s)?\s+(?:to|toward|towards|into|down|along)|mov(?:ing|ed|es|e)\s+(?:to|toward|towards|into|along|down)|"
+    r"proceed(?:ing|ed|s)?|transit(?:ing|ed|s)?|march(?:ing|ed)?|continu(?:e|ing)\s+(?:walking|onward|forward|toward)|"
+    r"talk(?:ing|ed|s)?\s+(?:to|with)|convers(?:e|ing|ed)|speak(?:ing|s)?\s+(?:to|with)|ask(?:ing|ed|s)?|"
+    r"discuss(?:ing|ed|es)?|propos(?:e|ing|ed)|suggest(?:ing|ed|s)?|tell(?:ing|s)?\s+(?:vespera|elena|clara|her|him|them)|"
+    r"explain(?:ing|ed|s)?|reply|replying|respond(?:ing|ed)?)\b",
+    re.IGNORECASE,
+)
+
+
+def has_genuine_wake_up_from_sleep_cue(text: str) -> bool:
+    """
+    Session #46 helper: Returns True ONLY when `text` contains a genuine transition out of sleep
+    (excluding meta-bug complaints like 'interpreted as being asleep and awakened while walking' or
+    abstract prose like 'a state of wakefulness' / 'wide awake').
+    """
+    s = str(text or "").strip()
+    if not s:
+        return False
+    scrubbed = WAKE_UP_FALSE_POSITIVE_EXCLUSION_REGEX.sub(" ", s)
+    return bool(SLEEP_WAKE_UP_TEXT_REGEX.search(scrubbed))
+
+
+def is_awake_locomotion_or_conversation_turn(
+    player_input: str = "",
+    narrative_text: str = "",
+) -> bool:
+    """
+    Session #46 Strict Sleep/Locomotion/Conversation Isolation Gate:
+    Returns True when the player is actively walking, transiting, or conversing without any explicit
+    first-person present-tense command to go to sleep (`FIRST_PERSON_PRESENT_SLEEP_INTENT_REGEX`).
+    Prevents conversational mentions of beds/architecture (e.g., 'obsidian wood, midnight velvet,
+    triangle bed geometry') or lingering stale `ongoing_actions` sleep rows from falsely putting
+    the protagonist to sleep or emitting 'character woke up' while walking and talking.
+    """
+    p_s = str(player_input or "").strip()
+    n_s = str(narrative_text or "").strip()
+    if p_s and FIRST_PERSON_PRESENT_SLEEP_INTENT_REGEX.search(p_s):
+        if not is_conversational_or_third_person_sleep_reference(p_s, n_s):
+            return False
+    if p_s and AWAKE_LOCOMOTION_OR_CONVERSATION_REGEX.search(p_s):
+        return True
+    if not p_s and n_s and AWAKE_LOCOMOTION_OR_CONVERSATION_REGEX.search(n_s):
+        if not is_restful_sleep_attempt_or_session("", n_s):
+            return True
+    return False
 
 
 def is_sleeping_ongoing_action(action: Optional[Dict[str, Any]]) -> bool:
@@ -11887,15 +13330,17 @@ def purge_completed_sleeping_from_ongoing_actions(
     current_turn: Optional[int] = None,
     turn_elapsed_hours: float = 0.0,
     min_sleep_duration_hours: float = 4.0,
+    player_input: str = "",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
-    Session #13 & #27 Deterministic Sleep Termination Trigger & Completion Threshold Validator:
-    - Enforces that `'sleeping'` actions CANNOT be prematurely marked as `'Completed'` on a
+    Session #13, #27 & #46 Deterministic Sleep Termination Trigger & Spurious-Sleep Sanitizer:
+    - Enforces that legitimate `'sleeping'` actions CANNOT be prematurely marked as `'Completed'` on a
       sub-threshold time jump (`elapsed_hours < min_sleep_duration_hours`, i.e., `< 4.0` hours)
-      unless `bio_needs.energy >= 100` (and `sleep_debt <= 0`) OR an explicit player wake-up / stop
-      occurred after reaching the recovery threshold.
-    - If `elapsed_hours < 4.0` hours (e.g., 3 minutes / `0.05h`) and `energy < 100`, the `'sleeping'`
-      action remains `'Active'` / `'Continuing'` in `ongoing_actions` so recovery continues across turns.
+      unless `bio_needs.energy >= 100` (and `sleep_debt <= 0`) OR an explicit player wake-up occurred
+      after reaching the recovery threshold.
+    - Session #46 Invariant: If the player is actively walking or conversing (`is_awake_locomotion_or_conversation_turn`)
+      without a genuine wake-up transition cue, any stale/spurious `'sleeping'` row is silently dropped
+      without emitting a false `'character woke up'` completion banner.
     Returns `(remaining_active_actions, newly_completed_sleep_actions)`.
     """
     energy_val = -1
@@ -11912,7 +13357,9 @@ def purge_completed_sleeping_from_ongoing_actions(
             sleep_debt_val = _safe_int(getattr(bio_needs, "sleep_debt"), -1)
 
     text_str = str(turn_text or "")
-    wake_up_in_text = bool(SLEEP_WAKE_UP_TEXT_REGEX.search(text_str))
+    p_in_str = str(player_input or "").strip()
+    wake_up_in_text = has_genuine_wake_up_from_sleep_cue(text_str)
+    awake_locomotion_turn = is_awake_locomotion_or_conversation_turn(p_in_str, text_str if not p_in_str else "")
     hud_energy_100 = bool(
         re.search(r"\benergy\s*(?:=|:|is|at|restored\s+to)\s*100\b", text_str, re.IGNORECASE)
     )
@@ -11928,10 +13375,11 @@ def purge_completed_sleeping_from_ongoing_actions(
         if st_cur in ("Discontinued", "Completed"):
             continue
         if is_sleeping_ongoing_action(act):
+            if awake_locomotion_turn and not has_genuine_wake_up_from_sleep_cue(p_in_str) and not energy_restored:
+                # Silently drop stale/spurious sleep record without claiming the walking character just woke up
+                continue
             act_elapsed = max(_safe_float(act.get("elapsed_hours"), 0.0), float(turn_elapsed_hours or 0.0))
             duration_threshold_met = act_elapsed >= min_dur
-            # Session #27 Invariant: Do NOT mark 'sleeping' as 'Completed' on a sub-threshold time jump (< 4.0h)
-            # unless energy is already 100 (and sleep_debt <= 0) OR the character explicitly aborted/woke up with energy_val == -1 (no bio_needs context)
             can_complete_this_sleep = (
                 energy_restored
                 or (wake_up_in_text and (duration_threshold_met or energy_val == -1))
@@ -11997,10 +13445,10 @@ TRANSIT_TELEPORT_REGEX = re.compile(
 )
 
 TRANSIT_ARRIVAL_OR_IMMINENT_REGEX = re.compile(
-    r"\b(?:arrive(?:d|s|ing)?\s+(?:at|in|inside)|reach(?:ed|es|ing)?\s+(?:the\s+)?(?:destination|sanctuary|threshold|doorway|entrance|workbench|transit\s+hub|teleporter\s+aperture|central\s+concourse|concourse)|"
+    r"\b(?:arrive(?:d|s|ing)?\s+(?:at|in|inside)|reach(?:ed|es|ing)?\s+(?:the\s+)?(?:destination|sanctuary|threshold|doorway|entrance|workbench|transit\s+hub|teleporter\s+aperture|central\s+concourse|concourse|intensive\s+care\s+unit|icu)|"
     r"right\s+there|almost\s+there|just\s+ahead|steps?\s+away\s+from|threshold\s+of|standing\s+before\s+the\s+entrance|"
-    r"cross(?:ed|es|ing)?\s+the\s+threshold\s+into|step(?:ped|s|ping)?\s+into|enter(?:ed|s|ing)?\s+(?:the\s+)?(?:vespera'?s\s+sanctuary|transit\s+hub|teleporter\s+aperture|central\s+concourse|concourse)|"
-    r"transit\s+hub\s*-\s*teleporter\s+aperture|central\s+concourse)\b",
+    r"cross(?:ed|es|ing)?\s+the\s+threshold\s+into|step(?:ped|s|ping)?\s+into|enter(?:ed|s|ing)?\s+(?:the\s+)?(?:vespera'?s\s+sanctuary|transit\s+hub|teleporter\s+aperture|central\s+concourse|concourse|intensive\s+care\s+unit|icu)|"
+    r"transit\s+hub\s*-\s*teleporter\s+aperture|central\s+concourse|intensive\s+care\s+unit)\b",
     re.IGNORECASE,
 )
 
@@ -12014,6 +13462,14 @@ TRANSIT_DESTINATION_EXTRACT_PATTERNS: Tuple[re.Pattern, ...] = (
         re.IGNORECASE,
     ),
     re.compile(
+        r"\b(?:towards?|to|into|in|at|inside|for|enter(?:ing|ed|s)?|reach(?:ing|ed|es)?|arriv(?:ing|ed|es|e)?\s+(?:at|in))\s+(?:the\s+)?(intensive\s+care\s+unit(?:'s|’s)?(?:\s+front\s+portal)?|icu|transit\s+hub\s*-\s*teleporter\s+aperture|transit\s+hub|teleporter\s+aperture|central\s+concourse)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:towards?|to|into|reach(?:ing)?|approaching|entering|arriving\s+(?:at|in)|arrived\s+(?:at|in))\s+(?:the\s+)?([A-Za-z][A-Za-z0-9'’_\-]+(?:'s|’s)?\s+(?:Sanctuary|Ward|Chamber|Lab|Laboratory|Office|Vault|Spire|Quarter|Quarters|Private\s+Quarters|Bay|Workbench|Hall|Corridor|Hub|Aperture|Core|Atrium|Citadel|Bastion|Concourse|Promenade|Deck|Plaza|Unit|Clinic|Infirmary|Medbay)(?:\s*-\s*[A-Za-z0-9'’_\-\s]{2,40})?)",
+        re.IGNORECASE,
+    ),
+    re.compile(
         r"\b(?:try(?:ing)?\s+to\s+|tried\s+to\s+)?"
         r"(?:go(?:ing)?|went|walk(?:ing|ed|s)?|head(?:ing|ed|s)?|mov(?:ing|ed|es|e)?|step(?:ping|ped|s)?|"
         r"proceed(?:ing|ed|s)?|depart(?:ing|ed|s)?|relocat(?:ing|ed|es|e)?|retir(?:ing|ed|es|e)?|withdraw(?:ing|n|s)?|"
@@ -12023,20 +13479,16 @@ TRANSIT_DESTINATION_EXTRACT_PATTERNS: Tuple[re.Pattern, ...] = (
         r"(?:towards?|to|into|for|at|in)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9'’_\-\s]{2,64})",
         re.IGNORECASE,
     ),
-    re.compile(
-        r"\b(?:towards?|to|into|reach(?:ing)?|approaching|entering|arriving\s+(?:at|in)|arrived\s+(?:at|in))\s+(?:the\s+)?([A-Za-z][A-Za-z0-9'’_\-]+(?:'s|’s)?\s+(?:Sanctuary|Ward|Chamber|Lab|Laboratory|Office|Vault|Spire|Quarter|Quarters|Private\s+Quarters|Bay|Workbench|Hall|Corridor|Hub|Aperture|Core|Atrium|Citadel|Bastion|Concourse|Promenade|Deck|Plaza)(?:\s*-\s*[A-Za-z0-9'’_\-\s]{2,40})?)",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\b(?:towards?|to|into|in|at|inside|for|enter(?:ing|ed|s)?|reach(?:ing|ed|es)?|arriv(?:ing|ed|es|e)?\s+(?:at|in))\s+(?:the\s+)?(transit\s+hub\s*-\s*teleporter\s+aperture|transit\s+hub|teleporter\s+aperture|central\s+concourse)\b",
-        re.IGNORECASE,
-    ),
 )
 
 TRANSIT_STOPWORDS_LOWER: Set[str] = {
     "it", "them", "him", "her", "me", "us", "you", "there", "here", "where",
     "safety", "cover", "shelter", "freedom", "escape", "forward", "ahead",
     "the exit", "exit", "door", "the door", "corridor", "the corridor",
+    "high gear", "low gear", "overdrive", "synchronized precision",
+    "with synchronized precision", "a blur of medical expertise",
+    "a blur of diagnostic checks", "need more than a medkit",
+    "a low drip to maintain her glucose levels",
 }
 
 
@@ -12044,17 +13496,19 @@ STALE_TRANSIT_CORRIDOR_LOCATION_REGEX = re.compile(
     r"(?:\bcorridors?\s+towards?\s+rival'?s\s+sphere\b|"
     r"\brival'?s\s+sphere\s*-\s*service\s+access\s+corridor\b|"
     r"\bservice\s+access\s+corridor\s*\(\s*advancing\s*\)|"
+    r"\btransit\s+to\s+(?:the\s+)?(?:icu|intensive\s+care\s+unit)\b|"
+    r"\bintensive\s+care\s+unit['’]?s\s+front\s+portal\b|"
     r"\btransit\s+corridor\b)",
     re.IGNORECASE,
 )
 
 COMPLETED_ARRIVAL_INSIDE_DESTINATION_REGEX = re.compile(
-    r"\b(?:arrive(?:d|s|ing)?\s+(?:at|in|inside)\s+(?:the\s+)?vespera'?s\s+sanctuary|"
-    r"cross(?:ed|es|ing)?\s+the\s+threshold\s+into\s+(?:the\s+)?vespera'?s\s+sanctuary|"
-    r"step(?:ped|s|ping)?\s+into\s+(?:the\s+)?vespera'?s\s+sanctuary|"
-    r"enter(?:ed|s|ing)?\s+(?:the\s+)?vespera'?s\s+sanctuary|"
-    r"inside\s+(?:the\s+)?vespera'?s\s+sanctuary(?:\s*-\s*velvet\s+workbench)?|"
-    r"loc\s*=\s*vespera'?s\s+sanctuary)\b",
+    r"\b(?:arrive(?:d|s|ing)?\s+(?:at|in|inside)\s+(?:the\s+)?(?:vespera'?s\s+sanctuary|intensive\s+care\s+unit|icu)|"
+    r"cross(?:ed|es|ing)?\s+the\s+threshold\s+into\s+(?:the\s+)?(?:vespera'?s\s+sanctuary|intensive\s+care\s+unit|icu)|"
+    r"step(?:ped|s|ping)?\s+into\s+(?:the\s+)?(?:vespera'?s\s+sanctuary|intensive\s+care\s+unit|icu)|"
+    r"enter(?:ed|s|ing)?\s+(?:the\s+)?(?:vespera'?s\s+sanctuary|intensive\s+care\s+unit|icu)|"
+    r"inside\s+(?:the\s+)?(?:vespera'?s\s+sanctuary(?:\s*-\s*velvet\s+workbench)?|intensive\s+care\s+unit|icu)|"
+    r"loc\s*=\s*(?:vespera'?s\s+sanctuary|intensive\s+care\s+unit|icu))\b",
     re.IGNORECASE,
 )
 
@@ -12062,19 +13516,23 @@ COMPLETED_ARRIVAL_INSIDE_DESTINATION_REGEX = re.compile(
 def is_advancing_or_in_transit_location(location_name: str) -> bool:
     """
     Returns True if `location_name` carries an explicit in-transit / advancing marker
-    such as `"Rival's Sphere - Service Access Corridor (Advancing)"` or `"(In Transit)"`.
+    such as `"Rival's Sphere - Service Access Corridor (Advancing)"`, `"Transit to ICU"`,
+    `"Transit from ICU to Arboreal Matriarch"`, or `"(In Transit)"`.
     """
     loc = str(location_name or "").strip()
     if not loc:
         return False
-    return bool(TRANSIT_ADVANCING_LOCATION_SUFFIX_REGEX.search(loc))
+    return bool(
+        TRANSIT_ADVANCING_LOCATION_SUFFIX_REGEX.search(loc)
+        or re.match(r"^transit\s+(?:to|from)\s+", loc, re.IGNORECASE)
+    )
 
 
 def is_stale_transit_corridor_location(location_name: str) -> bool:
     """
-    Session #20 helper: Returns True if `location_name` is an `(Advancing)` / `(In Transit)` location
-    or a transient transit corridor such as `"Corridors towards Rival's Sphere"` or
-    `"Rival's Sphere - Service Access Corridor (Advancing)"`.
+    Session #20 & #40 helper: Returns True if `location_name` is an `(Advancing)` / `(In Transit)` location,
+    a transient transit corridor (`"Corridors towards Rival's Sphere"`, `"Transit to ICU"`,
+    `"Intensive Care Unit's front portal"`), or a corrupted non-spatial prose fragment.
     """
     loc = str(location_name or "").strip()
     if not loc:
@@ -12082,6 +13540,7 @@ def is_stale_transit_corridor_location(location_name: str) -> bool:
     return bool(
         is_advancing_or_in_transit_location(loc)
         or STALE_TRANSIT_CORRIDOR_LOCATION_REGEX.search(loc)
+        or is_corrupted_or_non_spatial_location(loc)
     )
 
 
@@ -12101,13 +13560,13 @@ def is_protagonist_person_record(
     protagonist_uid: str = "",
 ) -> bool:
     """
-    Session #20 Authoritative Protagonist Row Matcher:
+    Campaign-Agnostic Authoritative Protagonist Row Matcher:
     Matches a `people` row to the campaign protagonist across:
-      1. `character_uid` (including `'10203542_205000__mortimer__80a04cc3f73d'` or `__<first_name>__` token)
-      2. Exact case-insensitive `name` match (`'Mortimer Kramer'`)
-      3. First-name token match when `len(first_token) >= 4` (`'Mortimer'` vs. `'Mortimer Kramer'`)
-      4. `aliases_json` / `aliases` membership
-      5. `role` containing `'protagonist'`, `'player character'`, or `'main character'`
+      1. `role` containing `'protagonist'`, `'player character'`, or `'main character'`
+      2. Explicit `character_uid` match (or `__<first_name>__` token inside `character_uid`)
+      3. Exact case-insensitive `name` or `first_known_name` match
+      4. First-name token match when `len(first_token) >= 4`
+      5. `aliases_json` / `aliases` membership
     """
     if not isinstance(person, dict):
         return False
@@ -12121,8 +13580,6 @@ def is_protagonist_person_record(
     if any(r_tok in p_role for r_tok in ("protagonist", "player character", "main character")):
         return True
     if uid_low and p_uid and p_uid == uid_low:
-        return True
-    if p_uid == "10203542_205000__mortimer__80a04cc3f73d" and (not pc_low or "mortimer" in pc_low):
         return True
     if pc_low:
         if p_name == pc_low or p_first_known == pc_low:
@@ -12145,8 +13602,8 @@ def is_protagonist_person_record(
 
 def compute_atomic_spatial_transition_state(
     destination_location: str,
-    protagonist_name: str = "Mortimer Kramer",
-    protagonist_uid: str = "10203542_205000__mortimer__80a04cc3f73d",
+    protagonist_name: str = "Protagonist",
+    protagonist_uid: str = "",
     world_state: Optional[Dict[str, Any]] = None,
     people_rows: Optional[List[Dict[str, Any]]] = None,
     items_rows: Optional[List[Dict[str, Any]]] = None,
@@ -12156,38 +13613,36 @@ def compute_atomic_spatial_transition_state(
     current_turn: int = 1,
 ) -> Dict[str, Any]:
     """
-    Session #20 Atomic Spatial Transition Wrapper & Single Source of Truth (SSoT) Reconciler:
-    Given a target `destination_location` (e.g. `'Vespera's Sanctuary - Velvet Workbench'`), atomically unifies:
-      1. `world_state['current_location']` (and sets `world_state['transit_phase_terminated'] = 'TRUE'`).
-      2. `people` rows: updates `location` and `anchor_location` to `canonical_location` for all protagonist rows
-         (matched via `is_protagonist_person_record`, including `character_uid = '10203542_205000__mortimer__80a04cc3f73d'`)
-         AND any `people` row stuck at a stale transit corridor (`'Rival's Sphere - Service Access Corridor (Advancing)'`,
-         `'Corridors towards Rival's Sphere'`).
-      3. `items` and `equipment_devices` rows: sweeps all carried/equipped protagonist items (`container_scope == 'Carried_On_Person'`,
-         `'Player_Inventory'`, or items like `'Tactical Flashlight'` anchored at `'Corridors towards Rival's Sphere'` /
-         `'Rival's Sphere - Service Access Corridor (Advancing)'`) and updates `holder_or_location` to `canonical_location`.
-      4. `locations` rows: sets `status = 'Occupied by Protagonist'` on `canonical_location` and demotes all other
-         `'Occupied by Protagonist'` or stale transit corridor rows to `'Visited / Vacated'`.
-      5. `spatial_registry` SSoT table rows: synchronizes `(entity_uid, entity_type, entity_name, location_id, location_name, updated_turn)`
-         for the protagonist, NPCs, and carried items.
+    Atomic Spatial Transition Wrapper & Single Source of Truth (SSoT) Reconciler:
+    Given a target `destination_location`, atomically unifies `world_state`, `people`, `items`,
+    `equipment_devices`, `locations`, and `spatial_registry` without campaign-specific entity hardcoding.
     """
     raw_dest = str(destination_location or "").strip()
-    canonical_loc = strip_advancing_transit_suffix(raw_dest) or raw_dest or "Vespera's Sanctuary - Velvet Workbench"
+    stripped_dest = strip_advancing_transit_suffix(raw_dest) or raw_dest
+    dynamic_fallback = resolve_prior_valid_spatial_anchor(
+        world_state=world_state,
+        known_locations=locations_rows,
+        default_fallback="Starting Area",
+    )
+    if is_corrupted_or_non_spatial_location(stripped_dest):
+        canonical_loc = heal_corrupted_spatial_location(
+            stripped_dest,
+            fallback_location=dynamic_fallback,
+            world_state=world_state,
+            known_locations=locations_rows,
+        )
+    else:
+        canonical_loc = normalize_canonical_station_location_name(stripped_dest) or stripped_dest or dynamic_fallback
     loc_slug = re.sub(r"[^a-z0-9]+", "_", canonical_loc.lower()).strip("_") or "active_location"
     turn_no = max(1, int(current_turn or 1))
     pc_name_clean = str(protagonist_name or "Protagonist").strip() or "Protagonist"
-    pc_uid_clean = str(protagonist_uid or "").strip() or (
-        "10203542_205000__mortimer__80a04cc3f73d"
-        if "mortimer" in pc_name_clean.lower()
-        else f"pc__{re.sub(r'[^a-z0-9]+', '_', pc_name_clean.lower()).strip('_')}"
-    )
+    pc_uid_clean = str(protagonist_uid or "").strip() or f"pc__{re.sub(r'[^a-z0-9]+', '_', pc_name_clean.lower()).strip('_')}"
 
     updated_ws: Dict[str, Any] = dict(world_state or {})
     previous_ws_loc = str(updated_ws.get("current_location") or "").strip()
     updated_ws["current_location"] = canonical_loc
     updated_ws["transit_phase_terminated"] = "TRUE"
-    if "vespera" in canonical_loc.lower() and "sanctuary" in canonical_loc.lower():
-        updated_ws["arrived_at_vesperas_sanctuary"] = "TRUE"
+    updated_ws["last_arrived_location"] = canonical_loc
 
     registry_by_uid: Dict[str, Dict[str, Any]] = {}
     for sr in (spatial_registry_rows or []):
@@ -12410,6 +13865,12 @@ def scrub_stale_transit_loop_from_turn_text(
 
 def _clean_extracted_destination_candidate(raw_cand: str) -> str:
     cand = str(raw_cand or "").strip(" .,!?;:\"'()[]{}")
+    if not cand:
+        return ""
+    if is_deferred_future_destination_phrase(cand):
+        return ""
+    if "->" in cand:
+        cand = cand.split("->")[-1].strip(" .,!?;:\"'()[]{}")
     cand = re.sub(
         r"^(?:to\s+(?:go|head|walk|move|get|reach|enter)\s+(?:to|toward|towards|into)\s+(?:the\s+)?|"
         r"(?:go|head|walk|move|travel|proceed|step)\s+(?:to|toward|towards|into)\s+(?:the\s+)?|"
@@ -12422,11 +13883,17 @@ def _clean_extracted_destination_candidate(raw_cand: str) -> str:
         " using ", " via ", " with ", " while ", " whilst ", " and ", " but ",
         " receiving ", " yet ", " where ", " before ", " after ", " as ", " because ",
         " through ", " across ", " from ", " for many turns", ", but", ". it", " appear",
+        " at a later time", " later on", " some other time",
     ):
         idx = cand.lower().find(stop_tok)
         if idx != -1:
+            if stop_tok in (" at a later time", " later on", " some other time"):
+                return ""
             cand = cand[:idx].strip(" .,!?;:\"'()[]{}")
+    cand = strip_trailing_temporal_adverbs_from_location(cand)
     if len(cand) < 3 or cand.lower() in TRANSIT_STOPWORDS_LOWER:
+        return ""
+    if not is_valid_spatial_location_candidate(cand):
         return ""
     return cand
 
@@ -12436,29 +13903,58 @@ def resolve_canonical_destination_location(
     known_locations: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """
-    Session #29, #34 & #35 Location-Agnostic Canonical Destination Resolver:
-    Maps short or conversational destination names (e.g., `'Central Concourse'`, `'concourse geometry'`,
-    `'Mortimer's Quarters'`, `'my quarters'`, `'Transit Hub'`, `'Teleporter Aperture'`, `'Vespera's Sanctuary'`)
-    to their canonical MariaDB `locations.name` anchor while preserving any arbitrary custom destination.
+    Session #29, #34, #35, #40, #44 & #47 Location-Agnostic Canonical Destination Resolver:
+    Maps short or conversational destination names to their canonical MariaDB `locations.name` anchor while
+    strictly preserving distinct newly-created instances (e.g., `"Vespera's New Sanctuary"` vs.
+    `"Vespera's Sanctuary"` / `"Vespera's Sanctuary - Velvet Workbench"`), unwrapping `"Transit from <A> to <B>"`,
+    and rejecting deferred-future phrases and non-spatial prose fragments.
     """
-    cand = _clean_extracted_destination_candidate(raw_dest)
+    raw_s = str(raw_dest or "").strip(" .,!?;:\"'`()[]{}")
+    if not raw_s or is_deferred_future_destination_phrase(raw_s):
+        return ""
+    m_tr_ft = re.match(r"^transit\s+from\s+.+?\s+to\s+(.+)$", raw_s, flags=re.IGNORECASE)
+    if m_tr_ft:
+        raw_s = m_tr_ft.group(1).strip(" .,!?;:\"'`()[]{}")
+    if "->" in raw_s:
+        raw_s = raw_s.split("->")[-1].strip(" .,!?;:\"'`()[]{}")
+    raw_s = strip_trailing_temporal_adverbs_from_location(raw_s)
+    raw_low = re.sub(r"['’`]", "'", raw_s.lower()).strip()
+    if ICU_CANONICAL_SYNONYM_REGEX.match(raw_low) or "intensive care unit" in raw_low or raw_low in ("icu", "the icu", "transit to icu"):
+        return "Intensive Care Unit"
+    cand = _clean_extracted_destination_candidate(raw_s)
     if not cand:
         return ""
     cand_low = re.sub(r"['’`]", "", cand.lower()).strip()
+    if "intensive care unit" in cand_low or cand_low in ("icu", "the icu", "transit to icu"):
+        return "Intensive Care Unit"
 
     all_atlas_names: List[str] = []
     for lr in (known_locations or []):
         if isinstance(lr, dict):
             l_nm = str(lr.get("name") or "").strip()
-            if l_nm and not is_stale_transit_corridor_location(l_nm):
+            if l_nm and not is_stale_transit_corridor_location(l_nm) and not is_corrupted_or_non_spatial_location(l_nm):
                 all_atlas_names.append(l_nm)
-        elif isinstance(lr, str) and lr.strip() and not is_stale_transit_corridor_location(lr.strip()):
+        elif isinstance(lr, str) and lr.strip() and not is_stale_transit_corridor_location(lr.strip()) and not is_corrupted_or_non_spatial_location(lr.strip()):
             all_atlas_names.append(lr.strip())
+
+    cand_quals = extract_location_instance_qualifiers(cand)
+    cand_owner = extract_location_possessive_owner(cand)
+    if cand_quals or (cand_owner and cand_owner not in {"mortimer", "vespera", "rival"}):
+        for k_name in all_atlas_names:
+            k_low = re.sub(r"['’`]", "", k_name.lower())
+            if k_low == cand_low:
+                return k_name
+            if (cand_low in k_low or k_low in cand_low) and not locations_have_conflicting_instance_qualifiers(cand, k_name):
+                return k_name
+        return format_dynamic_location_display_name(cand)
+
+    if "arboreal matriarch" in cand_low and "sanctuary" not in cand_low:
+        return "Arboreal Matriarch Approach"
 
     if "central concourse" in cand_low or cand_low in ("concourse", "the central concourse", "concourse geometry"):
         for k_name in all_atlas_names:
             k_low = k_name.lower()
-            if "central concourse" in k_low:
+            if "central concourse" in k_low and not locations_have_conflicting_instance_qualifiers(cand, k_name):
                 return k_name
         return "Central Concourse"
 
@@ -12478,27 +13974,29 @@ def resolve_canonical_destination_location(
     ) or cand_low in ("quarters", "quarter"):
         for k_name in all_atlas_names:
             k_low = re.sub(r"['’`]", "", k_name.lower())
-            if "mortimer" in k_low and "quarter" in k_low and "private" not in k_low:
+            if "quarter" in k_low and "private" not in k_low and not locations_have_conflicting_instance_qualifiers(cand, k_name):
                 return k_name
         return "Mortimer's Quarters"
 
     if "transit hub" in cand_low or "teleporter aperture" in cand_low:
         for k_name in all_atlas_names:
             k_low = k_name.lower()
-            if "transit hub" in k_low or "teleporter aperture" in k_low:
+            if ("transit hub" in k_low or "teleporter aperture" in k_low) and not locations_have_conflicting_instance_qualifiers(cand, k_name):
                 return k_name
         return "Transit Hub - Teleporter Aperture"
 
     if ("vespera" in cand_low and "sanctuary" in cand_low) or "velvet workbench" in cand_low:
         for k_name in all_atlas_names:
             k_low = re.sub(r"['’`]", "", k_name.lower())
-            if ("vespera" in k_low and "sanctuary" in k_low) or "velvet workbench" in k_low:
+            if (("vespera" in k_low and "sanctuary" in k_low) or "velvet workbench" in k_low) and not locations_have_conflicting_instance_qualifiers(cand, k_name):
                 return k_name
         return "Vespera's Sanctuary - Velvet Workbench"
 
     for k_name in all_atlas_names:
         k_low = re.sub(r"['’`]", "", k_name.lower())
-        if k_low == cand_low or cand_low in k_low or k_low in cand_low:
+        if k_low == cand_low:
+            return k_name
+        if (cand_low in k_low or k_low in cand_low) and not locations_have_conflicting_instance_qualifiers(cand, k_name):
             return k_name
 
     return cand
@@ -12532,7 +14030,7 @@ def detect_transit_action_and_target_destination(
     protagonist_name: str = "",
 ) -> Dict[str, Any]:
     """
-    Session #18, #20, #29 & #37 Deterministic Transit & Target-State Detector:
+    Session #18, #20, #29, #37 & #40 Deterministic Transit & Target-State Detector:
     Inspects `player_input`, `narrative_text`, `current_location`, `locations` table rows, and `people` table rows
     to determine directed transit or movement transitions and logs detections via `record_position_debug_log`.
     """
@@ -12604,13 +14102,14 @@ def detect_transit_action_and_target_destination(
         if not src_blob:
             continue
         for pat in TRANSIT_DESTINATION_EXTRACT_PATTERNS:
-            m = pat.search(src_blob)
-            if m:
+            for m in pat.finditer(src_blob):
                 raw_grp = m.group(1) if (m.lastindex and m.lastindex >= 1) else m.group(0)
                 cand = resolve_canonical_destination_location(raw_grp, known_locations=known_locations)
                 if cand and cand.lower() != strip_advancing_transit_suffix(eff_current_loc).lower():
                     extracted_dest = cand
                     break
+            if extracted_dest:
+                break
         if extracted_dest:
             break
 
@@ -12686,7 +14185,8 @@ def detect_transit_action_and_target_destination(
             action_type="TRANSIT_DETECTED" if is_transit else "TRANSIT_CANDIDATE_EVALUATED",
             pre_location=eff_current_loc,
             candidate_location=target_state or extracted_dest,
-            post_location=target_state or eff_current_loc,
+            post_location=eff_current_loc,
+            position_changed=False,
             trigger_reason=f"transit_mode={transit_mode}, has_explicit_transit_action={has_explicit_transit_action}, desync={atlas_vs_people_desync}",
             entity_name=protagonist_name or "Mortimer Kramer",
             details={
@@ -13283,8 +14783,8 @@ def evaluate_and_enforce_movement_vector_lock(
 
     turn_no = max(1, int(current_turn or 1))
     window = max(1, int(eff_window_arg or MOVEMENT_VECTOR_LOCK_WINDOW_TURNS))
-    cur_loc_clean = strip_advancing_transit_suffix(eff_current)
-    prop_loc_clean = strip_advancing_transit_suffix(eff_proposed)
+    raw_cur_clean = strip_advancing_transit_suffix(eff_current)
+    raw_prop_clean = strip_advancing_transit_suffix(eff_proposed)
 
     ws_map: Dict[str, str] = {}
     if isinstance(world_state, dict):
@@ -13312,14 +14812,63 @@ def evaluate_and_enforce_movement_vector_lock(
         persisted_origin = str(ws_map.get("movement_vector_lock_origin") or "").strip()
         persisted_turn = _safe_int(ws_map.get("movement_vector_lock_turn"), 0)
 
+    cur_was_corrupted = is_corrupted_or_non_spatial_location(raw_cur_clean)
+    prop_was_corrupted = is_corrupted_or_non_spatial_location(raw_prop_clean)
+    persisted_target_was_corrupted = bool(persisted_target and is_corrupted_or_non_spatial_location(persisted_target))
+
+    prior_valid_anchor = resolve_prior_valid_spatial_anchor(
+        world_state=ws_map,
+        recent_turns=recent_turns,
+        known_locations=eff_known_locs,
+        raw_corrupted=raw_cur_clean or persisted_target,
+        default_fallback="Arboreal Matriarch Approach" if (
+            "wakefulness" in f"{raw_cur_clean} {persisted_target}".lower()
+            or "state of " in f"{raw_cur_clean} {persisted_target}".lower()
+            or "arboreal matriarch" in f"{persisted_origin} {raw_prop_clean}".lower()
+        ) else "Intensive Care Unit",
+    )
+
+    cur_loc_clean = (
+        heal_corrupted_spatial_location(
+            raw_cur_clean,
+            fallback_location=prior_valid_anchor,
+            world_state=ws_map,
+            recent_turns=recent_turns,
+        )
+        if cur_was_corrupted
+        else (normalize_canonical_station_location_name(raw_cur_clean) or raw_cur_clean)
+    )
+    prop_loc_clean = (
+        ""
+        if prop_was_corrupted and not ICU_CANONICAL_SYNONYM_REGEX.match(re.sub(r"['’`]", "'", raw_prop_clean.lower()).strip())
+        else (normalize_canonical_station_location_name(raw_prop_clean) or raw_prop_clean)
+    )
+
+    # Session #46 Hard Reset Invariant: If persisted movement_vector_lock_target was poisoned by a non-spatial
+    # state phrase (e.g. 'A state of wakefulness'), clear it immediately so it NEVER pulls the protagonist back!
+    if persisted_target_was_corrupted:
+        persisted_target = ""
+        persisted_turn = 0
+    if persisted_origin and is_corrupted_or_non_spatial_location(persisted_origin):
+        persisted_origin = heal_corrupted_spatial_location(
+            persisted_origin,
+            fallback_location="Central Concourse",
+            world_state=ws_map,
+            recent_turns=recent_turns,
+        )
+
     expected_or_quarters_dest = detect_expected_or_quarters_destination_from_context(
         player_input=player_input,
         narrative_text=eff_narrative,
-        current_location=cur_loc_clean,
+        current_location=raw_cur_clean,
         recent_turns=recent_turns,
         world_state=ws_map,
     )
-    fallback_non_vault_dest = expected_or_quarters_dest or "Transit Hub - Teleporter Aperture"
+    fallback_non_vault_dest = expected_or_quarters_dest or (
+        (prop_loc_clean or cur_loc_clean or prior_valid_anchor)
+        if (cur_was_corrupted or persisted_target_was_corrupted)
+        else "Transit Hub - Teleporter Aperture"
+    )
 
     p_low = str(player_input or "").strip().lower()
     explicit_vault_move = bool(
@@ -13331,7 +14880,7 @@ def evaluate_and_enforce_movement_vector_lock(
         )
         and not re.search(r"\b(?:rubber[\s\-]+band(?:ed|ing)?|expect(?:ed|ing)?\s+to\s+be|should\s+be)\b", p_low, re.IGNORECASE)
     )
-    vault_collision_detected = False
+    vault_collision_detected = bool(cur_was_corrupted or prop_was_corrupted or persisted_target_was_corrupted)
     if not explicit_vault_move:
         if any(vk in persisted_target.lower() for vk in ("rival's vault", "rivals vault", "rival's sphere")):
             persisted_target = fallback_non_vault_dest
@@ -13386,113 +14935,23 @@ def evaluate_and_enforce_movement_vector_lock(
             lock_started_turn = turn_no
             narrative_arrival_authority_active = True
 
-    # 2. If no new destination on the current turn, inspect the last `window` (5) turns in `recent_turns`
-    #    Session #37 Anti-Tug-of-War Guard: When `is_passive_call` is True and `cur_is_settled_non_vault` is True,
-    #    do NOT allow historical `recent_turns` to override `cur_loc_clean` unless `cur_loc_clean` is actually
-    #    reverting to `persisted_origin` while `persisted_target` is still active.
-    if not active_target and recent_turns:
-        for idx_rt, rt in enumerate((recent_turns or [])[:window]):
-            if not isinstance(rt, dict):
-                continue
-            rt_turn = _safe_int(rt.get("turn_id"), max(1, turn_no - (idx_rt + 1)))
-            if (turn_no - rt_turn) > window:
-                continue
-            rt_in = str(rt.get("user_input") or "").strip()
-            rt_raw_out = str(rt.get("narrative_output") or "").strip()
-            rt_out = strip_director_cues(rt_raw_out).strip()
-            rt_exp = detect_expected_or_quarters_destination_from_context(
-                player_input=rt_in,
-                narrative_text=rt_raw_out,
-                current_location=cur_loc_clean,
-            )
-            if rt_exp and not (not explicit_vault_move and any(vk in rt_exp.lower() for vk in ("rival's vault", "rivals vault", "rival's sphere"))):
-                cand_rt_exp = resolve_canonical_destination_location(rt_exp, known_locations=eff_known_locs) or rt_exp
-                if is_passive_call and cur_is_settled_non_vault and cand_rt_exp.lower() != cur_loc_clean.lower():
-                    record_position_debug_log(
-                        function_name="evaluate_and_enforce_movement_vector_lock",
-                        action_type="BLOCKED_STALE_ONE_TIME_FIX_OVERRIDE",
-                        pre_location=cur_loc_clean,
-                        candidate_location=cand_rt_exp,
-                        post_location=cur_loc_clean,
-                        trigger_reason=(
-                            f"Blocked passive recent_turns[{idx_rt}] lock target '{cand_rt_exp}' from overriding settled location '{cur_loc_clean}'"
-                        ),
-                        turn_index=turn_no,
-                    )
-                    continue
-                active_target = cand_rt_exp
-                active_origin = persisted_origin or (
-                    cur_loc_clean if (cur_loc_clean and cur_loc_clean.lower() != active_target.lower()) else "Mortimer's Quarters"
-                )
-                lock_started_turn = rt_turn
-                narrative_arrival_authority_active = True
-                break
-            rt_det = detect_transit_action_and_target_destination(
-                player_input=rt_in,
-                narrative_text=rt_out,
-                current_location=cur_loc_clean,
-                known_locations=eff_known_locs,
-            )
-            cand_dest = str(rt_det.get("target_state") or "").strip()
-            if cand_dest and not explicit_vault_move and any(
-                vk in cand_dest.lower() for vk in ("rival's vault", "rivals vault", "rival's sphere")
-            ):
-                continue
-            if cand_dest and (
-                rt_det.get("is_transit")
-                or rt_det.get("has_arrival_or_imminent_cue")
-            ):
-                resolved_cand = resolve_canonical_destination_location(cand_dest, known_locations=eff_known_locs) or cand_dest
-                if is_passive_call and cur_is_settled_non_vault and resolved_cand.lower() != cur_loc_clean.lower():
-                    record_position_debug_log(
-                        function_name="evaluate_and_enforce_movement_vector_lock",
-                        action_type="BLOCKED_STALE_ONE_TIME_FIX_OVERRIDE",
-                        pre_location=cur_loc_clean,
-                        candidate_location=resolved_cand,
-                        post_location=cur_loc_clean,
-                        trigger_reason=(
-                            f"Blocked passive recent_turns[{idx_rt}] transit target '{resolved_cand}' from overriding settled location '{cur_loc_clean}'"
-                        ),
-                        turn_index=turn_no,
-                        details={"one_time_fix_id": "session_29_campaign6_transit_hub_movement_vector_lock_override"},
-                    )
-                    continue
-                active_target = resolved_cand
-                active_origin = persisted_origin or (
-                    cur_loc_clean if (cur_loc_clean and cur_loc_clean.lower() != active_target.lower()) else "Transit Hub - Teleporter Aperture"
-                )
-                lock_started_turn = rt_turn
-                break
-
-    # 3. Otherwise fall back to persisted world_state lock if still within the 5-turn window
+    # 2. Session #44: Historical `recent_turns` room-eviction override scan removed.
+    #    Only fall back to persisted world_state lock if still within the 5-turn window and the current
+    #    location has not already settled at a newer non-origin room.
     if not active_target and persisted_target and persisted_turn > 0 and (turn_no - persisted_turn) <= window:
         resolved_persisted = resolve_canonical_destination_location(persisted_target, known_locations=eff_known_locs) or persisted_target
-        # Session #37 Guard: If cur_loc_clean was already updated to a DIFFERENT valid stationary location (not persisted_origin and not Rival's Vault)
-        # during a passive export or by a newer authoritative spatial sync, do NOT let an older persisted_target drag the player back!
         is_true_origin_rubberband = bool(
             (persisted_origin and cur_loc_clean.lower() == persisted_origin.lower())
             or (prop_loc_clean and persisted_origin and prop_loc_clean.lower() == persisted_origin.lower())
             or not cur_is_settled_non_vault
         )
-        if is_passive_call and cur_is_settled_non_vault and resolved_persisted.lower() != cur_loc_clean.lower() and not is_true_origin_rubberband:
-            record_position_debug_log(
-                function_name="evaluate_and_enforce_movement_vector_lock",
-                action_type="BLOCKED_STALE_ONE_TIME_FIX_OVERRIDE",
-                pre_location=cur_loc_clean,
-                candidate_location=resolved_persisted,
-                post_location=cur_loc_clean,
-                trigger_reason=(
-                    f"Blocked stale persisted movement_vector_lock_target '{resolved_persisted}' from overriding newer settled location '{cur_loc_clean}'"
-                ),
-                turn_index=turn_no,
-                details={"one_time_fix_id": "session_29_campaign6_transit_hub_movement_vector_lock_override"},
-            )
+        if cur_is_settled_non_vault and resolved_persisted.lower() != cur_loc_clean.lower() and not is_true_origin_rubberband:
             active_target = cur_loc_clean
             active_origin = resolved_persisted
             lock_started_turn = turn_no
         else:
             active_target = resolved_persisted
-            active_origin = persisted_origin or "Vespera's Sanctuary - Velvet Workbench"
+            active_origin = persisted_origin or cur_loc_clean
             lock_started_turn = persisted_turn
 
     reverse_intent = detect_reverse_direction_movement_intent(
@@ -13795,11 +15254,10 @@ def extract_ongoing_actions_from_turn_text(
         r"\b(?:cook(?:ing)?\s+(?:food|dinner|breakfast|lunch|a\s+meal|stew)|preparing\s+food|stirring\s+the\s+pot)\b",
         r"\b(?:eat(?:ing)?\s+(?:a\s+meal|food|dinner|breakfast|lunch|stew|rations?|porridge|bread)|consuming\s+(?:a\s+meal|food|rations?)|having\s+(?:dinner|breakfast|lunch|a\s+meal))\b",
         r"\b(?:look(?:ing)?\s+at\s+(?:a\s+|the\s+)?(?:television|tv)|watch(?:ing)?\s+(?:a\s+|the\s+)?(?:television|tv))\b",
-        r"\b(?:talk(?:ing)?\s+(?:to|with)\s+(?:someone|[a-z]+)|convers(?:ing|e)\s+with\s+[a-z]+|chat(?:ting)?\s+with\s+[a-z]+)\b",
+        r"\b(?:talk(?:ing)?\s+(?:to|with)\s+(?:someone|[a-z]+)|convers(?:ing|e)\s+with\s+[a-z]+|chat(?:ting)?\s+with\s+[a-z]+|ask(?:ed|s|ing)?\s+(?:if|whether|where|when|how|why)\s+(?:vespera|elena|clara|she|he|they)|ask(?:ed|s|ing)?\s+(?:vespera|elena|clara)\b)\b",
         r"\b(?:sit(?:ting)?\s+at\s+(?:a\s+|the\s+)?(?:table|desk)|seated\s+at\s+(?:a\s+|the\s+)?(?:table|desk))\b",
         r"\b(?:transit(?:ing)?|travel(?:ing|ling)?|advancing|sprinting|moving|heading|facilitated\s+transport)\s+(?:towards?|to|into)\s+[A-Z][A-Za-z0-9'’_\-\s]{2,50}",
         r"\b(?:run(?:ning)?\s+a\s+marathon|sprint(?:ing)?)\b",
-        r"\b(?:go(?:ing)?\s+to\s+(?:sleep|bed)|fall(?:ing)?\s+asleep|sleep(?:ing)?|slept|restful\s+(?:period\s+of\s+)?(?:sleep|session|slumber)|rejuvenat(?:ing|ion)\s+pod)\b",
     ]
 
     ordered_actions: List[Dict[str, Any]] = []
@@ -13808,31 +15266,24 @@ def extract_ongoing_actions_from_turn_text(
         # Skip clauses that are negations/stops or wake-up clauses
         if re.search(r"\b(?:stop(?:ped|s|ping)?|turn(?:ed|s|ing)?\s+off|shut(?:s|ting)?\s+off|impossible\s+to|cannot|can't|don't|do\s+not)\b", c_low):
             continue
-        if SLEEP_WAKE_UP_TEXT_REGEX.search(clause):
+        if has_genuine_wake_up_from_sleep_cue(clause):
             continue
         for det_pat in action_detectors:
             m = re.search(det_pat, clause, flags=re.IGNORECASE)
             if m:
                 prof = classify_ongoing_action_profile(clause, location=current_location, actor_name=actor_name)
+                if prof["action_key"] == "sleeping":
+                    continue
                 if prof["action_key"] not in explicitly_stopped_keys:
                     # If already in ordered_actions, move it to the end so latest mention takes precedence
                     ordered_actions = [a for a in ordered_actions if a["action_key"] != prof["action_key"]]
                     ordered_actions.append(prof)
 
-    # Session #27 Mandatory State-Anchor Check:
-    # Any turn depicting the start or fulfillment of a biological need (Sleeping, Eating) in player_input or narrative_text
-    # MUST synchronously instantiate an `ongoing_actions` record even if player_input only had a brief command and
-    # narrative_text depicted the sleep/eating session.
+    # Session #27, #44 & #46 Mandatory State-Anchor Check with Strict Locomotion/Conversation Isolation:
+    # Instantiate `'sleeping'` ONLY when `is_restful_sleep_attempt_or_session(p_text, n_text)` is True
+    # AND the turn is NOT an active walking/locomotion/conversation turn!
     if not any(a["action_key"] == "sleeping" for a in ordered_actions):
-        if is_restful_sleep_attempt_or_session(p_text, n_text) or (
-            re.search(
-                r"\b(?:drift(?:s|ed|ing)?\s+into\s+(?:a\s+)?(?:deep\s+|restful\s+)?(?:sleep|slumber)|"
-                r"fall(?:s|ing)?\s+asleep|slept\s+(?:soundly|deeply|restfully)|restful\s+(?:period\s+of\s+)?(?:sleep|session))\b",
-                combined,
-                re.IGNORECASE,
-            )
-            and not re.search(r"\b(?:without\s+sleeping|don't\s+sleep|cannot\s+sleep|can't\s+sleep|sleep\s+debt)\b", p_text, re.IGNORECASE)
-        ):
+        if is_restful_sleep_attempt_or_session(p_text, n_text) and not is_awake_locomotion_or_conversation_turn(p_text, n_text):
             sleep_prof = classify_ongoing_action_profile(
                 "Restful Sleep" if "restful" in combined.lower() else "Sleeping",
                 location=current_location,
@@ -13900,7 +15351,8 @@ def reconcile_turn_ongoing_actions(
        transitions `status = 'Completed'`, `progress_pct = 100.0`, `distance_remaining = 0.0`, and REMOVES it from `active_actions`.
     2. Checks spatial room transitions (`previous_location -> current_location` or explicit room exit):
        discontinues room-bound personal actions (e.g., watching television, sitting at a table, cooking food)
-       when moving out of the room, while allowing autonomous processes (e.g., ventilation pumps) to keep running.
+       when moving out of the room, while allowing autonomous processes (e.g., ventilation pumps) and
+       `Vocal_Social` companion conversations (e.g., 'Talking to Vespera' while walking together) to keep running.
     3. Evaluates newly specified actions in chronological order so that the LATEST specified action takes precedence:
        - Compatible multitasking actions (e.g., cooking food + looking at a television + talking to someone)
          all remain active together.
@@ -13937,7 +15389,10 @@ def reconcile_turn_ongoing_actions(
         re.search(r"\benergy\s*(?:=|:|is|at|restored\s+to)\s*100\b", combined_turn_text, re.IGNORECASE)
     )
     energy_restored = (energy_val >= 100 and (sleep_debt_val <= 0 or sleep_debt_val == -1)) or hud_energy_100
-    wake_up_detected = bool(SLEEP_WAKE_UP_TEXT_REGEX.search(combined_turn_text))
+    wake_up_detected = has_genuine_wake_up_from_sleep_cue(combined_turn_text)
+    awake_locomotion_or_talk_turn = is_awake_locomotion_or_conversation_turn(player_input, narrative_text)
+    explicit_wake_in_player_input = has_genuine_wake_up_from_sleep_cue(player_input)
+    spurious_sleeping_purged = False
 
     extracted_new, stopped_keys, explicit_room_exit = extract_ongoing_actions_from_turn_text(
         player_input=player_input,
@@ -13961,6 +15416,14 @@ def reconcile_turn_ongoing_actions(
             location=str(raw_item.get("location") or cur_loc),
             actor_name=str(raw_item.get("actor_name") or actor_name),
         )
+        # Session #44 & #46 Guard: Never allow LLM-proposed 'sleeping' unless the turn actually depicts a valid
+        # first-person sleep session (and NEVER during active walking/locomotion/conversation turns!)
+        if prof["action_key"] == "sleeping" and (
+            is_conversational_or_third_person_sleep_reference(player_input, narrative_text)
+            or awake_locomotion_or_talk_turn
+            or not is_restful_sleep_attempt_or_session(player_input, narrative_text)
+        ):
+            continue
         for opt_k in ("target_state", "completion_trigger", "distance_remaining"):
             if opt_k in raw_item and raw_item[opt_k] not in (None, ""):
                 prof[opt_k] = raw_item[opt_k]
@@ -13975,6 +15438,13 @@ def reconcile_turn_ongoing_actions(
                 llm_completed_keys.append(prof["action_key"])
             continue
         if st_raw in ("Discontinued", "Stopped", "Cancelled"):
+            # Session #44 Guard: Do not let the LLM discontinue `talking_to_someone` just because the group walked/moved rooms
+            if prof["action_key"] == "talking_to_someone" and not re.search(
+                r"\b(?:stop(?:ped|s|ping)?\s+talking|end(?:ed|s)?\s+the\s+conversation)\b",
+                combined_turn_text,
+                re.IGNORECASE,
+            ):
+                continue
             if prof["action_key"] not in stopped_keys:
                 stopped_keys.append(prof["action_key"])
             continue
@@ -14012,14 +15482,20 @@ def reconcile_turn_ongoing_actions(
         for fk, fv in base_prof.items():
             if fk not in ex_copy or ex_copy[fk] in (None, "", []):
                 ex_copy[fk] = fv
+        if base_prof.get("category") == "Vocal_Social" or base_prof.get("action_key") == "talking_to_someone":
+            ex_copy["requires_same_location"] = False
+            ex_copy["follows_companion_in_transit"] = True
 
         akey = str(ex_copy.get("action_key") or base_prof["action_key"])
         ex_copy["action_key"] = akey
 
-        # Session #13 & #27 Deterministic Sleep Termination Trigger & Minimum Duration Threshold Guard:
-        # IF action_key == 'sleeping' AND (energy_restored OR (wake_up_detected/stopped AND cumulative_sleep_hrs >= 4.0h))
-        # THEN SET ongoing_actions.status = 'Completed' AND REMOVE from active processing queue.
+        # Session #13, #27 & #46 Deterministic Sleep Termination Trigger & Spurious-Sleep Silent Purge:
         if akey == "sleeping" or is_sleeping_ongoing_action(ex_copy):
+            if awake_locomotion_or_talk_turn and not explicit_wake_in_player_input and not energy_restored:
+                # Protagonist is already awake, walking, and conversing without having woken up this turn:
+                # silently drop the stale/spurious sleep row so we NEVER emit "character woke up"!
+                spurious_sleeping_purged = True
+                continue
             cum_sleep_hrs = round(max(0.0, _safe_float(ex_copy.get("elapsed_hours"), 0.0)) + hrs, 2)
             sleep_threshold_met = cum_sleep_hrs >= MIN_RESTFUL_SLEEP_DURATION_HOURS
             can_complete_sleep = (
@@ -14098,8 +15574,18 @@ def reconcile_turn_ongoing_actions(
             discontinued_list.append(ex_copy)
             continue
 
-        # Check room move discontinuation
-        if moved_rooms and bool(ex_copy.get("requires_same_location", True)) and str(ex_copy.get("category")) != "Autonomous_Process":
+        # Check room move discontinuation (Session #44: Vocal_Social companion conversations update location and continue!)
+        is_vocal_companion_action = (
+            str(ex_copy.get("category")) == "Vocal_Social"
+            or akey == "talking_to_someone"
+            or bool(ex_copy.get("follows_companion_in_transit", False))
+        )
+        if is_vocal_companion_action and moved_rooms and cur_loc and cur_loc.lower() not in ("unspecified", "unknown"):
+            ex_copy["location"] = cur_loc
+        elif moved_rooms and bool(ex_copy.get("requires_same_location", True)) and str(ex_copy.get("category")) != "Autonomous_Process":
+            if akey == "sleeping" or is_sleeping_ongoing_action(ex_copy):
+                spurious_sleeping_purged = True
+                continue
             old_room_lbl = str(ex_copy.get("location") or prev_loc or "previous room")
             ex_copy["status"] = "Discontinued"
             ex_copy["discontinued_reason"] = (
@@ -14131,7 +15617,6 @@ def reconcile_turn_ongoing_actions(
         inc_key = str(inc.get("action_key") or "")
         # Session #13 & #27 Guard: Do not allow incoming LLM/text proposals to re-activate 'sleeping' when energy >= 100
         # OR when wake-up occurred after meeting the minimum restful sleep duration threshold (>= 4.0h).
-        # However, if elapsed_hours < 4.0h (e.g. 0.05h / 3 minutes) and energy < 100, keep 'sleeping' Active in active_pool!
         if (inc_key == "sleeping" or is_sleeping_ongoing_action(inc)) and (
             energy_restored
             or (
@@ -14208,7 +15693,6 @@ def reconcile_turn_ongoing_actions(
                 discontinued_list.append(cur_act)
 
         if same_existing is not None:
-            # Action was already active — keep it continuing (do NOT reset started_turn or treat as newly started!)
             same_existing["status"] = "Continuing"
             same_existing["last_continued_turn"] = turn_no
             surviving_pool.append(same_existing)
@@ -14228,6 +15712,7 @@ def reconcile_turn_ongoing_actions(
 
     # Final deterministic invariant pass: ensure no 'sleeping' action remains in active_pool when bio_needs.energy >= 100
     # or wake-up occurred after meeting MIN_RESTFUL_SLEEP_DURATION_HOURS (>= 4.0h)
+    pre_purge_len = len(active_pool)
     active_pool, extra_completed_sleep = purge_completed_sleeping_from_ongoing_actions(
         active_pool,
         bio_needs=bio_needs,
@@ -14235,7 +15720,10 @@ def reconcile_turn_ongoing_actions(
         current_turn=turn_no,
         turn_elapsed_hours=hrs,
         min_sleep_duration_hours=MIN_RESTFUL_SLEEP_DURATION_HOURS,
+        player_input=player_input,
     )
+    if len(active_pool) + len(extra_completed_sleep) < pre_purge_len:
+        spurious_sleeping_purged = True
     for ec in extra_completed_sleep:
         if not any(c.get("action_key") == ec.get("action_key") for c in completed_list):
             completed_list.append(ec)
@@ -14275,6 +15763,7 @@ def reconcile_turn_ongoing_actions(
         "newly_started_actions": newly_started_actions,
         "discontinued_actions": discontinued_list,
         "completed_actions": completed_list,
+        "spurious_sleeping_purged": spurious_sleeping_purged,
         "continuity_prompt_block": continuity_block,
         "hud_summary": hud_summary,
     }
@@ -15200,6 +16689,1513 @@ def advance_biological_lifecycles_on_days(
         updated.append(row)
 
     return updated, newborns, alerts
+
+
+# ==============================================================================
+# SESSION #40: ANATOMICAL BODY-PART HEALTH, DAMAGE-TYPE TREATMENT EFFECTIVENESS,
+# FUNCTIONAL IMPAIRMENTS & VITAL-ORGAN MORTALITY COUNTDOWN SUBSYSTEM
+# ==============================================================================
+
+ANATOMICAL_BODY_PART_CATALOG: Tuple[Dict[str, Any], ...] = (
+    {
+        "part_key": "brain",
+        "part_label": "Brain & Central Nervous System",
+        "category": "Vital_Organ",
+        "is_vital_for_life": True,
+        "vital_survival_turns": 1,
+        "functional_domain": "Consciousness, cognition, neural coordination, and autonomic regulation",
+        "impairment_mild": "Mild cognitive fog and headache (-10% focus)",
+        "impairment_moderate": "Concussive disorientation, slurred processing, and delayed reflexes (-30% cognition/reflexes)",
+        "impairment_severe": "Stupor / semi-consciousness; incapable of complex actions or independent movement",
+        "impairment_disabled": "CRITICAL VITAL FAILURE: Coma & autonomic neural collapse (Fatal within 1 turn without life support)",
+    },
+    {
+        "part_key": "heart",
+        "part_label": "Heart & Cardiovascular Pump",
+        "category": "Vital_Organ",
+        "is_vital_for_life": True,
+        "vital_survival_turns": 1,
+        "functional_domain": "Systemic blood circulation, arterial pressure, and organ perfusion",
+        "impairment_mild": "Tachycardia and mild exertion fatigue",
+        "impairment_moderate": "Arrhythmia and hypotension; physical exertion causes dizziness (-35% stamina)",
+        "impairment_severe": "Cardiogenic shock; extreme weakness and imminent circulatory collapse",
+        "impairment_disabled": "CRITICAL VITAL FAILURE: Cardiac arrest / zero perfusion (Fatal within 1 turn without resuscitation)",
+    },
+    {
+        "part_key": "lungs",
+        "part_label": "Lungs & Pulmonary System",
+        "category": "Vital_Organ",
+        "is_vital_for_life": True,
+        "vital_survival_turns": 2,
+        "functional_domain": "Pulmonary gas exchange, blood oxygenation, and physical endurance",
+        "impairment_mild": "Shortness of breath under heavy sprint or exertion",
+        "impairment_moderate": "Labored breathing and reduced oxygen saturation (-40% endurance, cannot sprint)",
+        "impairment_severe": "Acute respiratory distress and hypoxia; gasping for air, speech limited to whispers",
+        "impairment_disabled": "CRITICAL VITAL FAILURE: Complete respiratory failure / anoxia (Fatal within 2 turns without ventilation)",
+    },
+    {
+        "part_key": "neck_airway",
+        "part_label": "Neck, Trachea & Carotid Airway",
+        "category": "Vital_Organ",
+        "is_vital_for_life": True,
+        "vital_survival_turns": 2,
+        "functional_domain": "Airway patency, cerebral blood supply, and head rotation",
+        "impairment_mild": "Stiff neck and raspy vocalization",
+        "impairment_moderate": "Partially constricted airway and guarded head movement",
+        "impairment_severe": "Severe airway obstruction or carotid hemorrhage; unable to speak, hypoxic",
+        "impairment_disabled": "CRITICAL VITAL FAILURE: Total airway occlusion / carotid severance (Fatal within 2 turns without intubation/clamping)",
+    },
+    {
+        "part_key": "stomach_viscera",
+        "part_label": "Stomach, Liver & Abdominal Viscera",
+        "category": "Vital_Organ",
+        "is_vital_for_life": True,
+        "vital_survival_turns": 4,
+        "functional_domain": "Metabolic glucose homeostasis, digestion, toxin filtration, and core energy",
+        "impairment_mild": "Nausea and mild metabolic/glycemic instability",
+        "impairment_moderate": "Hypoglycemic tremor, visceral cramping, and metabolic weakness (-25% physical output)",
+        "impairment_severe": "Severe metabolic/hypoglycemic crisis or internal visceral hemorrhage; near-collapse",
+        "impairment_disabled": "CRITICAL VITAL FAILURE: Multi-visceral organ failure / fatal metabolic shock (Fatal within 4 turns without ICU stabilization)",
+    },
+    {
+        "part_key": "torso_spine",
+        "part_label": "Torso, Ribcage & Spinal Column",
+        "category": "Structural",
+        "is_vital_for_life": False,
+        "vital_survival_turns": 0,
+        "functional_domain": "Postural load-bearing, spinal motor transmission, and thoracic protection",
+        "impairment_mild": "Bruised ribs; discomfort when twisting or lifting heavy loads",
+        "impairment_moderate": "Fractured ribs / spinal strain; load capacity halved, cannot sprint",
+        "impairment_severe": "Severe spinal instability; unable to stand upright without support",
+        "impairment_disabled": "Spinal cord paralysis / collapsed thoracic frame; completely immobilized below torso",
+    },
+    {
+        "part_key": "left_eye",
+        "part_label": "Left Eye & Optic Pathway",
+        "category": "Sensory",
+        "is_vital_for_life": False,
+        "vital_survival_turns": 0,
+        "functional_domain": "Left-field visual acuity and stereoscopic depth perception",
+        "impairment_mild": "Slight left-eye blur or irritation",
+        "impairment_moderate": "Reduced left visual acuity and depth perception (-15% ranged precision)",
+        "impairment_severe": "Near-total loss of left-field vision",
+        "impairment_disabled": "Left eye blinded; monocular vision only (or total blindness if right eye also disabled)",
+    },
+    {
+        "part_key": "right_eye",
+        "part_label": "Right Eye & Optic Pathway",
+        "category": "Sensory",
+        "is_vital_for_life": False,
+        "vital_survival_turns": 0,
+        "functional_domain": "Right-field visual acuity and stereoscopic depth perception",
+        "impairment_mild": "Slight right-eye blur or irritation",
+        "impairment_moderate": "Reduced right visual acuity and depth perception (-15% ranged precision)",
+        "impairment_severe": "Near-total loss of right-field vision",
+        "impairment_disabled": "Right eye blinded; monocular vision only (or total blindness if left eye also disabled)",
+    },
+    {
+        "part_key": "ears",
+        "part_label": "Ears & Vestibular Balance",
+        "category": "Sensory",
+        "is_vital_for_life": False,
+        "vital_survival_turns": 0,
+        "functional_domain": "Auditory perception and vestibular spatial balance",
+        "impairment_mild": "Tinnitus / ringing ears",
+        "impairment_moderate": "Muffled hearing and mild vertigo (-20% balance/awareness)",
+        "impairment_severe": "Severe vertigo and partial deafness",
+        "impairment_disabled": "Total deafness and acute vestibular equilibrium loss",
+    },
+    {
+        "part_key": "jaw_mouth",
+        "part_label": "Jaw, Mouth & Oropharynx",
+        "category": "Sensory",
+        "is_vital_for_life": False,
+        "vital_survival_turns": 0,
+        "functional_domain": "Verbal communication and oral ingestion of food/medication",
+        "impairment_mild": "Sore jaw; slightly slurred speech",
+        "impairment_moderate": "Painful mastication and impeded verbal articulation",
+        "impairment_severe": "Dislocated/fractured jaw; cannot chew solid food, speech barely intelligible",
+        "impairment_disabled": "Jaw immobilized; incapable of verbal speech or oral ingestion (requires IV nutrition)",
+    },
+    {
+        "part_key": "left_arm",
+        "part_label": "Left Arm & Shoulder",
+        "category": "Limb_Upper",
+        "is_vital_for_life": False,
+        "vital_survival_turns": 0,
+        "functional_domain": "Left upper-limb lifting, bracing, and two-handed task support",
+        "impairment_mild": "Left arm soreness (-10% lifting strength)",
+        "impairment_moderate": "Left arm weakness / limited range of motion (-40% left-arm strength)",
+        "impairment_severe": "Left arm unusable for load-bearing or two-handed actions",
+        "impairment_disabled": "Left arm disabled/immobilized; restricted to one-armed actions",
+    },
+    {
+        "part_key": "right_arm",
+        "part_label": "Right Arm & Shoulder",
+        "category": "Limb_Upper",
+        "is_vital_for_life": False,
+        "vital_survival_turns": 0,
+        "functional_domain": "Right upper-limb lifting, bracing, and two-handed task support",
+        "impairment_mild": "Right arm soreness (-10% lifting strength)",
+        "impairment_moderate": "Right arm weakness / limited range of motion (-40% right-arm strength)",
+        "impairment_severe": "Right arm unusable for load-bearing or two-handed actions",
+        "impairment_disabled": "Right arm disabled/immobilized; restricted to one-armed actions",
+    },
+    {
+        "part_key": "left_hand",
+        "part_label": "Left Hand & Fingers",
+        "category": "Limb_Upper",
+        "is_vital_for_life": False,
+        "vital_survival_turns": 0,
+        "functional_domain": "Left-hand grip and fine surgical/tool dexterity",
+        "impairment_mild": "Minor left-hand tremor or abrasion",
+        "impairment_moderate": "Impaired left-hand grip and fine dexterity (-30% bimanual precision)",
+        "impairment_severe": "Left hand unable to hold tools or instruments securely",
+        "impairment_disabled": "Left hand disabled; zero left-hand grip or manipulation",
+    },
+    {
+        "part_key": "right_hand",
+        "part_label": "Right Hand & Fingers",
+        "category": "Limb_Upper",
+        "is_vital_for_life": False,
+        "vital_survival_turns": 0,
+        "functional_domain": "Right-hand grip and fine surgical/tool dexterity",
+        "impairment_mild": "Minor right-hand tremor or abrasion",
+        "impairment_moderate": "Impaired right-hand grip and fine dexterity (-30% bimanual precision)",
+        "impairment_severe": "Right hand unable to hold tools or instruments securely",
+        "impairment_disabled": "Right hand disabled; zero right-hand grip or manipulation",
+    },
+    {
+        "part_key": "left_leg",
+        "part_label": "Left Leg, Knee & Hip",
+        "category": "Limb_Lower",
+        "is_vital_for_life": False,
+        "vital_survival_turns": 0,
+        "functional_domain": "Bipedal stride, sprinting, and weight support",
+        "impairment_mild": "Slight left-leg stiffness",
+        "impairment_moderate": "Noticeable left-leg limp; sprinting speed reduced by 40%",
+        "impairment_severe": "Cannot bear full weight on left leg; requires crutch or companion support",
+        "impairment_disabled": "Left leg disabled; cannot walk unassisted or sprint",
+    },
+    {
+        "part_key": "right_leg",
+        "part_label": "Right Leg, Knee & Hip",
+        "category": "Limb_Lower",
+        "is_vital_for_life": False,
+        "vital_survival_turns": 0,
+        "functional_domain": "Bipedal stride, sprinting, and weight support",
+        "impairment_mild": "Slight right-leg stiffness",
+        "impairment_moderate": "Noticeable right-leg limp; sprinting speed reduced by 40%",
+        "impairment_severe": "Cannot bear full weight on right leg; requires crutch or companion support",
+        "impairment_disabled": "Right leg disabled; cannot walk unassisted or sprint",
+    },
+)
+
+ANATOMICAL_BODY_PART_MAP: Dict[str, Dict[str, Any]] = {
+    str(bp["part_key"]): dict(bp) for bp in ANATOMICAL_BODY_PART_CATALOG
+}
+
+DAMAGE_TYPE_TREATMENT_MATRIX: Dict[str, Dict[str, Any]] = {
+    "none": {
+        "label": "No Active Tissue Damage",
+        "required_modalities": (),
+        "ineffective_only_modalities": (),
+        "base_immediate_gain_pct": 0.0,
+        "base_recovery_rate_per_hour": 10.0,
+        "recommended_treatment": "Routine rest and hydration",
+    },
+    "hypoglycemic_metabolic": {
+        "label": "Hypoglycemic / Metabolic Depletion",
+        "required_modalities": (
+            "glucose", "dextrose", "drip", "iv", "intravenous", "infusion", "electrolyte",
+            "nutrient", "metabolic", "glucagon", "sugar", "caloric", "icu", "intensive care",
+            "stabiliz", "monitor", "medkit",
+        ),
+        "ineffective_only_modalities": ("splint", "tourniquet", "cast", "bone-knit"),
+        "base_immediate_gain_pct": 22.0,
+        "base_recovery_rate_per_hour": 14.0,
+        "recommended_treatment": "Intravenous glucose/dextrose low-drip infusion and metabolic electrolyte monitoring",
+    },
+    "neural_concussive": {
+        "label": "Neural / Concussive Shock & Synaptic Trauma",
+        "required_modalities": (
+            "neural", "neuro", "concuss", "cranial", "stabiliz", "corticosteroid", "sedative",
+            "decompression", "icu", "intensive care", "bio-monitor", "medkit", "triage", "oxygen",
+        ),
+        "ineffective_only_modalities": ("tourniquet", "splint", "antacid"),
+        "base_immediate_gain_pct": 18.0,
+        "base_recovery_rate_per_hour": 10.0,
+        "recommended_treatment": "Neural trauma stabilizer, cranial pressure regulation, and ICU neurological monitoring",
+    },
+    "laceration_bleeding": {
+        "label": "Laceration / Hemorrhagic Tissue Trauma",
+        "required_modalities": (
+            "suture", "coagulant", "hemostatic", "bio-foam", "biofoam", "tourniquet", "bandage",
+            "dressing", "compression", "dermal", "seal", "stitch", "transfusion", "clot",
+            "wound", "medkit", "surgical", "icu", "stabiliz",
+        ),
+        "ineffective_only_modalities": ("glucose", "antidote", "splint"),
+        "base_immediate_gain_pct": 24.0,
+        "base_recovery_rate_per_hour": 11.0,
+        "recommended_treatment": "Hemostatic coagulant, sutures/dermal sealant, and pressure dressing",
+    },
+    "blunt_fracture": {
+        "label": "Blunt Structural / Skeletal Fracture",
+        "required_modalities": (
+            "splint", "bone", "osteogenic", "cast", "brace", "immobiliz", "traction",
+            "set", "fixation", "analgesic", "medkit", "surgical", "icu", "stabiliz",
+        ),
+        "ineffective_only_modalities": ("antitoxin", "glucose", "antibiotic"),
+        "base_immediate_gain_pct": 20.0,
+        "base_recovery_rate_per_hour": 8.5,
+        "recommended_treatment": "Skeletal alignment, osteogenic bone-knit brace/splint, and structural immobilization",
+    },
+    "burn_thermal": {
+        "label": "Thermal / Plasma / Electrical Burn",
+        "required_modalities": (
+            "burn", "hydrogel", "gel", "dermal", "graft", "synth-skin", "cooling", "debride",
+            "saline", "dressing", "medkit", "icu", "stabiliz",
+        ),
+        "ineffective_only_modalities": ("tourniquet", "splint"),
+        "base_immediate_gain_pct": 20.0,
+        "base_recovery_rate_per_hour": 9.5,
+        "recommended_treatment": "Cooling hydrogel dressing, debridement, and dermal regeneration graft",
+    },
+    "toxin_chemical": {
+        "label": "Chemical / Mycotoxin / Venom Poisoning",
+        "required_modalities": (
+            "antitoxin", "antidote", "chelat", "purge", "dialysis", "detox", "charcoal",
+            "flush", "saline", "iv", "infusion", "filter", "icu", "medkit", "stabiliz",
+        ),
+        "ineffective_only_modalities": ("splint", "suture", "tourniquet"),
+        "base_immediate_gain_pct": 22.0,
+        "base_recovery_rate_per_hour": 12.0,
+        "recommended_treatment": "Targeted antitoxin/chelating agent and intravenous blood filtration",
+    },
+    "infection_biological": {
+        "label": "Biological / Spore / Pathogen Infection",
+        "required_modalities": (
+            "antibiotic", "antiviral", "antifungal", "antiseptic", "spore", "purge",
+            "steriliz", "immune", "decontaminat", "icu", "medkit", "stabiliz",
+        ),
+        "ineffective_only_modalities": ("splint", "tourniquet"),
+        "base_immediate_gain_pct": 18.0,
+        "base_recovery_rate_per_hour": 9.0,
+        "recommended_treatment": "Broad-spectrum antimicrobial/antifungal regimen and sterile isolation",
+    },
+    "hypoxic_asphyxiation": {
+        "label": "Hypoxic / Asphyxiation / Airway Deprivation",
+        "required_modalities": (
+            "oxygen", "intubat", "ventilat", "rebreather", "airway", "trach", "respirator",
+            "cpr", "resuscitat", "breathing", "icu", "medkit", "stabiliz",
+        ),
+        "ineffective_only_modalities": ("splint", "suture"),
+        "base_immediate_gain_pct": 28.0,
+        "base_recovery_rate_per_hour": 16.0,
+        "recommended_treatment": "Airway clearance, high-flow oxygen supplementation, or mechanical ventilation",
+    },
+    "radiation_cellular": {
+        "label": "Ionizing Radiation / Cellular Degradation",
+        "required_modalities": (
+            "anti-rad", "antirad", "radiation", "cellular", "iodide", "prussian", "chelat",
+            "gene", "regen", "icu", "stabiliz",
+        ),
+        "ineffective_only_modalities": ("splint", "tourniquet", "bandage"),
+        "base_immediate_gain_pct": 16.0,
+        "base_recovery_rate_per_hour": 7.5,
+        "recommended_treatment": "Cellular radio-chelating therapy and marrow regeneration infusion",
+    },
+    "surgical_incision": {
+        "label": "Clean Surgical Incision / Post-Operative Trauma",
+        "required_modalities": (
+            "suture", "dermal", "seal", "dressing", "bandage", "sterile", "post-op",
+            "antibiotic", "medkit", "icu", "stabiliz",
+        ),
+        "ineffective_only_modalities": ("splint",),
+        "base_immediate_gain_pct": 25.0,
+        "base_recovery_rate_per_hour": 12.5,
+        "recommended_treatment": "Sterile surgical closure, dermal sealant, and post-operative monitoring",
+    },
+}
+
+
+def classify_body_part_severity_tier(health_pct: float) -> str:
+    hp = max(0.0, min(100.0, _safe_float(health_pct, 100.0)))
+    if hp <= 0.0:
+        return "Disabled_NonFunctional"
+    if hp < 30.0:
+        return "Severe_Critical"
+    if hp < 60.0:
+        return "Moderate_Impairment"
+    if hp < 90.0:
+        return "Mild_Impairment"
+    return "Optimal"
+
+
+def derive_single_body_part_impairment_text(part_key: str, health_pct: float, is_stabilized: bool = False) -> str:
+    spec = ANATOMICAL_BODY_PART_MAP.get(str(part_key or "").strip().lower(), {})
+    hp = max(0.0, min(100.0, _safe_float(health_pct, 100.0)))
+    tier = classify_body_part_severity_tier(hp)
+    if tier == "Optimal":
+        return "No functional impairment"
+    if tier == "Mild_Impairment":
+        base = str(spec.get("impairment_mild") or "Mild localized impairment")
+    elif tier == "Moderate_Impairment":
+        base = str(spec.get("impairment_moderate") or "Moderate localized impairment")
+    elif tier == "Severe_Critical":
+        base = str(spec.get("impairment_severe") or "Severe functional impairment")
+    else:
+        base = str(spec.get("impairment_disabled") or "Body part disabled / non-functional")
+    if is_stabilized and tier != "Optimal":
+        if tier == "Disabled_NonFunctional" and bool(spec.get("is_vital_for_life", False)):
+            return f"{base} [STABILIZED ON ICU LIFE-SUPPORT — Mortality countdown paused while recovering]"
+        return f"{base} [STABILIZED & RECOVERING]"
+    return base
+
+
+COMEDY_AND_MORALE_THERAPY_REGEX = re.compile(
+    r"\b(?:comedy|routine|stand-?up|joke|jokes|laugh(?:ing|ter|ed|s)?|chuckl(?:e|ing|ed)|giggle|"
+    r"smil(?:e|ing|ed)|grin(?:ning)?|humor|humour|funny|wit(?:ty)?|banter|cheer(?:ing|ed)?(?:\s+up)?|"
+    r"brighten(?:ing|ed)?|entertain(?:ing|ed|ment)?|levity|amuse(?:d|ment)?|morale|bedside\s+manner|uplift(?:ing|ed)?)\b",
+    re.IGNORECASE,
+)
+
+BEST_MEDICAL_EQUIPMENT_REGEX = re.compile(
+    r"\b(?:best\s+equipment|top-?tier\s+equipment|elite\s+(?:equipment|medkit|gear)|"
+    r"advanced\s+(?:medkit|medical|surgical|scanner|regenerator)|dermal\s+regenerator|"
+    r"neuro-?stabilizer|bio-?bed|surgical\s+suite|trauma\s+kit|intensive\s+care(?:\s+unit)?|"
+    r"icu|infusion\s+pump|auto-?doc|med-?scanner|biomonitor)\b",
+    re.IGNORECASE,
+)
+
+HEALTH_CONDITION_RECOVERY_STAGES: Tuple[str, ...] = (
+    "Deceased_Vital_Organ_Failure",
+    "Critical_Vital_Failure_Dying",
+    "Acute_Injured",
+    "Treated_Stabilized",
+    "Convalescent_Improving",
+    "Healthy_Restored",
+)
+
+
+def derive_character_health_condition_stage(
+    lowest_part_hp: float,
+    has_untreated: bool = False,
+    has_damaged: bool = False,
+    is_dead: bool = False,
+    is_dying: bool = False,
+) -> str:
+    """
+    Session #43 Deterministic Health Condition State-Change Classifier:
+    Maps a character's per-body-part health and stabilization status to an explicit,
+    monotonically tracked health condition lifecycle stage:
+      `Deceased_Vital_Organ_Failure` -> `Critical_Vital_Failure_Dying` -> `Acute_Injured`
+      -> `Treated_Stabilized` -> `Convalescent_Improving` -> `Healthy_Restored`.
+    """
+    if is_dead:
+        return "Deceased_Vital_Organ_Failure"
+    if is_dying:
+        return "Critical_Vital_Failure_Dying"
+    if not has_damaged and lowest_part_hp >= 99.5:
+        return "Healthy_Restored"
+    if has_untreated or lowest_part_hp < 60.0:
+        return "Acute_Injured"
+    if lowest_part_hp < 85.0:
+        return "Treated_Stabilized"
+    if lowest_part_hp < 99.5:
+        return "Convalescent_Improving"
+    return "Healthy_Restored"
+
+
+def create_default_character_body_parts_profile(
+    character_name: str = "Character",
+    seed_elena_icu_recovery: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Creates the canonical 16-part anatomical health dictionary for `character_name`.
+    If `seed_elena_icu_recovery` is True (or `character_name` is Elena in Campaign #6's ICU recovery context),
+    initializes Elena's `stomach_viscera` and `brain` in their stabilized `'Anatomical Recovery'` state
+    with `active_treatment = 'Low-drip intravenous glucose/dextrose infusion & ICU bio-stabilization'`
+    and a monotonic `recovery_floor_pct` so Mortimer does not need to reapply treatment every turn.
+    """
+    profile: Dict[str, Dict[str, Any]] = {}
+    for spec in ANATOMICAL_BODY_PART_CATALOG:
+        pk = str(spec["part_key"])
+        lbl = str(spec["part_label"])
+        profile[pk] = {
+            "part_key": pk,
+            "part_label": lbl,
+            "display_name": lbl,
+            "category": str(spec["category"]),
+            "health_pct": 100.0,
+            "damage_type": "none",
+            "severity_tier": "Optimal",
+            "is_vital_for_life": bool(spec["is_vital_for_life"]),
+            "vital_survival_turns": int(spec["vital_survival_turns"]),
+            "mortality_turns_remaining": None,
+            "is_stabilized": True,
+            "active_treatment": "",
+            "treatment_effectiveness": 0.0,
+            "recovery_rate_per_hour": 0.0,
+            "recovery_floor_pct": 100.0,
+            "functional_domain": str(spec["functional_domain"]),
+            "functional_impairment": "No functional impairment",
+            "last_treated_turn": 0,
+        }
+    if seed_elena_icu_recovery:
+        # Elena's hypoglycemic/metabolic & concussive shock condition already treated by Mortimer in the ICU:
+        profile["stomach_viscera"].update({
+            "health_pct": 74.0,
+            "damage_type": "hypoglycemic_metabolic",
+            "severity_tier": classify_body_part_severity_tier(74.0),
+            "is_stabilized": True,
+            "active_treatment": "Continuous low-drip IV glucose/dextrose infusion & ICU metabolic stabilization",
+            "treatment_effectiveness": 1.68,
+            "recovery_rate_per_hour": 16.0,
+            "recovery_floor_pct": 74.0,
+            "mortality_turns_remaining": None,
+            "functional_impairment": derive_single_body_part_impairment_text("stomach_viscera", 74.0, is_stabilized=True),
+        })
+        profile["brain"].update({
+            "health_pct": 82.0,
+            "damage_type": "neural_concussive",
+            "severity_tier": classify_body_part_severity_tier(82.0),
+            "is_stabilized": True,
+            "active_treatment": "ICU neural-trauma stabilization & glycemic neuro-protection",
+            "treatment_effectiveness": 1.68,
+            "recovery_rate_per_hour": 14.0,
+            "recovery_floor_pct": 82.0,
+            "mortality_turns_remaining": None,
+            "functional_impairment": derive_single_body_part_impairment_text("brain", 82.0, is_stabilized=True),
+        })
+    return profile
+
+
+DAMAGE_TYPE_ALIAS_MAP: Dict[str, str] = {
+    "metabolic_glucose_depletion": "hypoglycemic_metabolic",
+    "hypoglycemia": "hypoglycemic_metabolic",
+    "metabolic": "hypoglycemic_metabolic",
+    "neural_concussive_trauma": "neural_concussive",
+    "concussion": "neural_concussive",
+    "neural": "neural_concussive",
+    "bleeding": "laceration_bleeding",
+    "laceration": "laceration_bleeding",
+    "fracture": "blunt_fracture",
+    "blunt": "blunt_fracture",
+    "burn": "burn_thermal",
+    "toxin": "toxin_chemical",
+    "poison": "toxin_chemical",
+    "infection": "infection_biological",
+    "hypoxia": "hypoxic_asphyxiation",
+    "asphyxiation": "hypoxic_asphyxiation",
+    "radiation": "radiation_cellular",
+    "surgical": "surgical_incision",
+}
+
+
+def _normalize_damage_type_key(raw_dmg: Any, health_pct: float = 100.0) -> str:
+    dmg = str(raw_dmg or "none").strip().lower()
+    if dmg in DAMAGE_TYPE_ALIAS_MAP:
+        dmg = DAMAGE_TYPE_ALIAS_MAP[dmg]
+    if dmg not in DAMAGE_TYPE_TREATMENT_MATRIX:
+        dmg = "none" if health_pct >= 99.5 else "laceration_bleeding"
+    return dmg
+
+
+def normalize_character_body_parts_profile(
+    raw_parts: Any,
+    character_name: str = "Character",
+    seed_elena_icu_recovery: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Ensures a character's body-parts dictionary contains all 16 canonical body parts with valid
+    `health_pct`, `damage_type`, `severity_tier`, `is_vital_for_life`, `mortality_turns_remaining`,
+    `is_stabilized`, `recovery_floor_pct`, and `functional_impairment`.
+    """
+    base = create_default_character_body_parts_profile(
+        character_name=character_name,
+        seed_elena_icu_recovery=seed_elena_icu_recovery,
+    )
+    parsed: Dict[str, Any] = {}
+    if isinstance(raw_parts, str) and raw_parts.strip():
+        try:
+            loaded = json.loads(raw_parts)
+            if isinstance(loaded, dict):
+                parsed = loaded
+            elif isinstance(loaded, list):
+                for item in loaded:
+                    if isinstance(item, dict) and item.get("part_key"):
+                        parsed[str(item["part_key"])] = item
+        except Exception:
+            parsed = {}
+    elif isinstance(raw_parts, dict):
+        parsed = raw_parts
+    elif isinstance(raw_parts, list):
+        for item in raw_parts:
+            if isinstance(item, dict) and item.get("part_key"):
+                parsed[str(item["part_key"])] = item
+
+    for pk, default_row in base.items():
+        if pk not in parsed or not isinstance(parsed[pk], dict):
+            continue
+        src = parsed[pk]
+        hp = max(0.0, min(100.0, _safe_float(src.get("health_pct"), default_row["health_pct"])))
+        dmg = _normalize_damage_type_key(src.get("damage_type") or default_row["damage_type"], health_pct=hp)
+        if hp >= 99.5:
+            hp = 100.0
+            dmg = "none"
+        is_stab = bool(src.get("is_stabilized", hp >= 90.0 or bool(src.get("active_treatment"))))
+        act_treat = str(src.get("active_treatment") or "").strip()
+        treat_eff = max(0.0, _safe_float(src.get("treatment_effectiveness"), default_row["treatment_effectiveness"]))
+        last_turn = max(0, _safe_int(src.get("last_treated_turn"), default_row["last_treated_turn"]))
+        if hp >= 100.0:
+            is_stab = True
+            act_treat = ""
+        rec_rate = max(0.0, _safe_float(src.get("recovery_rate_per_hour"), default_row["recovery_rate_per_hour"]))
+        rec_floor = max(0.0, min(100.0, _safe_float(src.get("recovery_floor_pct"), hp if is_stab else 0.0)))
+        if is_stab and hp > rec_floor:
+            rec_floor = hp
+        if is_stab and hp < rec_floor:
+            hp = rec_floor
+        is_vital = bool(default_row["is_vital_for_life"])
+        surv_turns = int(default_row["vital_survival_turns"])
+        raw_mort = src.get("mortality_turns_remaining")
+        if is_vital and hp <= 0.0:
+            if raw_mort is None:
+                mort_rem: Optional[int] = surv_turns
+            else:
+                mort_rem = max(0, _safe_int(raw_mort, surv_turns))
+        else:
+            mort_rem = None
+        tier = classify_body_part_severity_tier(hp)
+        lbl = str(src.get("part_label") or src.get("display_name") or default_row["part_label"])
+        default_row.update({
+            "part_label": lbl,
+            "display_name": lbl,
+            "health_pct": round(hp, 1),
+            "damage_type": dmg,
+            "severity_tier": tier,
+            "is_stabilized": is_stab,
+            "active_treatment": act_treat,
+            "treatment_effectiveness": round(treat_eff, 3),
+            "recovery_rate_per_hour": round(rec_rate, 2),
+            "recovery_floor_pct": round(rec_floor, 1),
+            "mortality_turns_remaining": mort_rem,
+            "functional_impairment": derive_single_body_part_impairment_text(pk, hp, is_stabilized=is_stab),
+            "last_treated_turn": last_turn,
+        })
+    return base
+
+
+def evaluate_medical_treatment_effectiveness(
+    damage_type: str,
+    treatment_text: str = "",
+    treatment_description: str = "",
+    medic_is_elite_combat_medic: bool = True,
+    medic_skill_proficiency: Optional[float] = None,
+    in_icu_or_medbay: bool = False,
+    has_best_equipment: Optional[bool] = None,
+    has_comedy_morale_routine: Optional[bool] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """
+    Session #40 & #43 Damage-Type to Multi-Modal Medical & Psychosomatic Treatment Effectiveness Evaluator:
+    Determines whether `treatment_text` (or `treatment_description`) is effective for a body part's
+    specific `damage_type`, and computes the immediate stabilization gain (`immediate_health_gain_pct`)
+    and ongoing hourly recovery rate (`recovery_rate_per_hour`), factoring in:
+      1. Clinical modality match (`Optimal_Targeted_Treatment`, `Broad_Spectrum_Clinical_Stabilization`, etc.)
+      2. Elite combat medic skill multiplier (`1.35x` for proficiency >= 75)
+      3. Best medical equipment / ICU facility multiplier (`1.50x` for best equipment / ICU bio-bed / regenerator)
+      4. Comedy routine & bedside morale therapy multiplier (`1.35x` psychosomatic/endorphin recovery boost).
+    """
+    dmg = _normalize_damage_type_key(damage_type, health_pct=50.0 if str(damage_type or "").lower() != "none" else 100.0)
+    spec = DAMAGE_TYPE_TREATMENT_MATRIX[dmg]
+    eff_treat_str = str(treatment_text or treatment_description or "").strip()
+    t_low = eff_treat_str.lower()
+    detected_best_equip = (
+        bool(has_best_equipment)
+        if has_best_equipment is not None
+        else bool(BEST_MEDICAL_EQUIPMENT_REGEX.search(t_low))
+    )
+    detected_comedy_morale = (
+        bool(has_comedy_morale_routine)
+        if has_comedy_morale_routine is not None
+        else bool(COMEDY_AND_MORALE_THERAPY_REGEX.search(t_low))
+    )
+
+    if dmg == "none":
+        return {
+            "damage_type": "none",
+            "is_effective": True,
+            "effectiveness_tier": "Already_Healthy",
+            "effectiveness_multiplier": 1.0,
+            "immediate_health_gain_pct": 0.0,
+            "recovery_rate_per_hour": 0.0,
+            "has_best_equipment": detected_best_equip,
+            "has_comedy_morale_routine": detected_comedy_morale,
+            "equipment_multiplier": 1.0,
+            "morale_multiplier": 1.0,
+            "recommended_treatment": spec["recommended_treatment"],
+            "explanation": "Body part has no active damage.",
+        }
+
+    req_mods = tuple(spec.get("required_modalities") or ())
+    ineff_mods = tuple(spec.get("ineffective_only_modalities") or ())
+    matched_specific = [kw for kw in req_mods if kw not in ("medkit", "icu", "intensive care", "stabiliz", "triage", "monitor") and kw in t_low]
+    matched_general = [
+        kw for kw in (
+            "medkit", "icu", "intensive care", "stabiliz", "triage", "monitor", "treat",
+            "medical", "infusion", "drip", "best equipment", "combat medic", "regenerator", "bio-bed",
+        )
+        if kw in t_low
+    ]
+    matched_ineff = [kw for kw in ineff_mods if kw in t_low]
+
+    if matched_specific:
+        is_effective = True
+        tier = "Optimal_Targeted_Treatment"
+        base_mult = 1.25
+    elif matched_general and not (matched_ineff and not matched_general):
+        is_effective = True
+        tier = "Broad_Spectrum_Clinical_Stabilization"
+        base_mult = 1.10 if detected_best_equip else 1.0
+    elif detected_comedy_morale and not matched_ineff:
+        is_effective = True
+        tier = "Psychosomatic_Morale_And_Comedy_Synergy"
+        base_mult = 1.15
+    elif matched_ineff and not matched_specific:
+        is_effective = False
+        tier = "Ineffective_Mismatched_Treatment"
+        base_mult = 0.0
+    elif t_low:
+        if re.search(r"\b(?:apply|administer|treat|heal|stabilize|infuse|inject|dress|suture|hook\s+up|care|equip|medic)\b", t_low):
+            is_effective = True
+            tier = "Standard_Field_Treatment"
+            base_mult = 0.90
+        else:
+            is_effective = False
+            tier = "Ineffective_Mismatched_Treatment"
+            base_mult = 0.0
+    else:
+        is_effective = False
+        tier = "No_Treatment_Specified"
+        base_mult = 0.0
+
+    if medic_skill_proficiency is not None:
+        prof_val = max(0.0, min(100.0, _safe_float(medic_skill_proficiency, 85.0)))
+        skill_mult = 1.35 if prof_val >= 75.0 else (1.0 + (prof_val / 250.0))
+    else:
+        skill_mult = 1.35 if medic_is_elite_combat_medic else 1.0
+
+    if detected_best_equip:
+        facility_mult = 1.50
+    elif in_icu_or_medbay or "icu" in t_low or "intensive care" in t_low:
+        facility_mult = 1.40
+    else:
+        facility_mult = 1.0
+
+    morale_mult = 1.35 if detected_comedy_morale else 1.0
+    total_mult = round(base_mult * skill_mult * facility_mult * morale_mult, 3) if is_effective else 0.0
+    imm_gain = round(float(spec["base_immediate_gain_pct"]) * total_mult, 1) if is_effective else 0.0
+    rec_rate = round(float(spec["base_recovery_rate_per_hour"]) * total_mult, 2) if is_effective else 0.0
+
+    return {
+        "damage_type": dmg,
+        "damage_label": str(spec["label"]),
+        "is_effective": is_effective,
+        "effectiveness_tier": tier,
+        "effectiveness_multiplier": total_mult,
+        "immediate_health_gain_pct": imm_gain,
+        "recovery_rate_per_hour": rec_rate,
+        "has_best_equipment": detected_best_equip,
+        "has_comedy_morale_routine": detected_comedy_morale,
+        "equipment_multiplier": facility_mult,
+        "morale_multiplier": morale_mult,
+        "matched_modalities": matched_specific or matched_general or (["comedy_morale_therapy"] if detected_comedy_morale else []),
+        "recommended_treatment": str(spec["recommended_treatment"]),
+        "explanation": (
+            f"{tier}: Treatment matches '{spec['label']}' (mult={total_mult:.2f}x [skill={skill_mult:.2f}x, equip={facility_mult:.2f}x, morale={morale_mult:.2f}x] -> +{imm_gain:.1f}% immediate, +{rec_rate:.1f}%/hr recovery)."
+            if is_effective
+            else f"{tier}: Treatment '{eff_treat_str}' does not address '{spec['label']}'. Recommended: {spec['recommended_treatment']}."
+        ),
+    }
+
+
+def compute_anatomical_abilities_and_impairments(
+    body_parts: Any,
+    character_name: str = "Character",
+) -> Dict[str, Any]:
+    """
+    Session #40 & #43 Anatomical Capability, Impairment, Health Condition Stage & Vital-Organ Mortality Evaluator:
+    Derives functional abilities, specific impairments, vital-organ survival countdowns,
+    explicit `health_condition_stage` (`Acute_Injured` -> `Treated_Stabilized` -> `Convalescent_Improving` -> `Healthy_Restored`),
+    and biological lifecycle `'Anatomical Recovery'` state from individual body parts.
+    """
+    profile = normalize_character_body_parts_profile(body_parts, character_name=character_name)
+
+    vital_failures: List[Dict[str, Any]] = []
+    damaged_parts: List[Dict[str, Any]] = []
+    stabilized_recovering_parts: List[Dict[str, Any]] = []
+    untreated_damaged_parts: List[Dict[str, Any]] = []
+    active_impairments: List[str] = []
+    is_dead = False
+    min_mortality_turns: Optional[int] = None
+    lowest_vital_hp = 100.0
+    lowest_any_hp = 100.0
+
+    for pk, row in profile.items():
+        hp = _safe_float(row.get("health_pct"), 100.0)
+        is_vital = bool(row.get("is_vital_for_life", False))
+        is_stab = bool(row.get("is_stabilized", True))
+        mort_rem = row.get("mortality_turns_remaining")
+        lbl = str(row.get("part_label") or row.get("display_name") or pk)
+        if hp < lowest_any_hp:
+            lowest_any_hp = hp
+        if is_vital and hp < lowest_vital_hp:
+            lowest_vital_hp = hp
+        if hp < 100.0:
+            damaged_parts.append(row)
+            if is_stab:
+                stabilized_recovering_parts.append(row)
+            else:
+                untreated_damaged_parts.append(row)
+            imp_txt = str(row.get("functional_impairment") or "").strip()
+            if imp_txt and imp_txt != "No functional impairment":
+                active_impairments.append(f"{lbl.split('&')[0].strip()} ({hp:.0f}%): {imp_txt}")
+        if is_vital and hp <= 0.0:
+            eff_mort = _safe_int(mort_rem, int(row.get("vital_survival_turns") or 1))
+            if eff_mort <= 0 and not is_stab:
+                is_dead = True
+            if min_mortality_turns is None or eff_mort < min_mortality_turns:
+                min_mortality_turns = eff_mort
+            vital_failures.append({
+                "part_key": pk,
+                "part_label": lbl,
+                "display_name": lbl,
+                "damage_type": row["damage_type"],
+                "is_stabilized": is_stab,
+                "mortality_turns_remaining": eff_mort,
+            })
+
+    # 1. Vision ability from left_eye & right_eye
+    l_eye = _safe_float(profile["left_eye"]["health_pct"], 100.0)
+    r_eye = _safe_float(profile["right_eye"]["health_pct"], 100.0)
+    if l_eye <= 0.0 and r_eye <= 0.0:
+        vision_ability = "Total Blindness (Both eyes disabled)"
+    elif l_eye <= 0.0 or r_eye <= 0.0:
+        blind_side = "Left" if l_eye <= 0.0 else "Right"
+        vision_ability = f"Monocular Vision ({blind_side} eye disabled; depth perception & peripheral targeting impaired)"
+    elif min(l_eye, r_eye) < 60.0:
+        vision_ability = "Impaired Visual Acuity (Blurred vision & reduced targeting accuracy)"
+    else:
+        vision_ability = "Full Binocular Vision"
+
+    # 2. Manipulation ability from arms & hands
+    l_arm_eff = min(_safe_float(profile["left_arm"]["health_pct"], 100.0), _safe_float(profile["left_hand"]["health_pct"], 100.0))
+    r_arm_eff = min(_safe_float(profile["right_arm"]["health_pct"], 100.0), _safe_float(profile["right_hand"]["health_pct"], 100.0))
+    if l_arm_eff <= 0.0 and r_arm_eff <= 0.0:
+        manipulation_ability = "Incapable of Manual Manipulation (Both upper limbs/hands disabled)"
+    elif l_arm_eff <= 0.0 or r_arm_eff <= 0.0:
+        disabled_side = "Left" if l_arm_eff <= 0.0 else "Right"
+        manipulation_ability = f"One-Handed Manipulation Only ({disabled_side} arm/hand disabled; no two-handed tools/weapons)"
+    elif min(l_arm_eff, r_arm_eff) < 60.0:
+        manipulation_ability = "Impaired Fine Motor Dexterity (Reduced surgical/weapon precision)"
+    else:
+        manipulation_ability = "Full Bimanual Dexterity"
+
+    # 3. Locomotion ability from legs & torso_spine
+    l_leg = _safe_float(profile["left_leg"]["health_pct"], 100.0)
+    r_leg = _safe_float(profile["right_leg"]["health_pct"], 100.0)
+    spine = _safe_float(profile["torso_spine"]["health_pct"], 100.0)
+    if spine <= 0.0 or (l_leg <= 0.0 and r_leg <= 0.0):
+        locomotion_ability = "Immobilized / Unable to Walk (Spinal or bilateral lower-limb failure)"
+    elif l_leg <= 0.0 or r_leg <= 0.0 or spine < 30.0:
+        locomotion_ability = "Requires Assisted Support / Stretcher (Cannot walk unassisted or sprint)"
+    elif min(l_leg, r_leg, spine) < 60.0:
+        locomotion_ability = "Limping / Reduced Gait (Cannot sprint)"
+    else:
+        locomotion_ability = "Full Bipedal Mobility & Sprint Capable"
+
+    # 4. Cognition, hearing & speech from brain, ears, jaw_mouth, neck_airway
+    brain_hp = _safe_float(profile["brain"]["health_pct"], 100.0)
+    jaw_hp = _safe_float(profile["jaw_mouth"]["health_pct"], 100.0)
+    airway_hp = _safe_float(profile["neck_airway"]["health_pct"], 100.0)
+    if brain_hp <= 0.0:
+        cognition_speech_ability = "Unconscious / Comatose (Brain disabled)"
+    elif brain_hp < 30.0:
+        cognition_speech_ability = "Stupor / Semi-Conscious (Incapable of complex cognition)"
+    elif jaw_hp <= 0.0 or airway_hp < 30.0:
+        cognition_speech_ability = "Alert Cognition, Non-Verbal (Jaw/airway trauma prevents speech)"
+    elif brain_hp < 85.0:
+        cognition_speech_ability = "Conscious & Recovering (Mild post-concussive fatigue)"
+    else:
+        cognition_speech_ability = "Full Cognitive Clarity & Articulate Speech"
+
+    # 5. Lifecycle Anatomical Recovery State & Explicit Health Condition Stage
+    is_dying = bool(vital_failures and any(not vf["is_stabilized"] for vf in vital_failures)) and not is_dead
+    if is_dead:
+        anatomical_recovery_state = "Deceased_Vital_Organ_Failure"
+    elif is_dying:
+        anatomical_recovery_state = "Critical_Vital_Failure_Dying"
+    elif untreated_damaged_parts:
+        anatomical_recovery_state = "Untreated_Anatomical_Trauma"
+    elif stabilized_recovering_parts:
+        anatomical_recovery_state = "Anatomical Recovery"
+    else:
+        anatomical_recovery_state = "Healthy"
+
+    health_condition_stage = derive_character_health_condition_stage(
+        lowest_part_hp=lowest_any_hp,
+        has_untreated=bool(untreated_damaged_parts),
+        has_damaged=bool(damaged_parts),
+        is_dead=is_dead,
+        is_dying=is_dying,
+    )
+
+    if not damaged_parts:
+        summary_line = f"State=Healthy (Stage={health_condition_stage}) | All 16 anatomical body parts at 100% (Optimal; no functional impairments)."
+    else:
+        part_readouts: List[str] = []
+        for dp in damaged_parts:
+            p_lbl = str(dp.get("part_label") or dp.get("display_name") or dp.get("part_key") or "").split("&")[0].strip()
+            p_hp = _safe_float(dp["health_pct"], 100.0)
+            p_dmg = str(dp["damage_type"])
+            p_stab = "Stabilized/Recovering" if dp.get("is_stabilized") else "UNTREATED"
+            p_treat = f" via {dp['active_treatment']}" if dp.get("active_treatment") else ""
+            mort_str = (
+                f" [FATAL COUNTDOWN: {dp['mortality_turns_remaining']} turn(s) left!]"
+                if (dp.get("is_vital_for_life") and p_hp <= 0.0 and dp.get("mortality_turns_remaining") is not None)
+                else ""
+            )
+            part_readouts.append(
+                f"{p_lbl}: {p_hp:.0f}% ({p_dmg}; {p_stab}{p_treat}; Floor={_safe_float(dp.get('recovery_floor_pct'), p_hp):.0f}%){mort_str}"
+            )
+        summary_line = (
+            f"State={anatomical_recovery_state} (Stage={health_condition_stage}) | "
+            + " ; ".join(part_readouts)
+            + f" | Abilities: Vision={vision_ability}; Manipulation={manipulation_ability}; Mobility={locomotion_ability}; Cognition={cognition_speech_ability}"
+        )
+
+    return {
+        "character_name": character_name,
+        "body_parts": profile,
+        "is_alive": not is_dead,
+        "is_dying": is_dying,
+        "is_dead_from_vital_organ_failure": is_dead,
+        "lowest_vital_health_pct": round(lowest_vital_hp, 1),
+        "lowest_body_part_health_pct": round(lowest_any_hp, 1),
+        "imminent_vital_organ_failures": vital_failures,
+        "vital_mortality_countdowns": vital_failures,
+        "min_mortality_turns_remaining": min_mortality_turns,
+        "anatomical_recovery_state": anatomical_recovery_state,
+        "overall_anatomical_status": anatomical_recovery_state,
+        "health_condition_stage": health_condition_stage,
+        "active_impairments": active_impairments,
+        "damaged_parts_count": len(damaged_parts),
+        "stabilized_recovering_parts_count": len(stabilized_recovering_parts),
+        "untreated_damaged_parts_count": len(untreated_damaged_parts),
+        "abilities": {
+            "vision": vision_ability,
+            "manipulation": manipulation_ability,
+            "locomotion": locomotion_ability,
+            "cognition_and_speech": cognition_speech_ability,
+        },
+        "summary_line": summary_line,
+    }
+
+
+def apply_medical_treatment_to_character_body_parts(
+    body_parts: Any,
+    treatment_text: str = "",
+    treatment_description: str = "",
+    target_part_keys: Optional[List[str]] = None,
+    character_name: str = "Character",
+    medic_is_elite_combat_medic: bool = True,
+    medic_skill_proficiency: Optional[float] = None,
+    in_icu_or_medbay: bool = False,
+    has_best_equipment: Optional[bool] = None,
+    has_comedy_morale_routine: Optional[bool] = None,
+    current_turn: int = 0,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """
+    Session #40 & #43 Targeted Body-Part Medical & Psychosomatic Treatment Applicator:
+    Applies `treatment_text` (or `treatment_description`) to damaged body parts (or `target_part_keys` if specified),
+    checks `evaluate_medical_treatment_effectiveness(damage_type, treatment_text)`, and when effective:
+      - Elevates `health_pct` by `immediate_health_gain_pct` (or stabilizes a `0%` vital organ to at least `25%` on life support).
+      - When best equipment or a comedy/morale routine is applied to an already-stabilized patient, applies a full
+        synergistic continuation boost (`0.85x` to `1.0x`) so the character visibly advances across
+        `health_condition_stage` (`Acute_Injured` -> `Treated_Stabilized` -> `Convalescent_Improving` -> `Healthy_Restored`).
+      - Sets `is_stabilized = True` and locks `recovery_floor_pct = health_pct` so the body part cannot regress.
+      - Sets `recovery_rate_per_hour` and `active_treatment`.
+      - Clears/pauses `mortality_turns_remaining` on stabilized vital organs.
+    """
+    profile = normalize_character_body_parts_profile(body_parts, character_name=character_name)
+    eval_before = compute_anatomical_abilities_and_impairments(profile, character_name=character_name)
+    prev_stage = str(eval_before.get("health_condition_stage") or "Healthy_Restored")
+
+    t_clean = str(treatment_text or treatment_description or "").strip() or "Clinical combat-medic stabilization"
+    t_low = t_clean.lower()
+    detected_best_equip = (
+        bool(has_best_equipment)
+        if has_best_equipment is not None
+        else bool(BEST_MEDICAL_EQUIPMENT_REGEX.search(t_low))
+    )
+    detected_comedy_morale = (
+        bool(has_comedy_morale_routine)
+        if has_comedy_morale_routine is not None
+        else bool(COMEDY_AND_MORALE_THERAPY_REGEX.search(t_low))
+    )
+    explicit_keys = [str(k).strip().lower() for k in (target_part_keys or []) if str(k).strip().lower() in profile]
+
+    treated_part_records: List[Dict[str, Any]] = []
+    treated_part_strings: List[str] = []
+    ineffective_parts: List[Dict[str, Any]] = []
+
+    candidate_keys = explicit_keys if explicit_keys else [
+        pk for pk, row in profile.items() if _safe_float(row.get("health_pct"), 100.0) < 100.0
+    ]
+
+    for pk in candidate_keys:
+        row = profile[pk]
+        cur_hp = _safe_float(row.get("health_pct"), 100.0)
+        dmg = _normalize_damage_type_key(row.get("damage_type") or "none", health_pct=cur_hp)
+        if cur_hp >= 100.0 and dmg == "none":
+            continue
+        if dmg == "none" and cur_hp < 100.0:
+            dmg = "hypoglycemic_metabolic" if pk == "stomach_viscera" else (
+                "neural_concussive" if pk == "brain" else "laceration_bleeding"
+            )
+            row["damage_type"] = dmg
+
+        eff = evaluate_medical_treatment_effectiveness(
+            damage_type=dmg,
+            treatment_text=t_clean,
+            medic_is_elite_combat_medic=medic_is_elite_combat_medic,
+            medic_skill_proficiency=medic_skill_proficiency,
+            in_icu_or_medbay=in_icu_or_medbay,
+            has_best_equipment=detected_best_equip,
+            has_comedy_morale_routine=detected_comedy_morale,
+        )
+        if not eff["is_effective"]:
+            ineffective_parts.append({
+                "part_key": pk,
+                "part_label": row["part_label"],
+                "damage_type": dmg,
+                "reason": eff["explanation"],
+                "recommended_treatment": eff["recommended_treatment"],
+            })
+            continue
+
+        # If this body part was already stabilized, check if multi-modal escalation (best equipment or comedy/morale routine)
+        # is being applied so the companion makes a decisive recovery leap rather than plateauing.
+        already_stab = bool(row.get("is_stabilized", False)) and bool(row.get("active_treatment"))
+        if already_stab:
+            if detected_best_equip and detected_comedy_morale:
+                cont_factor = 1.0
+            elif detected_best_equip or detected_comedy_morale:
+                cont_factor = 0.85
+            else:
+                cont_factor = 0.55
+        else:
+            cont_factor = 1.0
+
+        gain = float(eff["immediate_health_gain_pct"]) * cont_factor
+        new_hp = min(100.0, max(cur_hp + gain, 25.0 if (row.get("is_vital_for_life") and cur_hp <= 0.0) else cur_hp + gain))
+        new_hp = round(new_hp, 1)
+        if new_hp >= 99.5:
+            new_hp = 100.0
+        new_floor = round(max(_safe_float(row.get("recovery_floor_pct"), 0.0), new_hp), 1)
+        new_rate = round(max(_safe_float(row.get("recovery_rate_per_hour"), 0.0), float(eff["recovery_rate_per_hour"])), 2)
+
+        row["health_pct"] = new_hp
+        row["recovery_floor_pct"] = new_floor
+        row["recovery_rate_per_hour"] = 0.0 if new_hp >= 100.0 else new_rate
+        row["is_stabilized"] = True
+        row["active_treatment"] = "" if new_hp >= 100.0 else t_clean[:180]
+        row["treatment_effectiveness"] = float(eff.get("effectiveness_multiplier") or 1.0)
+        row["damage_type"] = "none" if new_hp >= 100.0 else dmg
+        row["severity_tier"] = classify_body_part_severity_tier(new_hp)
+        row["mortality_turns_remaining"] = None
+        row["functional_impairment"] = derive_single_body_part_impairment_text(pk, new_hp, is_stabilized=True)
+        if current_turn and int(current_turn) > 0:
+            row["last_treated_turn"] = int(current_turn)
+
+        rec_entry = {
+            "part_key": pk,
+            "part_label": row["part_label"],
+            "previous_health_pct": cur_hp,
+            "new_health_pct": new_hp,
+            "recovery_floor_pct": new_floor,
+            "recovery_rate_per_hour": row["recovery_rate_per_hour"],
+            "damage_type": row["damage_type"],
+            "effectiveness_tier": eff["effectiveness_tier"],
+            "active_treatment": row["active_treatment"],
+        }
+        treated_part_records.append(rec_entry)
+        treated_part_strings.append(f"{row['part_label']} ({cur_hp:.1f}% -> {new_hp:.1f}%)")
+
+    eval_after = compute_anatomical_abilities_and_impairments(profile, character_name=character_name)
+    new_stage = str(eval_after.get("health_condition_stage") or "Healthy_Restored")
+    return {
+        "character_name": character_name,
+        "body_parts": profile,
+        "treated_parts": treated_part_strings,
+        "treated_part_records": treated_part_records,
+        "ineffective_parts": ineffective_parts,
+        "previous_health_condition_stage": prev_stage,
+        "new_health_condition_stage": new_stage,
+        "state_transition_occurred": bool(prev_stage != new_stage or treated_part_records),
+        "has_best_equipment": detected_best_equip,
+        "has_comedy_morale_routine": detected_comedy_morale,
+        "anatomical_evaluation": eval_after,
+    }
+
+
+def tick_character_body_parts_recovery_and_mortality(
+    body_parts: Any,
+    elapsed_hours: float = 0.25,
+    turns_elapsed: int = 1,
+    character_name: str = "Character",
+    in_icu_or_medbay: bool = False,
+    has_best_equipment: bool = False,
+    has_comedy_morale_routine: bool = False,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """
+    Session #40 & #43 Deterministic Anatomical Recovery & Vital-Organ Mortality Ticker:
+    1. For every stabilized damaged body part (`is_stabilized == True` and `health_pct < 100.0`),
+       advances `health_pct` monotonically by `max(recovery_rate_per_hour * elapsed_hours, min_turn_step)`
+       (accelerated by `has_best_equipment` and `has_comedy_morale_routine`) and updates
+       `recovery_floor_pct = health_pct` so the character visibly improves over time and
+       NEVER regresses to an untreated state.
+    2. For any unstabilized vital body part at `health_pct <= 0.0`, decrements `mortality_turns_remaining`
+       by `turns_elapsed`. When `mortality_turns_remaining` reaches `0`, the character dies of vital-organ failure.
+    """
+    profile = normalize_character_body_parts_profile(body_parts, character_name=character_name)
+    eval_before = compute_anatomical_abilities_and_impairments(profile, character_name=character_name)
+    prev_stage = str(eval_before.get("health_condition_stage") or "Healthy_Restored")
+
+    hrs = max(0.0, float(elapsed_hours or 0.0))
+    t_step = max(0, int(turns_elapsed or 0))
+    facility_bonus = 1.40 if has_best_equipment else (1.25 if in_icu_or_medbay else 1.0)
+    morale_bonus = 1.30 if has_comedy_morale_routine else 1.0
+
+    recovered_events: List[str] = []
+    mortality_alerts: List[str] = []
+
+    for pk, row in profile.items():
+        cur_hp = _safe_float(row.get("health_pct"), 100.0)
+        is_stab = bool(row.get("is_stabilized", True))
+        is_vital = bool(row.get("is_vital_for_life", False))
+        floor_hp = _safe_float(row.get("recovery_floor_pct"), cur_hp if is_stab else 0.0)
+
+        # Enforce monotonic anti-regression floor on stabilized parts
+        if is_stab and cur_hp < floor_hp:
+            cur_hp = floor_hp
+            row["health_pct"] = cur_hp
+
+        if is_vital and cur_hp <= 0.0 and not is_stab:
+            surv_default = int(row.get("vital_survival_turns") or 1)
+            cur_mort = _safe_int(row.get("mortality_turns_remaining"), surv_default)
+            new_mort = max(0, cur_mort - max(1, t_step)) if t_step > 0 else cur_mort
+            row["mortality_turns_remaining"] = new_mort
+            if new_mort <= 0:
+                mortality_alerts.append(
+                    f"[FATAL VITAL-ORGAN FAILURE] {character_name}'s {row['part_label']} remained disabled (0%) without stabilization — mortality countdown expired (0 turns left)."
+                )
+            else:
+                mortality_alerts.append(
+                    f"[IMMINENT VITAL-ORGAN MORTALITY] {character_name}'s {row['part_label']} is disabled (0%, {row['damage_type']}): {new_mort} turn(s) remaining to live unless stabilized!"
+                )
+            continue
+
+        if cur_hp < 100.0 and is_stab:
+            rate = max(8.0, _safe_float(row.get("recovery_rate_per_hour"), 12.0)) * facility_bonus * morale_bonus
+            # Guarantee measurable per-turn recovery progress even on short tactical turns (e.g. 2-5 minutes)
+            min_turn_hrs = 0.35 if (has_best_equipment or has_comedy_morale_routine) else 0.20
+            eff_hrs = max(hrs, min_turn_hrs * max(1, t_step)) if (hrs > 0.0 or t_step > 0) else 0.0
+            delta = round(rate * eff_hrs, 1)
+            if delta > 0.0:
+                new_hp = min(100.0, round(cur_hp + delta, 1))
+                if new_hp >= 99.5:
+                    new_hp = 100.0
+                row["health_pct"] = new_hp
+                row["recovery_floor_pct"] = new_hp
+                if new_hp >= 100.0:
+                    row["damage_type"] = "none"
+                    row["active_treatment"] = ""
+                    row["recovery_rate_per_hour"] = 0.0
+                    recovered_events.append(f"{character_name}'s {row['part_label']} fully recovered to 100% (Optimal).")
+                else:
+                    recovered_events.append(
+                        f"{character_name}'s {row['part_label']} advanced from {cur_hp:.1f}% -> {new_hp:.1f}% "
+                        f"({row['damage_type']}; Stabilized via {row.get('active_treatment') or 'clinical care'})."
+                    )
+                row["severity_tier"] = classify_body_part_severity_tier(new_hp)
+                row["functional_impairment"] = derive_single_body_part_impairment_text(pk, new_hp, is_stabilized=True)
+
+    eval_after = compute_anatomical_abilities_and_impairments(profile, character_name=character_name)
+    new_stage = str(eval_after.get("health_condition_stage") or "Healthy_Restored")
+    if prev_stage != new_stage:
+        recovered_events.append(
+            f"[Health State Transition] {character_name} transitioned from {prev_stage} -> {new_stage}."
+        )
+    return {
+        "character_name": character_name,
+        "body_parts": profile,
+        "recovered_events": recovered_events,
+        "mortality_alerts": mortality_alerts,
+        "alerts": recovered_events + mortality_alerts,
+        "previous_health_condition_stage": prev_stage,
+        "new_health_condition_stage": new_stage,
+        "state_transition_occurred": prev_stage != new_stage,
+        "anatomical_evaluation": eval_after,
+    }
+
+
+def inflict_anatomical_body_part_damage(
+    body_parts: Any,
+    part_key: str,
+    damage_amount_pct: Optional[float] = None,
+    damage_type: str = "laceration_bleeding",
+    character_name: str = "Character",
+    damage_amount: Optional[float] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """
+    Inflicts a new explicit anatomical injury (`damage_amount_pct` / `damage_amount`, `damage_type`) to a specific `part_key`.
+    If `health_pct` drops to `<= 0.0` on a vital organ (`is_vital_for_life == True`), starts the
+    `mortality_turns_remaining` countdown (`vital_survival_turns`).
+    """
+    profile = normalize_character_body_parts_profile(body_parts, character_name=character_name)
+    pk = str(part_key or "").strip().lower()
+    if pk not in profile:
+        return compute_anatomical_abilities_and_impairments(profile, character_name=character_name)
+
+    row = profile[pk]
+    cur_hp = _safe_float(row.get("health_pct"), 100.0)
+    eff_dmg = damage_amount_pct if damage_amount_pct is not None else (damage_amount if damage_amount is not None else 0.0)
+    dmg_amt = max(0.0, float(eff_dmg or 0.0))
+    new_hp = max(0.0, round(cur_hp - dmg_amt, 1))
+    dmg_clean = _normalize_damage_type_key(damage_type, health_pct=new_hp)
+    if dmg_clean == "none" and new_hp < 100.0:
+        dmg_clean = "laceration_bleeding"
+
+    row["health_pct"] = new_hp
+    row["damage_type"] = dmg_clean if new_hp < 100.0 else "none"
+    row["is_stabilized"] = False if new_hp < 100.0 else True
+    row["active_treatment"] = ""
+    row["recovery_rate_per_hour"] = 0.0
+    row["recovery_floor_pct"] = new_hp
+    row["severity_tier"] = classify_body_part_severity_tier(new_hp)
+    if bool(row.get("is_vital_for_life", False)) and new_hp <= 0.0:
+        row["mortality_turns_remaining"] = int(row.get("vital_survival_turns") or 1)
+    else:
+        row["mortality_turns_remaining"] = None
+    row["functional_impairment"] = derive_single_body_part_impairment_text(pk, new_hp, is_stabilized=row["is_stabilized"])
+
+    return compute_anatomical_abilities_and_impairments(profile, character_name=character_name)
+
+
+STALE_UNTREATED_CRISIS_PROSE_REGEX = re.compile(
+    r"(?:\b(?:critically\s+unstable|fading\s+fast|on\s+the\s+brink\s+of\s+collapse|untreated\s+concussive\s+shock|"
+    r"crashing\s+glucose|dying\s+without\s+immediate\s+treatment|needs?\s+immediate\s+reapplication|"
+    r"not\s+getting\s+healthier|still\s+critically\s+injured|still\s+in\s+shock|unresponsive\s+and\s+fading|"
+    r"weakened\s+and\s+trembling|pale\s+and\s+trembling|pale\s+and\s+unresponsive|slumped\s+and\s+unconscious|"
+    r"hypoglycemic\s+coma|acute\s+neural\s+trauma|barely\s+conscious|fighting\s+for\s+her\s+life)\b)",
+    re.IGNORECASE,
+)
+
+
+def scrub_stale_untreated_injury_from_npc_text(
+    text: str,
+    body_parts_or_evaluation: Any = None,
+    character_name: str = "Character",
+    anatomical_evaluation: Optional[Dict[str, Any]] = None,
+    **kwargs: Any,
+) -> str:
+    """
+    Session #40 & #43 Anti-Regression NPC Description & Activity Scrubber:
+    When a character's body parts are already stabilized (`anatomical_recovery_state` in
+    `('Anatomical Recovery', 'Healthy')`), scrubs false acute-crisis regression phrases from
+    `people.description` / `people.current_activity` / `people.disposition` so the narrative engine
+    does not demand re-applying already-successful medical treatments or portray recovered companions
+    (such as Elena and Vespera) as stuck in an unhealthy state.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return raw
+    eval_dict: Optional[Dict[str, Any]] = anatomical_evaluation
+    if eval_dict is None and isinstance(body_parts_or_evaluation, dict):
+        if "anatomical_recovery_state" in body_parts_or_evaluation or "overall_anatomical_status" in body_parts_or_evaluation:
+            eval_dict = body_parts_or_evaluation
+        else:
+            eval_dict = compute_anatomical_abilities_and_impairments(body_parts_or_evaluation, character_name=character_name)
+    if not isinstance(eval_dict, dict):
+        return raw
+    rec_state = str(eval_dict.get("anatomical_recovery_state") or eval_dict.get("overall_anatomical_status") or "")
+    stage = str(eval_dict.get("health_condition_stage") or "")
+    if rec_state not in ("Anatomical Recovery", "Healthy") and stage not in ("Treated_Stabilized", "Convalescent_Improving", "Healthy_Restored"):
+        return raw
+    replacement = "healthy, vibrant, and fully restored" if (rec_state == "Healthy" or stage == "Healthy_Restored") else "stabilized and steadily recovering"
+    cleaned = STALE_UNTREATED_CRISIS_PROSE_REGEX.sub(replacement, raw)
+    # Also strip any stale `[Condition: ...]` badge embedded in social disposition or activity strings when Healthy/Convalescent
+    if rec_state == "Healthy" or stage in ("Convalescent_Improving", "Healthy_Restored"):
+        cleaned = re.sub(r"\s*\[Condition:[^\]]*\]", "", cleaned, flags=re.IGNORECASE).strip()
+    return cleaned
+
+
+def _reconcile_single_character_turn_anatomical_health(
+    character_name: str,
+    body_parts: Any,
+    player_input: str = "",
+    narrative_text: str = "",
+    current_location: str = "",
+    elapsed_hours: float = 0.2,
+    medic_is_elite_combat_medic: bool = True,
+    medic_skill_proficiency: Optional[float] = None,
+    current_turn: int = 0,
+    co_located_with_medic: bool = True,
+) -> Dict[str, Any]:
+    char_low = str(character_name or "").strip().lower()
+    char_first = char_low.split()[0] if char_low.split() else ""
+    loc_low = str(current_location or "").strip().lower()
+    in_icu = any(k in loc_low for k in ("intensive care unit", "icu", "medbay", "medical bay", "infirmary", "clinic", "sanctuary", "quarters"))
+    combined = f"{player_input or ''}\n{narrative_text or ''}".strip()
+    comb_low = combined.lower()
+
+    is_elena = "elena" in char_low
+    is_vespera = "vespera" in char_low
+    is_tracked_companion = is_elena or is_vespera
+    profile = normalize_character_body_parts_profile(
+        body_parts,
+        character_name=character_name,
+        seed_elena_icu_recovery=(is_elena and not body_parts),
+    )
+
+    has_damaged_parts = any(_safe_float(r.get("health_pct"), 100.0) < 100.0 for r in profile.values())
+    char_mentioned = bool(char_first and len(char_first) >= 3 and char_first in comb_low)
+    collective_patient_mentioned = any(
+        k in comb_low
+        for k in (
+            "elena and vespera", "both of them", "the girls", "my companions", "both patients",
+            "treat them", "heal them", "check on them", "cheer them", "entertain them",
+        )
+    )
+    has_best_equip = bool(BEST_MEDICAL_EQUIPMENT_REGEX.search(comb_low))
+    has_comedy_morale = bool(COMEDY_AND_MORALE_THERAPY_REGEX.search(comb_low))
+    m_treat = re.search(
+        r"\b(?:low\s+drip|glucose|dextrose|iv\s+drip|intravenous|infusion|stabiliz(?:e|ing|ed)|"
+        r"neural\s+stabilizer|suture|coagulant|bio-?foam|splint|bone-?knit|burn\s+gel|antitoxin|"
+        r"antibiotic|oxygen|intubat|ventilat|medkit|triage|treat(?:ing|ed|ment)?|heal(?:ing|ed)?|"
+        r"combat\s+medic|best\s+equipment|regenerator|bio-?bed)\b",
+        comb_low,
+        re.IGNORECASE,
+    )
+
+    treatment_applied = False
+    treatment_result: Optional[Dict[str, Any]] = None
+
+    should_apply_intervention = bool(
+        (m_treat or has_comedy_morale or has_best_equip)
+        and (
+            char_mentioned
+            or (is_tracked_companion and (collective_patient_mentioned or co_located_with_medic or has_damaged_parts))
+            or (is_elena and any(k in comb_low for k in ("her glucose", "her vitals", "low drip", "icu", "intensive care")))
+        )
+    )
+
+    if should_apply_intervention:
+        modality_tags: List[str] = []
+        if "glucose" in comb_low or "low drip" in comb_low or "dextrose" in comb_low:
+            modality_tags.append("Continuous low-drip IV glucose/dextrose infusion & ICU clinical stabilization")
+        elif m_treat:
+            modality_tags.append(f"Elite combat-medic intervention ({m_treat.group(0)})")
+        if has_best_equip:
+            modality_tags.append("best medical equipment & bio-stabilization")
+        if has_comedy_morale:
+            modality_tags.append("uplifting bedside comedy routine & morale therapy")
+        treat_desc = " + ".join(modality_tags) if modality_tags else "Elite combat-medic stabilization & morale care"
+
+        treatment_result = apply_medical_treatment_to_character_body_parts(
+            body_parts=profile,
+            treatment_text=treat_desc,
+            character_name=character_name,
+            medic_is_elite_combat_medic=medic_is_elite_combat_medic,
+            medic_skill_proficiency=medic_skill_proficiency,
+            in_icu_or_medbay=in_icu,
+            has_best_equipment=has_best_equip,
+            has_comedy_morale_routine=has_comedy_morale,
+            current_turn=current_turn,
+        )
+        profile = treatment_result["body_parts"]
+        treatment_applied = bool(treatment_result.get("treated_parts"))
+
+    tick_res = tick_character_body_parts_recovery_and_mortality(
+        body_parts=profile,
+        elapsed_hours=elapsed_hours,
+        turns_elapsed=1,
+        character_name=character_name,
+        in_icu_or_medbay=in_icu,
+        has_best_equipment=has_best_equip,
+        has_comedy_morale_routine=has_comedy_morale,
+    )
+    eval_final = tick_res["anatomical_evaluation"]
+    return {
+        "character_name": character_name,
+        "body_parts": tick_res["body_parts"],
+        "treatment_applied": treatment_applied,
+        "treatment_result": treatment_result,
+        "recovered_events": tick_res["recovered_events"],
+        "mortality_alerts": tick_res["mortality_alerts"],
+        "health_condition_stage": eval_final.get("health_condition_stage", "Healthy_Restored"),
+        "has_best_equipment": has_best_equip,
+        "has_comedy_morale_routine": has_comedy_morale,
+        "anatomical_evaluation": eval_final,
+    }
+
+
+def extract_and_reconcile_turn_anatomical_injuries_and_treatments(
+    character_name: str = "",
+    body_parts: Any = None,
+    player_input: str = "",
+    narrative_text: str = "",
+    current_location: str = "",
+    elapsed_hours: float = 0.2,
+    medic_is_elite_combat_medic: bool = True,
+    all_characters_body_parts: Optional[Dict[str, Any]] = None,
+    people_rows: Optional[List[Dict[str, Any]]] = None,
+    protagonist_name: str = "Mortimer Kramer",
+    medic_skill_proficiency: Optional[float] = None,
+    current_turn: int = 0,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """
+    Session #40 & #43 Turn-Level Anatomical & Multi-Modal Health Condition State-Change Reconciler:
+    Supports both single-character reconciliation (`character_name`, `body_parts`) and
+    campaign-wide multi-character reconciliation (`all_characters_body_parts`, `people_rows`).
+    1. Detects if `player_input` or `narrative_text` applies medical care, best equipment, or a
+       bedside comedy/morale routine to a character (including **Elena**, **Vespera**, or co-located allies)
+       and applies `apply_medical_treatment_to_character_body_parts`.
+    2. Ticks ongoing `'Anatomical Recovery'` forward via `tick_character_body_parts_recovery_and_mortality`
+       while enforcing `recovery_floor_pct` and tracking `health_condition_stage` transitions
+       (`Acute_Injured` -> `Treated_Stabilized` -> `Convalescent_Improving` -> `Healthy_Restored`).
+    """
+    is_elite = medic_is_elite_combat_medic if medic_skill_proficiency is None else (_safe_float(medic_skill_proficiency, 85.0) >= 75.0)
+
+    if isinstance(all_characters_body_parts, dict):
+        loc_by_char: Dict[str, str] = {}
+        pc_loc = str(current_location or "").strip()
+        for pr in (people_rows or []):
+            if isinstance(pr, dict) and pr.get("name"):
+                nm_key = str(pr["name"]).strip().lower()
+                loc_by_char[nm_key] = str(pr.get("location") or current_location or "")
+                if nm_key == str(protagonist_name or "").strip().lower() and pr.get("location"):
+                    pc_loc = str(pr["location"]).strip()
+        updated_map: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        turn_alerts: List[str] = []
+        evaluations: List[Dict[str, Any]] = []
+        stage_transitions: Dict[str, str] = {}
+        for c_nm, c_prof in all_characters_body_parts.items():
+            c_loc = loc_by_char.get(str(c_nm).strip().lower(), pc_loc or current_location)
+            co_loc = bool(not pc_loc or not c_loc or c_loc.strip().lower() == pc_loc.strip().lower())
+            single_res = _reconcile_single_character_turn_anatomical_health(
+                character_name=str(c_nm),
+                body_parts=c_prof,
+                player_input=player_input,
+                narrative_text=narrative_text,
+                current_location=c_loc,
+                elapsed_hours=elapsed_hours,
+                medic_is_elite_combat_medic=is_elite,
+                medic_skill_proficiency=medic_skill_proficiency,
+                current_turn=current_turn,
+                co_located_with_medic=co_loc,
+            )
+            updated_map[str(c_nm)] = single_res["body_parts"]
+            evaluations.append(single_res["anatomical_evaluation"])
+            stage_transitions[str(c_nm)] = str(single_res.get("health_condition_stage") or "Healthy_Restored")
+            turn_alerts.extend(single_res.get("recovered_events") or [])
+            turn_alerts.extend(single_res.get("mortality_alerts") or [])
+        return {
+            "updated_characters_body_parts": updated_map,
+            "turn_alerts": turn_alerts,
+            "evaluations": evaluations,
+            "health_condition_stages": stage_transitions,
+        }
+
+    eff_name = str(character_name or protagonist_name or "Character")
+    single = _reconcile_single_character_turn_anatomical_health(
+        character_name=eff_name,
+        body_parts=body_parts,
+        player_input=player_input,
+        narrative_text=narrative_text,
+        current_location=current_location,
+        elapsed_hours=elapsed_hours,
+        medic_is_elite_combat_medic=is_elite,
+        medic_skill_proficiency=medic_skill_proficiency,
+        current_turn=current_turn,
+    )
+    single["updated_characters_body_parts"] = {eff_name: single["body_parts"]}
+    single["turn_alerts"] = list(single.get("recovered_events") or []) + list(single.get("mortality_alerts") or [])
+    return single
+
+
+def format_character_anatomical_health_prompt_block(
+    characters_anatomical_evaluations: Any,
+    current_location: str = "",
+    **kwargs: Any,
+) -> str:
+    """
+    Formats `[MODULE: ANATOMICAL_HEALTH_AND_IMPAIRMENTS]` for the LLM prompt context so the narrator
+    respects per-body-part health percentages, functional impairments, vital-organ mortality countdowns,
+    and stabilized `'Anatomical Recovery'` floors (never requiring Mortimer to reapply already-effective treatments).
+    Accepts either a `List[Dict[str, Any]]` of evaluations or a `Dict[str, Dict[str, Any]]` mapping
+    `{character_name: body_parts_profile_or_evaluation}` (plus optional `current_location`).
+    """
+    if not characters_anatomical_evaluations:
+        return ""
+    eval_list: List[Dict[str, Any]] = []
+    if isinstance(characters_anatomical_evaluations, dict):
+        if "character_name" in characters_anatomical_evaluations and (
+            "summary_line" in characters_anatomical_evaluations or "anatomical_recovery_state" in characters_anatomical_evaluations
+        ):
+            eval_list.append(characters_anatomical_evaluations)
+        else:
+            for c_nm, val in characters_anatomical_evaluations.items():
+                if not isinstance(val, dict):
+                    continue
+                if "summary_line" in val and "anatomical_recovery_state" in val:
+                    eval_list.append(val)
+                else:
+                    eval_list.append(compute_anatomical_abilities_and_impairments(val, character_name=str(c_nm)))
+    elif isinstance(characters_anatomical_evaluations, (list, tuple)):
+        for item in characters_anatomical_evaluations:
+            if not isinstance(item, dict):
+                continue
+            if "summary_line" in item or "anatomical_recovery_state" in item:
+                eval_list.append(item)
+            elif "character_name" in item and "body_parts" in item:
+                eval_list.append(
+                    compute_anatomical_abilities_and_impairments(
+                        item["body_parts"],
+                        character_name=str(item.get("character_name") or "Character"),
+                    )
+                )
+    if not eval_list:
+        return ""
+    loc_tag = f" | Active Scene: {current_location}" if str(current_location or "").strip() else ""
+    lines = [
+        f"## [MODULE: ANATOMICAL_HEALTH_AND_IMPAIRMENTS — PER-BODY-PART HEALTH, TREATMENT MATCHING & ANTI-REGRESSION FLOOR (SESSION #40{loc_tag})]",
+        "- **ARCHITECTURAL INVARIANT**: Biological health is tracked per **individual anatomical body part** (`brain`, `heart`, `lungs`, `neck_airway`, `stomach_viscera`, `torso_spine`, `left_eye`, `right_eye`, `ears`, `jaw_mouth`, `left_arm`, `right_arm`, `left_hand`, `right_hand`, `left_leg`, `right_leg`) with specific `damage_type`, `health_pct`, `recovery_floor_pct`, functional impairments, and vital-organ mortality countdowns.",
+        "- **STRICT ANTI-REGRESSION & NO-REAPPLICATION RULE**: Once a damaged body part has been treated with an effective modality matching its `damage_type` (e.g., low-drip glucose infusion for `hypoglycemic_metabolic`, neural stabilization for `neural_concussive`), `is_stabilized = TRUE` and `recovery_floor_pct` locks in monotonic forward recovery (`Anatomical Recovery`). **DO NOT** regress stabilized characters or force the medic to reapply the same treatment on subsequent turns!",
+    ]
+    for ev in eval_list:
+        c_name = str(ev.get("character_name") or "Character")
+        rec_state = str(ev.get("anatomical_recovery_state") or ev.get("overall_anatomical_status") or "Healthy")
+        summary = str(ev.get("summary_line") or "")
+        lines.append(f"- **{c_name}** (`{rec_state}`): {summary}")
+    return "\n".join(lines)
 
 
 def evaluate_triggered_plans(
@@ -17276,15 +20272,19 @@ def advance_weekday_and_date(day_of_week: str, current_date: str, days_to_add: i
 
 def extract_inline_hud_sync(text: str) -> Dict[str, Any]:
     """
-    Parses `[HUD_SYNC: time=09:15 | +hours=0.25 | loc=Loft | energy=90 | hunger=20 | bladder=30 | solids=15 | hygiene=Clean ...]`
-    emitted by the Narrative GM so HUD meters & clock stay locked to the story prose.
+    Parses `[HUD_SYNC: time=09:15 | +hours=0.25 | loc=Loft | energy=90 | delta_energy=-1 | hunger=20 | bladder=30 | solids=15 | hygiene=Clean ...]`
+    and unambiguous biological state-change tokens inside `[STATE_DELTA: ...]` (such as `"[-] energy: 1"`, `"[+] energy: 5"`,
+    `"delta_energy=-1"`, `"energy: 98 -> 97"`) emitted by the Narrative GM so HUD meters & clock stay locked to the story prose.
+    - Session #44 Invariant: Any token prefixed with `[-]` (e.g. `"[-] energy: 1"`) is strictly interpreted as a relative
+      subtraction (`out["delta_energy"] = -1`) and NEVER sets `out["energy"] = 1`.
     """
     if not text:
         return {}
-    matches = re.findall(r"\[HUD_SYNC:\s*([^\]]+)\]", text, flags=re.IGNORECASE | re.DOTALL)
-    if not matches:
+    hud_matches = _extract_balanced_tag_blocks(text, ("HUD_SYNC",))
+    state_delta_matches = _extract_balanced_tag_blocks(text, ("STATE_DELTA",))
+    if not hud_matches and not state_delta_matches:
         return {}
-    raw = matches[-1]
+
     out: Dict[str, Any] = {}
     key_map = {
         "time": "time_24h", "time_24h": "time_24h", "clock": "time_24h",
@@ -17305,11 +20305,44 @@ def extract_inline_hud_sync(text: str) -> Dict[str, Any]:
         "pain": "pain", "adrenaline": "adrenaline", "calories": "calories_kcal",
         "caffeine": "caffeine_mg", "caffeine_mg": "caffeine_mg",
     }
-    for part in re.split(r"[|;\n]+|,\s*(?=[a-zA-Z_+ ]+\s*[=:])", raw):
-        if "=" not in part and ":" not in part:
+
+    # 1. Parse `[STATE_DELTA: ...]` bio tokens first so `[HUD_SYNC: ...]` can refine or combine with them
+    for raw_sd in state_delta_matches:
+        for sd_part in re.split(r"[|\n;]+", raw_sd):
+            parsed_bio = parse_unambiguous_bio_state_change_token(sd_part)
+            if not parsed_bio:
+                continue
+            m_key = parsed_bio["metric"]
+            if parsed_bio["op"] == "DELTA":
+                out[f"delta_{m_key}"] = int(parsed_bio["value"])
+            elif parsed_bio["op"] == "SET":
+                max_cap = 10000 if m_key == "calories_kcal" else (100 if m_key in ("energy", "willpower", "filth", "adrenaline") else 500)
+                out[m_key] = max(0, min(max_cap, int(parsed_bio["value"])))
+
+    if not hud_matches:
+        return out
+
+    raw = hud_matches[-1]
+    for part in re.split(r"[|;\n]+|,\s*(?=[a-zA-Z_+\-\[\] ]+\s*[=:])", raw):
+        part_s = part.strip()
+        if not part_s:
             continue
-        sep = "=" if "=" in part else ":"
-        k_raw, v_raw = part.split(sep, 1)
+        parsed_bio = parse_unambiguous_bio_state_change_token(part_s)
+        if parsed_bio:
+            m_key = parsed_bio["metric"]
+            if parsed_bio["op"] == "DELTA":
+                out[f"delta_{m_key}"] = int(parsed_bio["value"])
+                # Remove any accidental absolute key if a delta was explicitly emitted
+                out.pop(m_key, None)
+            else:
+                max_cap = 10000 if m_key == "calories_kcal" else (100 if m_key in ("energy", "willpower", "filth", "adrenaline") else 500)
+                out[m_key] = max(0, min(max_cap, int(parsed_bio["value"])))
+            continue
+
+        if "=" not in part_s and ":" not in part_s:
+            continue
+        sep = "=" if "=" in part_s else ":"
+        k_raw, v_raw = part_s.split(sep, 1)
         k_norm = key_map.get(k_raw.strip().lower().replace(" ", "_"))
         if not k_norm:
             continue
@@ -17335,7 +20368,6 @@ def extract_inline_hud_sync(text: str) -> Dict[str, Any]:
             if act_map:
                 out["present_npc_activities"] = act_map
         elif k_norm == "hygiene_word":
-            # If the LLM emitted a one-word string description (e.g. Clean, muddy, ICK!, spiffing, 6-7), store it
             if v_clean.isdigit():
                 num_v = int(v_clean)
                 out["filth"] = max(0, min(100, num_v))
@@ -17391,7 +20423,7 @@ def parse_spatial_tags_from_state_delta(raw_text: str, pc_name: str = "") -> Tup
     """
     if not raw_text:
         return None, {}
-    blocks = re.findall(r"\[STATE_DELTA:\s*([^\]]+)\]", raw_text, flags=re.IGNORECASE | re.DOTALL)
+    blocks = _extract_balanced_tag_blocks(raw_text, ("STATE_DELTA",))
     if not blocks:
         return None, {}
 
@@ -17443,11 +20475,9 @@ def parse_spatial_tags_from_state_delta(raw_text: str, pc_name: str = "") -> Tup
 def strip_director_cues(text: str) -> str:
     """Removes inline [AMBIENT], [SFX], [VOICE], [REPLAY_CLIP], [SCENE_VISUAL], [STATE_DELTA], [HUD_SYNC], and leaked JSON."""
     no_json = strip_leaked_json(text)
-    cleaned = re.sub(
-        r"\[(AMBIENT|SFX|VOICE|REPLAY_CLIP|SCENE_VISUAL|STATE_DELTA|HUD_SYNC):\s*[^\]]+\]\s*",
-        "",
+    cleaned = _strip_balanced_tag_blocks(
         no_json,
-        flags=re.IGNORECASE,
+        ("AMBIENT", "SFX", "VOICE", "REPLAY_CLIP", "SCENE_VISUAL", "STATE_DELTA", "HUD_SYNC"),
     )
     return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
@@ -17501,23 +20531,26 @@ MODERATE_GRIME_EVENT_REGEX = re.compile(
 
 def compute_allowed_filth_increase(turn_text: str, elapsed_hours: float = 0.1) -> int:
     """
-    Deterministic ceiling on how much `filth` can increase in a single turn based strictly
-    on what physically occurred in THIS turn's text and elapsed hours:
+    Deterministic ceiling on how much `filth` can increase in a single turn based on
+    what physically occurred in THIS turn's text, hazardous immersion, and endogenous buildup:
       - Bathing occurred -> 0
-      - Heavy biohazard/immersion grime in turn -> max +45
-      - Moderate physical/combat/soot grime in turn -> max +15
-      - Normal activity -> +0 on short turns, +1 per 4.0 elapsed waking hours (max +4)
+      - Sulphurous liquid immersion or heavy biohazard/sewage grime -> max +55
+      - Copper-tinged atmosphere / metallic aerosol exposure -> max +30
+      - Moderate physical/combat/soot grime in turn -> max +20
+      - Natural endogenous buildup (sweat, grease/sebum, dead skin, enclosed suit microclimate) -> max +12
     """
-    if not turn_text or BATHING_TRANSCRIPT_REGEX.search(turn_text):
+    if turn_text and BATHING_TRANSCRIPT_REGEX.search(turn_text):
         return 0
-    if HEAVY_GRIME_EVENT_REGEX.search(turn_text):
-        return 45
-    if MODERATE_GRIME_EVENT_REGEX.search(turn_text):
-        return 15
+    if turn_text and (HEAVY_GRIME_EVENT_REGEX.search(turn_text) or SULPHUROUS_IMMERSION_OR_VAPOR_REGEX.search(turn_text)):
+        return 55
+    if turn_text and COPPER_ATMOSPHERE_OR_AEROSOL_REGEX.search(turn_text):
+        return 30
+    if turn_text and MODERATE_GRIME_EVENT_REGEX.search(turn_text):
+        return 20
     hrs = _safe_float(elapsed_hours, 0.0)
     if hrs >= 2.0:
-        return min(4, max(1, _safe_int(hrs // 4.0, 1)))
-    return 0
+        return min(18, max(3, _safe_int(hrs * 2.5, 3)))
+    return 12
 
 
 def parse_time_str_to_minutes(t_str: str) -> Optional[int]:
@@ -17650,7 +20683,12 @@ PLACEHOLDER_LOCATIONS = {
 def is_placeholder_location(loc_str: Optional[str]) -> bool:
     if not loc_str:
         return True
-    return loc_str.strip().lower() in PLACEHOLDER_LOCATIONS
+    s = loc_str.strip()
+    if s.lower() in PLACEHOLDER_LOCATIONS:
+        return True
+    if not is_valid_spatial_location_candidate(s):
+        return True
+    return False
 
 
 def normalize_container_scope(raw_scope: Optional[str], holder_or_loc: str = "", qty: int = 1, status: str = "") -> str:
@@ -17689,8 +20727,51 @@ TEMPORARY_NEED_FULFILLED_REGEX = re.compile(
     re.IGNORECASE,
 )
 
+CLEAN_OXYGENATED_AIR_REGEX = re.compile(
+    r"\b(?:clean\s+and\s+oxygenated|clean,?\s+oxygenated|oxygenated\s+(?:air|atmosphere|canopy|station)|"
+    r"air\s+(?:on\s+the\s+station\s+)?is\s+(?:now\s+)?clean|breathable\s+(?:air|atmosphere)|"
+    r"fragrant\s+forest|verdant[_\s]+arboretum|verdant[_\s]+aethelgard[_\s]+forest|symbiotic[_\s]+arboretum|"
+    r"emerald\s+forest|stabilized\s+harmony|post[\-\s]+defeat\s+harmony|photosynthetic\s+(?:canopy|transformation|ecosystem)|"
+    r"oxygenated_verdant_canopy_safe|fresh\s+oxygen)\b",
+    re.IGNORECASE,
+)
 
-def is_temporary_need_fulfilled_or_irrelevant(sn_record: Any) -> bool:
+
+def is_station_air_clean_and_oxygenated(
+    world_state: Optional[Any] = None,
+    turn_text: str = "",
+    extra_texts: Optional[List[str]] = None,
+) -> bool:
+    """
+    Session #44 Helper: Returns True when the station's atmosphere is clean and oxygenated
+    (e.g., `VERDANT_ARBORETUM`, `VERDANT_AETHELGARD_FOREST`, `Stabilized Harmony`,
+    `fragrant forest replacing metallic horrors`, or explicit clean/oxygenated air in turn text),
+    rendering legacy industrial air-filter / respiratory filtration situational needs obsolete.
+    """
+    blobs: List[str] = []
+    if turn_text:
+        blobs.append(str(turn_text))
+    for et in (extra_texts or []):
+        if et:
+            blobs.append(str(et))
+    if isinstance(world_state, dict):
+        for k, v in world_state.items():
+            blobs.append(f"{k}={v}")
+    elif isinstance(world_state, (list, tuple)):
+        for item in world_state:
+            if isinstance(item, dict):
+                blobs.append(f"{item.get('state_key', '')}={item.get('state_value', '')}")
+    combined = "\n".join(blobs)
+    return bool(combined and CLEAN_OXYGENATED_AIR_REGEX.search(combined))
+
+
+def is_temporary_need_fulfilled_or_irrelevant(
+    sn_record: Any,
+    world_state: Optional[Any] = None,
+    current_location: str = "",
+    turn_text: str = "",
+    extra_texts: Optional[List[str]] = None,
+) -> bool:
     """Returns True if a SituationalNeedRecord (or DB dict) is temporary and fulfilled/irrelevant."""
     if isinstance(sn_record, dict):
         cat = str(sn_record.get("category") or "")
@@ -17708,6 +20789,14 @@ def is_temporary_need_fulfilled_or_irrelevant(sn_record: Any) -> bool:
     if fulfilled_flag:
         return True
     if is_temp and (inten <= 0 or bool(TEMPORARY_NEED_FULFILLED_REGEX.search(ctx))):
+        return True
+    if is_situational_need_obsolete_or_irrelevant(
+        sn_record,
+        world_state=world_state,
+        current_location=current_location,
+        turn_text=turn_text,
+        extra_texts=extra_texts,
+    ):
         return True
     return False
 
@@ -17831,10 +20920,6 @@ def extract_air_filter_capacity_from_items(
     """
     Retrieves `filter_capacity` from the `items` table for the equipped/carried air filter
     (with fallbacks to `equipment_devices`, `situational_needs`, and `extra_texts`).
-    - Prioritizes active/equipped items (`quantity > 0` and not `Consumed_Or_Destroyed`) matching
-      `AIR_FILTER_ITEM_OR_NEED_REGEX`.
-    - Reads explicit numeric `item['filter_capacity']` or parses capacity multipliers such as
-      '5x capacity' / '5 times the capacity' from `name`, `status`, and `description`.
     """
     best_capacity = max(1.0, float(default_capacity or 1.0))
     matched_item_name: Optional[str] = None
@@ -17864,7 +20949,6 @@ def extract_air_filter_capacity_from_items(
 
         if is_filter_item:
             eff_cap = item_cap if item_cap >= 1.0 else 1.0
-            # Prefer Carried_On_Person or higher capacity
             is_carried = scope == "Carried_On_Person"
             if (
                 matched_item_name is None
@@ -17881,7 +20965,6 @@ def extract_air_filter_capacity_from_items(
                     matched_item_name = nm
                     matched_scope = scope
 
-    # Check equipment_devices as secondary source
     for dev in equipment_devices or []:
         if not isinstance(dev, dict):
             continue
@@ -17907,7 +20990,6 @@ def extract_air_filter_capacity_from_items(
                 if not matched_item_name:
                     matched_item_name = dname
 
-    # Check situational_needs and extra_texts (e.g. recent events / notes / player input)
     for sn in situational_needs or []:
         if isinstance(sn, dict):
             sn_cap = _safe_float(sn.get("filter_capacity"), 0.0)
@@ -17956,11 +21038,79 @@ def is_air_filter_situational_need(sn_record: Any) -> bool:
     return bool(
         AIR_FILTER_ITEM_OR_NEED_REGEX.search(blob)
         or re.search(
-            r"\b(?:respiratory\s+filtration|filter\s+saturation|check(?:ing)?\s+the\s+filters?|searing\s+resonance|filtration\s+load)\b",
+            r"\b(?:respiratory\s+filtration|filter\s+saturation|check(?:ing)?\s+the\s+filters?|searing\s+resonance|filtration\s+load|high[\-\s]+particulate\s+air)\b",
             blob,
             re.IGNORECASE,
         )
     )
+
+
+def is_situational_need_obsolete_or_irrelevant(
+    sn_record: Any,
+    world_state: Optional[Any] = None,
+    current_location: str = "",
+    turn_text: str = "",
+    extra_texts: Optional[List[str]] = None,
+) -> bool:
+    """
+    Session #44 Automatic Situational Need Relevance & Environmental Obsolescence Gate:
+    Returns True when a situational need is no longer relevant to the current environment or location:
+    - Air-filter / filter-checking / respiratory filtration needs (`'Checking the filters'`) are immediately
+      obsolete once the station air is clean and oxygenated (e.g. `VERDANT_ARBORETUM`, `Stabilized Harmony`,
+      `fragrant forest replacing metallic horrors`, or explicit clean/oxygenated air in `turn_text`).
+    - Lower-industrial-deck particulate / horror-epoch needs are obsolete outside industrial horror state.
+    """
+    if isinstance(sn_record, dict):
+        nm = str(sn_record.get("need_name") or "").strip()
+        cat = str(sn_record.get("category") or "").strip()
+        ctx = str(sn_record.get("trigger_context") or "").strip()
+        is_temp = bool(sn_record.get("is_temporary", "species" not in cat.lower()))
+        inten = _safe_int(sn_record.get("intensity"), 0)
+        fulfilled = bool(sn_record.get("is_fulfilled_or_irrelevant", False))
+    else:
+        nm = str(getattr(sn_record, "need_name", "") or "").strip()
+        cat = str(getattr(sn_record, "category", "") or "").strip()
+        ctx = str(getattr(sn_record, "trigger_context", "") or "").strip()
+        is_temp = bool(getattr(sn_record, "is_temporary", True)) and ("species" not in cat.lower())
+        inten = _safe_int(getattr(sn_record, "intensity", 0), 0)
+        fulfilled = bool(getattr(sn_record, "is_fulfilled_or_irrelevant", False))
+
+    if fulfilled or (is_temp and (inten <= 0 or bool(TEMPORARY_NEED_FULFILLED_REGEX.search(ctx)))):
+        return True
+
+    clean_air = is_station_air_clean_and_oxygenated(
+        world_state=world_state,
+        turn_text=turn_text,
+        extra_texts=extra_texts,
+    )
+    blob_low = f"{nm} | {cat} | {ctx}".lower()
+
+    if is_air_filter_situational_need(sn_record):
+        if clean_air:
+            return True
+        if current_location and "industrial" not in current_location.lower() and "lower" not in current_location.lower():
+            if "lower industrial decks" in blob_low or "high-particulate air" in blob_low:
+                return True
+
+    if clean_air and any(kw in blob_low for kw in STALE_HORROR_SITUATIONAL_NEED_KEYWORDS):
+        return True
+
+    return False
+
+
+def extract_situational_need_name(entry: Any) -> str:
+    """
+    Polymorphic helper (Session #45): Safely extracts `need_name` from a `str`,
+    `dict` (`need_name` / `name`), or `SituationalNeedRecord` object without
+    raising `AttributeError: 'str' object has no attribute 'get'`.
+    """
+    if entry is None:
+        return ""
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, dict):
+        return str(entry.get("need_name") or entry.get("name") or "").strip()
+    return str(getattr(entry, "need_name", None) or getattr(entry, "name", "") or "").strip()
 
 
 def update_situational_needs(
@@ -17973,19 +21123,15 @@ def update_situational_needs(
     equipment_devices: Optional[List[Dict[str, Any]]] = None,
     extra_texts: Optional[List[str]] = None,
     warning_threshold: Optional[float] = None,
+    world_state: Optional[Any] = None,
+    current_location: str = "",
 ) -> Dict[str, Any]:
     """
-    Layer 2 Biological Lifecycle Ticker — Situational Needs & Air Filter Capacity Scaling (Session #14):
-    1. Retrieves `filter_capacity` from the `items` table for the equipped air filter.
-    2. For air-filter / respiratory filtration situational needs, scales saturation progression by capacity:
-       `saturation_value += (base_increment / filter_capacity)`
-       so a 5x capacity filter increments 5 times slower.
-    3. Retroactively rescales any pre-existing unscaled high saturation value in the DB by `/ filter_capacity`
-       when `filter_capacity > 1.0` so stale 'BORDERLINE CRITICAL on respiratory filtration' loops terminate immediately.
-    4. Updates the warning trigger to fire only when `unscaled_saturation_value >= effective_filter_capacity`
-       (equivalently when the capacity-scaled `saturation_value` reaches the warning threshold, or when
-       `saturation_value >= filter_capacity` in normalized capacity units), ensuring that 5x capacity results
-       in a 5x longer duration before warnings occur.
+    Layer 2 Biological Lifecycle Ticker — Situational Needs, Relevance Pruning & Air Filter Capacity Scaling (Session #14, #44 & #45):
+    1. Automatically removes situational needs that are fulfilled or no longer relevant to the environment
+       (including clearing air-filter / filter-checking needs whenever station air is clean and oxygenated).
+    2. When air-filter needs remain active in a hazardous particulate environment, retrieves `filter_capacity`
+       from `items` and scales saturation progression by `saturation_value += (base_increment / filter_capacity)`.
     """
     cap_info = extract_air_filter_capacity_from_items(
         items=items,
@@ -17996,24 +21142,67 @@ def update_situational_needs(
     )
     filter_capacity = max(1.0, float(cap_info["filter_capacity"] or 1.0))
     filter_reset_now = bool(turn_text and AIR_FILTER_MAINTENANCE_RESET_REGEX.search(turn_text))
+    air_is_clean = is_station_air_clean_and_oxygenated(
+        world_state=world_state,
+        turn_text=turn_text,
+        extra_texts=extra_texts,
+    )
 
     updated_needs: List[Dict[str, Any]] = []
+    purged_irrelevant_needs: List[str] = []
+    purged_irrelevant_need_rows: List[Dict[str, Any]] = []
     active_warnings: List[str] = []
     suppressed_warnings: List[str] = []
 
     for sn in situational_needs or []:
-        row = dict(sn) if isinstance(sn, dict) else {
-            "need_name": getattr(sn, "need_name", ""),
-            "category": getattr(sn, "category", "Acute_Environmental"),
-            "intensity": int(getattr(sn, "intensity", 0)),
-            "is_temporary": bool(getattr(sn, "is_temporary", True)),
-            "trigger_context": getattr(sn, "trigger_context", ""),
-            "filter_capacity": getattr(sn, "filter_capacity", None),
-            "saturation_value": getattr(sn, "saturation_value", None),
-        }
+        if isinstance(sn, dict):
+            row = dict(sn)
+        elif isinstance(sn, str):
+            row = {
+                "need_name": sn.strip(),
+                "category": "Acute_Environmental",
+                "intensity": 0,
+                "is_temporary": True,
+                "trigger_context": "",
+                "filter_capacity": None,
+                "saturation_value": None,
+            }
+        else:
+            row = {
+                "need_name": getattr(sn, "need_name", ""),
+                "category": getattr(sn, "category", "Acute_Environmental"),
+                "intensity": int(getattr(sn, "intensity", 0)),
+                "is_temporary": bool(getattr(sn, "is_temporary", True)),
+                "trigger_context": getattr(sn, "trigger_context", ""),
+                "filter_capacity": getattr(sn, "filter_capacity", None),
+                "saturation_value": getattr(sn, "saturation_value", None),
+            }
+        sn_nm = extract_situational_need_name(row)
         is_filter_sn = is_air_filter_situational_need(row)
+
+        if is_situational_need_obsolete_or_irrelevant(
+            row,
+            world_state=world_state,
+            current_location=current_location,
+            turn_text=turn_text,
+            extra_texts=extra_texts,
+        ) or (is_filter_sn and air_is_clean):
+            if sn_nm and sn_nm not in purged_irrelevant_needs:
+                purged_irrelevant_needs.append(sn_nm)
+                purged_irrelevant_need_rows.append(row)
+            continue
+
         if not is_filter_sn:
-            if is_temporary_need_fulfilled_or_irrelevant(row):
+            if is_temporary_need_fulfilled_or_irrelevant(
+                row,
+                world_state=world_state,
+                current_location=current_location,
+                turn_text=turn_text,
+                extra_texts=extra_texts,
+            ):
+                if sn_nm and sn_nm not in purged_irrelevant_needs:
+                    purged_irrelevant_needs.append(sn_nm)
+                    purged_irrelevant_need_rows.append(row)
                 continue
             inten_other = max(0, min(100, _safe_int(row.get("intensity"), 0)))
             row["intensity"] = inten_other
@@ -18025,9 +21214,12 @@ def update_situational_needs(
         if bool(row.get("is_fulfilled_or_irrelevant", False)) or bool(
             TEMPORARY_NEED_FULFILLED_REGEX.search(str(row.get("trigger_context") or ""))
         ):
+            if sn_nm and sn_nm not in purged_irrelevant_needs:
+                purged_irrelevant_needs.append(sn_nm)
+                purged_irrelevant_need_rows.append(row)
             continue
 
-        # Air Filter / Respiratory Filtration Situational Need
+        # Air Filter / Respiratory Filtration Situational Need (only when air is NOT clean/oxygenated)
         row_prev_cap = _safe_float(row.get("filter_capacity"), 1.0)
         if row_prev_cap > 25.0:
             row_prev_cap /= 100.0
@@ -18041,29 +21233,19 @@ def update_situational_needs(
         else:
             saturation_value = float(_safe_int(row.get("intensity"), 0))
 
-        # If this filtration need was accumulated at 1x rate before the 5x capacity upgrade was applied,
-        # rescale its baseline saturation by 1 / eff_cap first!
         if eff_cap > 1.0 and not already_scaled_tag and row_prev_cap <= 1.0 and saturation_value > 0.0:
             saturation_value = saturation_value / eff_cap
 
         if filter_reset_now:
             saturation_value = 0.0
         else:
-            # Core Session #14 equation:
-            # saturation_value += (base_increment / filter_capacity)
             inc_val = max(0.0, float(base_increment or 0.0))
             saturation_value += (inc_val / eff_cap)
 
-        # Support both normalized unit mode (where warning_threshold defaults to filter_capacity or 1.0)
-        # and 0..100 HUD percentage mode (where 60/85/100 are the thresholds and unscaled load >= 60 * eff_cap)
         if warning_threshold is not None:
             eff_warn_threshold = float(warning_threshold)
             warning_fired = saturation_value >= eff_warn_threshold
         else:
-            # On the 0..100 intensity scale, `saturation_value` increments `eff_cap` times slower,
-            # which means `unscaled_load = saturation_value * eff_cap` must reach `60.0 * eff_cap`
-            # (5x longer duration when eff_cap == 5.0) before a polite warning fires, and `100.0 * eff_cap`
-            # for full filter capacity saturation.
             eff_warn_threshold = 60.0
             warning_fired = (saturation_value * eff_cap) >= (eff_warn_threshold * eff_cap)
 
@@ -18073,8 +21255,6 @@ def update_situational_needs(
         row["saturation_value"] = clamped_sat
         row["intensity"] = new_inten
 
-        # Scrub stale false-alarm phrases ('BORDERLINE CRITICAL on respiratory filtration', 'chronic, searing resonance')
-        # from trigger_context whenever saturation is below critical threshold (< 85)
         if new_inten < 85:
             ctx_str = re.sub(
                 r"(?:borderline\s+critical\s+on\s+respiratory\s+filtration|chronic,?\s+searing\s+resonance|critical\s+filtration\s+warning)[.;,\s]*",
@@ -18097,9 +21277,15 @@ def update_situational_needs(
 
         if not (filter_reset_now and row.get("is_temporary", True)):
             updated_needs.append(row)
+        elif sn_nm and sn_nm not in purged_irrelevant_needs:
+            purged_irrelevant_needs.append(sn_nm)
+            purged_irrelevant_need_rows.append(row)
 
     return {
         "updated_needs": updated_needs,
+        "purged_irrelevant_needs": purged_irrelevant_needs,
+        "purged_irrelevant_need_rows": purged_irrelevant_need_rows,
+        "air_is_clean_and_oxygenated": air_is_clean,
         "filter_capacity": filter_capacity,
         "equipped_filter_item": cap_info["matched_item_name"],
         "base_increment": float(base_increment or 0.0),
@@ -18446,11 +21632,82 @@ PLAYER_MEDIUM_TASK_REGEX = re.compile(
 )
 
 
+CONVERSATIONAL_OR_THIRD_PERSON_SLEEP_MENTION_REGEX = re.compile(
+    r"(?:"
+    r"\b(?:ask(?:ed|s|ing)?|inquir(?:e|ed|es|ing)|wonder(?:ed|s|ing)?|question(?:ed|s|ing)?|curious|discuss(?:ed|es|ing)?|talk(?:ed|s|ing)?\s+about|chat(?:ted|s|ting)?\s+about|mention(?:ed|s|ing)?|describ(?:e|ed|es|ing)|design(?:ed|s|ing)?|plan(?:ned|s|ning)?|build(?:s|ing)?|construct(?:ed|s|ing)?)\b"
+    r"[^.?!;\n]{0,110}\b(?:sleep(?:s|ing)?|slept|beds?|slumber|nap(?:s|ped|ping)?|mattress(?:es)?)\b"
+    r"|\b(?:if|whether|where|when|how|why)\s+(?:vespera|elena|clara|she|he|they|you|anyone|somebody|the\s+[a-z]+|[a-z]+)\s+(?:ever\s+|usually\s+|actually\s+|had\s+|has\s+|have\s+|used\s+to\s+|even\s+)?(?:sleep(?:s|ing)?|slept)\b"
+    r"|\b(?:did|do|does|has|have|had|would|could|can)\s+(?:vespera|elena|clara|she|he|they|you)\s+(?:ever\s+|usually\s+|actually\s+|even\s+)?(?:sleep|slept)\b"
+    r"|\b(?:vespera|elena|clara|she|he|they)\s+(?:ever\s+|usually\s+|never\s+|rarely\s+|had\s+|used\s+to\s+)?(?:sleep(?:s|ing)?|slept)\s+(?:in\s+a\s+bed|on\s+a\s+bed|there|here|before)\b"
+    r"|\bslept\s+in\s+a\s+bed\s*\?"
+    r"|\b(?:triangle\s+bed|bed\s+geometry|bed\s+frame|bed\s+design|obsidian\s+wood|midnight\s+velvet|room\s+for\s+sleeping|sleeping\s+quarters\s+design|construction\s+project|interpreted\s+as\s+being\s+asleep|state\s+of\s+wakefulness)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+FIRST_PERSON_PRESENT_SLEEP_INTENT_REGEX = re.compile(
+    r"(?:"
+    r"^\s*(?:sleep|rest|go\s+to\s+(?:sleep|bed)|fall\s+asleep)\s*[.!]*\s*$"
+    r"|\b(?:i|we)\s+(?:go|head|crawl|climb|get|lie|lay|settle|drift|fall)\s+(?:into\s+bed|to\s+bed|to\s+sleep|asleep|down\s+to\s+sleep)\b"
+    r"|\b(?:i|we)\s+(?:will\s+|want\s+to\s+|decide\s+to\s+|try\s+to\s+|am\s+going\s+to\s+|are\s+going\s+to\s+)?(?:go\s+to\s+(?:sleep|bed)|fall\s+asleep|sleep\s+(?:now|here|for|until|through|overnight|the\s+night)|get\s+some\s+sleep|take\s+a\s+(?:nap|restful\s+sleep))\b"
+    r"|\blet(?:'s|\s+us)\s+(?:go\s+to\s+)?(?:sleep|bed)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_conversational_or_third_person_sleep_reference(
+    player_input: str = "",
+    narrative_text: str = "",
+) -> bool:
+    """
+    Session #44 & #46 Strict Conversational / Interrogative / Architectural / Third-Person Sleep Exclusion Gate:
+    Returns True when a mention of `sleep`, `slept`, or `bed` is a conversational question,
+    conditional clause (`if Vespera slept in a bed`), architectural/furniture discussion
+    (`triangle bed geometry`, `obsidian wood`, `midnight velvet`, `room for sleeping`),
+    past-tense inquiry (`asked if...`), active walking/talking locomotion turn, or third-person
+    NPC reference rather than a first-person present-tense protagonist sleep action.
+    """
+    p_txt = str(player_input or "").strip()
+    n_txt = str(narrative_text or "").strip()
+    if is_awake_locomotion_or_conversation_turn(p_txt, n_txt) and not FIRST_PERSON_PRESENT_SLEEP_INTENT_REGEX.search(p_txt):
+        return True
+    if p_txt:
+        # If the player explicitly has first-person present sleep intent without an inquiry/conditional about someone else, it's real sleep
+        has_conv_p = bool(CONVERSATIONAL_OR_THIRD_PERSON_SLEEP_MENTION_REGEX.search(p_txt))
+        is_question_about_sleep = bool(
+            "?" in p_txt
+            and re.search(r"\b(?:sleep(?:s|ing)?|slept|bed)\b", p_txt, re.IGNORECASE)
+            and not re.search(r"\b(?:can|should|shall)\s+(?:i|we)\s+(?:go\s+to\s+)?sleep\s+now\b", p_txt, re.IGNORECASE)
+        )
+        if has_conv_p or is_question_about_sleep:
+            # Ensure player did not ALSO explicitly command "I go to sleep now" in a separate clause
+            if not re.search(
+                r"\b(?:i|we)\s+(?:go\s+to\s+sleep|fall\s+asleep|lie\s+down\s+and\s+sleep|sleep\s+for\s+\d+)\b",
+                p_txt,
+                re.IGNORECASE,
+            ):
+                return True
+        # Past-tense third-person 'slept' in player input (e.g., "Vespera slept in a bed", "if she slept")
+        if re.search(r"\bslept\b", p_txt, re.IGNORECASE) and not re.search(
+            r"\b(?:i|we)\s+slept\s+(?:for|through|until|soundly|deeply|restfully)\b",
+            p_txt,
+            re.IGNORECASE,
+        ):
+            return True
+    if n_txt:
+        if CONVERSATIONAL_OR_THIRD_PERSON_SLEEP_MENTION_REGEX.search(n_txt) and not FIRST_PERSON_PRESENT_SLEEP_INTENT_REGEX.search(p_txt):
+            return True
+    return False
+
+
 def is_restful_sleep_attempt_or_session(player_input: str = "", narrative_text: str = "") -> bool:
     """
-    Session #27 Temporal Resolution Gate:
-    Returns True if the player input or turn narrative depicts a restful sleep session
-    (and is not violently aborted/prevented before sleep can begin).
+    Session #27 & #44 Temporal Resolution Gate:
+    Returns True ONLY if the player input or turn narrative depicts an actual protagonist
+    restful sleep session (first-person present sleep action or unambiguous narrative sleep cycle),
+    and returns False for conversational questions, conditional clauses (e.g. 'asked if Vespera slept in a bed'),
+    past-tense inquiries, third-person NPC references, or violently aborted sleep attempts.
     """
     p_txt = str(player_input or "").strip()
     n_txt = str(narrative_text or "").strip()
@@ -18459,28 +21716,81 @@ def is_restful_sleep_attempt_or_session(player_input: str = "", narrative_text: 
         return False
     if SLEEP_VIOLENT_INTERRUPTION_OR_ABORT_REGEX.search(combined):
         return False
-    if PLAYER_EXPLICIT_OVERNIGHT_SLEEP_REGEX.search(p_txt):
-        return True
-    if NARRATIVE_RESTFUL_SLEEP_SESSION_REGEX.search(combined):
-        return True
-    if re.search(r"\b(?:sleep(?:s|ing)?|slept)\b", p_txt, re.IGNORECASE) and not re.search(
-        r"\b(?:without\s+sleeping|don't\s+sleep|do\s+not\s+sleep|cannot\s+sleep|can't\s+sleep|instead\s+of\s+sleeping|sleep\s+debt)\b",
+    if is_conversational_or_third_person_sleep_reference(p_txt, n_txt):
+        return False
+    if re.search(
+        r"\b(?:without\s+sleeping|don't\s+sleep|do\s+not\s+sleep|cannot\s+sleep|can't\s+sleep|instead\s+of\s+sleeping|sleep\s+debt|never\s+slept|rarely\s+slept)\b",
         p_txt,
         re.IGNORECASE,
     ):
+        return False
+    if PLAYER_EXPLICIT_OVERNIGHT_SLEEP_REGEX.search(p_txt) or FIRST_PERSON_PRESENT_SLEEP_INTENT_REGEX.search(p_txt):
         return True
+    # Only allow NARRATIVE_RESTFUL_SLEEP_SESSION_REGEX when player_input was empty or also expressed sleep/rest intent
+    if NARRATIVE_RESTFUL_SLEEP_SESSION_REGEX.search(n_txt):
+        if not p_txt or re.search(r"\b(?:sleep|rest|bed|nap|slumber|pod|lie\s+down|close\s+my\s+eyes)\b", p_txt, re.IGNORECASE):
+            return True
     return False
+
+
+_SPELLED_NUMBER_WORD_MAP: Dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+    "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20,
+    "twenty-four": 24, "twenty-eight": 28, "thirty": 30,
+}
+
+
+def normalize_spelled_duration_phrases(text: str) -> str:
+    """
+    Normalizes natural-language time expressions ('a fortnight', 'four-week montage',
+    'three hours', 'half an hour', 'a couple of days', '2 weeks') into numeric units
+    understood by `PLAYER_EXPLICIT_MULTI_HOUR_REGEX`.
+    """
+    s = str(text or "")
+    if not s:
+        return ""
+    s = re.sub(r"\b(?:a\s+)?fortnights?\b", "14 days", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bhalf\s+an?\s+hours?\b", "30 minutes", s, flags=re.IGNORECASE)
+    s = re.sub(
+        r"\ba\s+couple(?:\s+of)?\s+(minutes?|mins?|hours?|hrs?|days?|weeks?)\b",
+        r"2 \1",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"\b(?:a\s+few|several)\s+(minutes?|mins?|hours?|hrs?|days?|weeks?)\b",
+        r"4 \1",
+        s,
+        flags=re.IGNORECASE,
+    )
+    word_alts = "|".join(sorted(_SPELLED_NUMBER_WORD_MAP.keys(), key=len, reverse=True))
+    s = re.sub(
+        rf"\b({word_alts})(?:[-\s]+)(minutes?|mins?|hours?|hrs?|days?|weeks?)\b",
+        lambda m: f"{_SPELLED_NUMBER_WORD_MAP[m.group(1).lower()]} {m.group(2)}",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"\b(\d+(?:\.\d+)?)[-\s]+(minutes?|mins?|hours?|hrs?|days?|weeks?)\b",
+        r"\1 \2",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"\b(\d+(?:\.\d+)?)\s+weeks?\b",
+        lambda m: f"{round(float(m.group(1)) * 7.0, 2):g} days",
+        s,
+        flags=re.IGNORECASE,
+    )
+    return s
 
 
 def estimate_player_action_time_window_hours(player_input: str, narrative_text: str = "") -> Dict[str, Any]:
     """
     Determines the authoritative elapsed time window (in hours) strictly from the PLAYER's action!
     Autonomous NPCs NEVER advance the world clock; they act within the time window of the player's turn.
-      - Explicit player overnight/restful sleep / wait until tomorrow -> min_floor = 4.0h, default = 8.0h, max_hours = 14.0, allows_overnight = True
-      - Explicit player duration ('wait 3 hours', 'sleep for 6 hours', 'wait 20 minutes') -> parsed hours
-        (with a Minimum Viable Duration floor of 4.0h enforced if the action is restful sleep unless an explicit nap was requested)
-      - Medium player activity (cooking/eating a meal, showering, driving across town) -> default 0.25h, max 1.0h
-      - Standard conversational / tactical / room-to-room player turn -> default 0.05h (3 mins), max 0.25h (15 mins)
     """
     p_text = (player_input or "").strip()
     n_text = (narrative_text or "").strip()
@@ -18495,22 +21805,26 @@ def estimate_player_action_time_window_hours(player_input: str, narrative_text: 
             "reason": "default_short_turn",
         }
 
+    p_norm = normalize_spelled_duration_phrases(p_text)
     restful_sleep_flag = is_restful_sleep_attempt_or_session(p_text, n_text)
 
-    m_dur = PLAYER_EXPLICIT_MULTI_HOUR_REGEX.search(p_text)
+    m_dur = PLAYER_EXPLICIT_MULTI_HOUR_REGEX.search(p_norm) or re.search(
+        r"\b(\d+(?:\.\d+)?)\s*(days?|hours?|hrs?|minutes?|mins?)\b",
+        p_norm,
+        re.IGNORECASE,
+    )
     if m_dur:
         val = max(0.01, _safe_float(m_dur.group(1), 0.1))
         unit = m_dur.group(2).strip().lower()
         if unit.startswith("day"):
-            hrs = min(168.0, val * 24.0)
+            hrs = min(720.0, val * 24.0)
         elif unit.startswith("min"):
             hrs = max(0.02, min(24.0, round(val / 60.0, 2)))
         else:
-            hrs = max(0.05, min(72.0, val))
-        # Session #27: If the player requested restful sleep (not a brief nap), enforce Minimum Viable Duration floor >= 4.0h
+            hrs = max(0.05, min(168.0, val))
         is_explicit_nap = bool(re.search(r"\bnap(?:s|ping)?\b", p_text, re.IGNORECASE))
         if restful_sleep_flag and not is_explicit_nap and hrs < MIN_RESTFUL_SLEEP_DURATION_HOURS:
-            if not re.search(r"\b(?:only|just)\s+\d+\s*(?:minutes?|mins?)\b", p_text, re.IGNORECASE):
+            if not re.search(r"\b(?:only|just)\s+\d+\s*(?:minutes?|mins?)\b", p_norm, re.IGNORECASE):
                 hrs = MIN_RESTFUL_SLEEP_DURATION_HOURS
         return {
             "estimated_hours": round(hrs, 2),
@@ -19026,8 +22340,10 @@ ANALYSIS_HARNESS_SUBSYSTEM_CATALOG: Dict[str, Any] = {
             "Timed Conditions & Stacking Stochastic Recovery (evaluate_stochastic_timed_condition_recovery, separate_social_disposition_from_acute_condition)",
             "Pre-Outcome Reflexes & 4-Tier Tactical Preparedness Contingency Engine (resolve_pre_outcome_reflex_and_tactical_reaction)",
             "Position-Tracking & Position-Changing Debug Logger & One-Time Fix Conflict Attribution Engine (record_position_debug_log, summarize_position_debug_logs_and_one_time_fix_conflicts, format_position_debug_logs_markdown)",
+            "Anatomical Body-Part Health, Damage-Type Treatment Matching, Functional Impairments & Vital-Organ Mortality Engine (compute_anatomical_abilities_and_impairments, evaluate_medical_treatment_effectiveness, apply_medical_treatment_to_character_body_parts, tick_character_body_parts_recovery_and_mortality, scrub_stale_untreated_injury_from_npc_text)",
+            "Spatial Non-Location Prose-Fragment Rejection & Intensive Care Unit Canonicalization Guard (is_valid_spatial_location_candidate, is_corrupted_or_non_spatial_location, heal_corrupted_spatial_location)",
         ],
-        "invariant": "Every continuous meter, ongoing action, timed condition, and environmental state transition must enforce: (1) modifier/capacity scaling from equipped items/skills, (2) deterministic completion/termination triggers when target thresholds are reached, and (3) explicit state-transition overrides when player actions breach or reset a state.",
+        "invariant": "Every continuous meter, ongoing action, timed condition, anatomical body-part recovery state, and environmental state transition must enforce: (1) modifier/capacity scaling from equipped items/skills, (2) deterministic completion/termination triggers and monotonic anti-regression floors (`recovery_floor_pct`) when effective treatment is applied, and (3) strict spatial validation so metaphorical/medical prose fragments are never committed as locations.",
     },
     "layer_3_npc_scheduling_and_model_routing": {
         "modules": [
@@ -19094,13 +22410,10 @@ def infer_query_relevant_analysis_domains(query_text: str) -> List[str]:
     """
     Determines which data domains are most directly relevant to `query_text`, while ensuring
     that subsequent iterations expand across all remaining data domains for a thorough examination.
-    Session #34 & #37 Fix:
-    - Uses word-boundary regex for short keywords (`<= 5` chars such as `'time'`, `'timer'`, `'she'`, `'he'`)
-      so character names like `'Mortimer'` never falsely trigger `'events_and_timers'` (`'timer'`) or
-      `'campaign_and_clock'` (`'time'`).
-    - Prioritizes `['position_debug_logs', 'locations_and_transitions', 'people_and_groups',
-      'narrative_turn_history', 'world_state_and_settings']` on Pass #1 whenever spatial/location
-      desync, teleportation, rubber-banding, position tracking, or debug logging is queried.
+    - Uses word-boundary regex for short keywords (`<= 5` chars) so substrings never falsely trigger unrelated domains.
+    - Routes world-state / atmosphere / epoch / antagonist queries directly to `world_state_and_settings`,
+      `campaign_and_clock`, `locations_and_transitions`, `people_and_groups`, `events_and_timers`, and `narrative_turn_history`.
+    - Prioritizes `position_debug_logs` ONLY when explicit spatial/position/rubber-banding/coordinate telemetry is queried.
     """
     q = (query_text or "").lower()
     matched: List[str] = []
@@ -19111,17 +22424,17 @@ def infer_query_relevant_analysis_domains(query_text: str) -> List[str]:
         return bool(re.search(rf"\b{re.escape(kw)}\b", text_low))
 
     domain_keywords: List[Tuple[str, Tuple[str, ...]]] = [
-        ("position_debug_logs", ("position", "teleport", "debug", "debug_logging", "debug logging", "one-time fix", "one time fix", "rubber", "rubber-band", "rubber banded", "rubber-banded", "location", "vault", "quarter", "quarters", "concourse", "sanctuary", "the core", "transit hub", "where am i")),
-        ("locations_and_transitions", ("location", "room", "seal", "breach", "lever", "door", "sarcophagus", "ward", "transition", "lock", "coord", "sanctuary", "workbench", "sphere", "inside", "outside", "out of", "arrive", "transit", "womb", "pod", "rubber", "rubber-band", "rubber banded", "rubber-banded", "vault", "quarter", "quarters", "expecting to be", "expected to be", "teleport", "where am i", "position")),
-        ("people_and_groups", ("npc", "slowed", "hibernat", "active", "group", "swarm", "horde", "person", "people", "skill", "disposition", "actor", "elena", "vespera", "rival", "mortimer", "she", "her", "he", "him", "companion", "character")),
-        ("bio_and_situational_needs", ("filter", "air", "need", "bio", "libido", "bladder", "hunger", "thirst", "energy", "sleep", "pain", "hygiene", "solids", "contaminant", "affliction", "saturation")),
-        ("items_and_equipment", ("filter", "item", "equip", "capacity", "device", "inventory", "upgrade", "enhanced", "account", "money", "womb", "pod", "tank", "vessel", "chamber", "container")),
-        ("actions_plans_and_lifecycles", ("sleep", "waking", "wake", "ongoing", "action", "continu", "plan", "lifecycle", "tactic", "reflex", "condition", "coma", "stun", "womb", "gestat", "extract", "out of", "inside", "directive", "objective", "mushroom")),
-        ("world_state_and_settings", ("model", "routing", "sync", "primary", "ollama", "gemini", "difficulty", "setting", "state", "flag", "milestone", "debug_logging")),
-        ("events_and_timers", ("event", "worldevents", "scheduled", "timer", "pulse", "hazard", "schedule", "security", "faction", "memory", "chronos")),
-        ("campaign_and_clock", ("clock", "time", "hour", "day", "date", "year", "weather", "campaign", "antagonist", "briefing")),
-        ("narrative_turn_history", ("turn", "narrative", "loop", "repeat", "story", "transcript", "said", "wrote", "assume")),
-        ("audit_and_prior_notes", ("audit", "consistency", "desync", "note", "diagnostic", "error", "warning")),
+        ("world_state_and_settings", ("world state", "world_state", "world setting", "world_setting", "epoch", "reverting", "reverted", "former state", "horror", "verdant", "atmosphere", "ecosystem", "biome", "transformed", "transitioned", "model", "routing", "sync", "primary", "ollama", "gemini", "difficulty", "setting", "state", "flag", "milestone", "debug_logging")),
+        ("campaign_and_clock", ("clock", "time", "hour", "day", "date", "year", "weather", "campaign", "antagonist", "incapacitated", "subdued", "comatose", "captured", "pacified", "defeated", "deceased", "hostilities", "briefing", "world_setting", "epoch")),
+        ("locations_and_transitions", ("location", "room", "sector", "station", "seal", "breach", "lever", "door", "ward", "transition", "transitioned", "reverting", "reverted", "horror", "verdant", "lock", "coord", "coordinates", "overlapping", "inside", "outside", "out of", "arrive", "transit", "rubber", "rubber-band", "rubber banded", "rubber-banded", "expecting to be", "expected to be", "teleport", "where am i", "position")),
+        ("people_and_groups", ("npc", "antagonist", "incapacitated", "subdued", "comatose", "captured", "pacified", "defeated", "deceased", "slowed", "hibernat", "active", "group", "swarm", "horde", "person", "people", "skill", "disposition", "actor", "she", "her", "he", "him", "companion", "character", "health", "treatment", "medic", "body part", "organ", "injury", "damage")),
+        ("events_and_timers", ("event", "worldevents", "scheduled", "timer", "pulse", "hazard", "schedule", "security", "faction", "memory", "chronos", "reverting", "reverted", "horror")),
+        ("narrative_turn_history", ("turn", "narrative", "loop", "repeat", "story", "transcript", "said", "wrote", "assume", "reverting", "reverted", "former state", "appears to be")),
+        ("position_debug_logs", ("position", "position tracking log", "redundant entries", "state of wakefulness", "teleport", "debug", "debug_logging", "debug logging", "one-time fix", "one time fix", "rubber", "rubber-band", "rubber banded", "rubber-banded", "where am i", "wrong room", "wrong location")),
+        ("bio_and_situational_needs", ("filter", "air", "need", "needs", "/needs", "bio", "libido", "bladder", "hunger", "thirst", "energy", "sleep", "asleep", "awakened", "wakefulness", "pain", "hygiene", "hygeine", "solids", "contaminant", "affliction", "saturation", "nutrition", "nutritional", "health", "treatment", "injury", "anatomy", "body part")),
+        ("items_and_equipment", ("filter", "item", "equip", "capacity", "device", "inventory", "upgrade", "enhanced", "account", "money", "pod", "tank", "vessel", "chamber", "container", "medkit")),
+        ("actions_plans_and_lifecycles", ("sleep", "asleep", "awakened", "wakefulness", "walking and talking", "interpreted as being asleep", "waking", "wake", "ongoing", "action", "continu", "plan", "lifecycle", "tactic", "reflex", "condition", "coma", "stun", "gestat", "extract", "directive", "objective", "health", "treatment", "recovery", "reapply", "anatom")),
+        ("audit_and_prior_notes", ("audit", "consistency", "desync", "note", "diagnostic", "error", "warning", "analysis")),
         ("harness_subsystems", ("harness", "code", "python", "function", "pipeline", "thread", "parallel", "category", "systematic", "architecture")),
     ]
     for dom_key, kw_tuple in domain_keywords:
@@ -19129,16 +22442,42 @@ def infer_query_relevant_analysis_domains(query_text: str) -> List[str]:
             if dom_key not in matched:
                 matched.append(dom_key)
 
+    is_world_epoch_or_antagonist_query = any(
+        _kw_matches(kw, q)
+        for kw in (
+            "world state", "world_state", "world setting", "world_setting", "epoch",
+            "reverting", "reverted", "former state", "horror", "verdant", "transitioned",
+            "antagonist", "incapacitated", "subdued", "comatose", "captured", "pacified",
+        )
+    )
     is_spatial_or_rubberband_query = any(
         _kw_matches(kw, q)
         for kw in (
-            "rubber", "rubber-band", "rubber banded", "rubber-banded", "location", "room",
-            "vault", "quarter", "quarters", "transit", "sanctuary", "workbench",
-            "expecting to be", "expected to be", "teleport", "where am i", "position",
-            "debug", "one-time fix", "one time fix", "concourse", "the core",
+            "rubber", "rubber-band", "rubber banded", "rubber-banded",
+            "expecting to be", "expected to be", "should be at", "still indicated as",
+            "teleport", "where am i", "position", "position tracking log",
+            "wrong room", "wrong location", "wrong instance", "overlapping", "coordinates",
+            "debug_logging", "debug logging", "one-time fix", "one time fix",
         )
     )
-    if is_spatial_or_rubberband_query:
+    if is_world_epoch_or_antagonist_query and not is_spatial_or_rubberband_query:
+        priority_epoch = [
+            "world_state_and_settings",
+            "campaign_and_clock",
+            "locations_and_transitions",
+            "people_and_groups",
+            "events_and_timers",
+            "narrative_turn_history",
+        ]
+        reordered_ep: List[str] = []
+        for p_dom in priority_epoch:
+            if p_dom not in reordered_ep:
+                reordered_ep.append(p_dom)
+        for m_dom in matched:
+            if m_dom not in reordered_ep:
+                reordered_ep.append(m_dom)
+        matched = reordered_ep
+    elif is_spatial_or_rubberband_query:
         priority_spatial = [
             "position_debug_logs",
             "locations_and_transitions",
@@ -19146,22 +22485,22 @@ def infer_query_relevant_analysis_domains(query_text: str) -> List[str]:
             "narrative_turn_history",
             "world_state_and_settings",
         ]
-        reordered: List[str] = []
+        reordered_sp: List[str] = []
         for p_dom in priority_spatial:
-            if p_dom not in reordered:
-                reordered.append(p_dom)
+            if p_dom not in reordered_sp:
+                reordered_sp.append(p_dom)
         for m_dom in matched:
-            if m_dom not in reordered:
-                reordered.append(m_dom)
-        matched = reordered
+            if m_dom not in reordered_sp:
+                reordered_sp.append(m_dom)
+        matched = reordered_sp
 
-    for baseline in ("position_debug_logs", "harness_subsystems", "narrative_turn_history", "world_state_and_settings"):
+    for baseline in ("world_state_and_settings", "narrative_turn_history", "campaign_and_clock", "harness_subsystems"):
         if baseline not in matched:
             matched.append(baseline)
     return matched
 
 
-APP_VERSION = "2026.11.28.20"
+APP_VERSION = "2026.12.02.33"
 _CACHED_APP_VERSION_FINGERPRINT: Optional[str] = None
 
 
@@ -19264,6 +22603,52 @@ def partition_and_mark_analysis_results_by_app_version(
     }
 
 
+def _bounded_collection_tail(
+    val: Any,
+    max_items: int = 30,
+    default_kind: str = "list",
+) -> Any:
+    """
+    Polymorphically bounds the tail of a collection (`dict`/`Mapping`, `list`, `tuple`, `set`, or generic
+    iterable) without ever slicing a `dict` directly (`some_dict[-30:]` -> `KeyError: slice(-30, None, None)`).
+    """
+    empty_val: Any = {} if default_kind == "dict" else []
+    if val is None or max_items <= 0:
+        return empty_val
+    if isinstance(val, Mapping):
+        keys = list(val.keys())
+        if len(keys) > max_items:
+            keys = keys[-max_items:]
+        return {k: val[k] for k in keys}
+    if isinstance(val, (list, tuple)):
+        return list(val[-max_items:])
+    if isinstance(val, (set, frozenset)):
+        return list(val)[-max_items:]
+    if isinstance(val, (str, bytes)):
+        return empty_val if not val else ([val] if default_kind != "dict" else empty_val)
+    try:
+        seq = list(val)
+        return seq[-max_items:]
+    except Exception:
+        return empty_val
+
+
+def _coerce_world_state_mapping(raw_ws: Any) -> Dict[str, Any]:
+    """
+    Normalizes `world_state` into a `Dict[str, Any]` whether passed as a `dict` or as
+    `export_full_state()`'s `List[Dict[str, str]]` (`[{"state_key": ..., "state_value": ...}]`).
+    """
+    if isinstance(raw_ws, Mapping):
+        return dict(raw_ws)
+    if isinstance(raw_ws, (list, tuple)):
+        out: Dict[str, Any] = {}
+        for row in raw_ws:
+            if isinstance(row, Mapping) and row.get("state_key") is not None:
+                out[str(row["state_key"])] = row.get("state_value")
+        return out
+    return {}
+
+
 def build_analysis_full_data_catalog(
     full_state: Dict[str, Any],
     recent_turns: Optional[List[Dict[str, Any]]] = None,
@@ -19273,39 +22658,83 @@ def build_analysis_full_data_catalog(
     current_app_version: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Assembles the complete, untruncated catalog of all available campaign, database, turn-history,
-    audit, position debug logs, and harness architecture data so the `/analysis` LLM can examine
-    every data domain across up to 25 iterations.
+    Assembles the complete catalog of campaign, database, turn-history, audit, position debug logs,
+    and harness architecture data so the `/analysis` LLM can examine every data domain across up to
+    25 iterations.
     Automatically partitions `prior_notes` by `current_app_version` so notes from older application
     versions are marked `[OUTDATED]` and never accumulated as active open issues.
     """
-    st = full_state or {}
-    turns = list(recent_turns or [])
-    diags = list(recent_diags or [])
+    st = full_state if isinstance(full_state, Mapping) else {}
+    turns = _bounded_collection_tail(recent_turns, max_items=200, default_kind="list")
+    diags = _bounded_collection_tail(recent_diags, max_items=100, default_kind="list")
     cur_ver = str(current_app_version or get_application_version_fingerprint()).strip()
     partitioned_notes = partition_and_mark_analysis_results_by_app_version(
-        list(prior_notes or []),
+        _bounded_collection_tail(prior_notes, max_items=200, default_kind="list"),
         current_app_version=cur_ver,
     )
     current_notes = partitioned_notes["current_results"]
     outdated_notes = partitioned_notes["outdated_results"]
-    routing = dict(active_routing or st.get("active_model_routing") or {})
-    ws_obj = st.get("world_state") if isinstance(st.get("world_state"), dict) else {}
+    raw_routing = active_routing or st.get("active_model_routing")
+    routing = dict(raw_routing) if isinstance(raw_routing, Mapping) else {}
+    ws_obj = _coerce_world_state_mapping(st.get("world_state"))
     cur_loc_for_dbg = str(
         st.get("current_location")
         or ws_obj.get("current_location")
         or ""
     ).strip()
-    pos_debug_entries = list(st.get("position_debug_logs") or get_position_debug_logs(limit=200))
+    raw_st_pos_logs = st.get("position_debug_logs")
+    if isinstance(raw_st_pos_logs, list):
+        filtered_st_logs = [
+            r
+            for r in raw_st_pos_logs
+            if isinstance(r, dict)
+            and str(r.get("app_version") or (r.get("metadata") or {}).get("app_version") or "").strip() == cur_ver
+        ]
+        pos_debug_entries = _bounded_collection_tail(
+            deduplicate_position_debug_logs(filtered_st_logs),
+            max_items=100,
+            default_kind="list",
+        )
+    else:
+        pos_debug_entries = _bounded_collection_tail(
+            get_position_debug_logs(
+                limit=100,
+                current_version_only=True,
+                current_app_version=cur_ver,
+                deduplicate=True,
+            ),
+            max_items=100,
+            default_kind="list",
+        )
     pos_debug_summary = (
         st.get("position_debug_summary")
         if isinstance(st.get("position_debug_summary"), dict)
-        else summarize_position_debug_logs_and_one_time_fix_conflicts(pos_debug_entries, current_location=cur_loc_for_dbg)
+        else summarize_position_debug_logs_and_one_time_fix_conflicts(
+            pos_debug_entries,
+            current_location=cur_loc_for_dbg,
+            current_version_only=True,
+            current_app_version=cur_ver,
+            deduplicate=True,
+        )
     )
     pos_debug_markdown = format_position_debug_logs_markdown(
         logs=pos_debug_entries,
         debug_logging_enabled=is_debug_logging_enabled(st.get("settings") if isinstance(st.get("settings"), dict) else None),
         current_location=cur_loc_for_dbg,
+        current_version_only=True,
+        current_app_version=cur_ver,
+        deduplicate=True,
+    )[:16000]
+
+    bounded_anat_evals = _bounded_collection_tail(
+        st.get("character_anatomical_evaluations"),
+        max_items=30,
+        default_kind="dict",
+    )
+    bounded_body_parts = _bounded_collection_tail(
+        st.get("character_body_parts"),
+        max_items=40,
+        default_kind="dict",
     )
 
     return {
@@ -19313,27 +22742,36 @@ def build_analysis_full_data_catalog(
             "campaign": st.get("campaign") or {},
             "world_clock": st.get("world_clock") or {},
             "weather": st.get("weather") or {},
-            "campaign_epochs": st.get("campaign_epochs") or [],
+            "campaign_epochs": _bounded_collection_tail(st.get("campaign_epochs"), 40, "list"),
         },
         "bio_and_situational_needs": {
             "bio_needs": st.get("bio_needs") or {},
-            "situational_needs": st.get("situational_needs") or [],
-            "contaminants": st.get("contaminants") or [],
-            "afflictions": st.get("afflictions") or [],
+            "situational_needs": _bounded_collection_tail(st.get("situational_needs"), 50, "list"),
+            "contaminants": _bounded_collection_tail(st.get("contaminants"), 50, "list"),
+            "afflictions": _bounded_collection_tail(st.get("afflictions"), 50, "list"),
+            "character_body_parts": bounded_body_parts,
+            "character_anatomical_evaluations": bounded_anat_evals,
         },
         "people_and_groups": {
-            "people": st.get("people") or [],
-            "npc_groups": st.get("npc_groups") or [],
-            "skills": st.get("skills") or [],
-            "character_identity_aliases": st.get("character_identity_aliases") or [],
+            "people": _bounded_collection_tail(st.get("people"), 80, "list"),
+            "npc_groups": _bounded_collection_tail(st.get("npc_groups"), 40, "list"),
+            "multiverse_npcs": _bounded_collection_tail(st.get("multiverse_npcs"), 50, "list"),
+            "skills": _bounded_collection_tail(st.get("skills"), 60, "list"),
+            "character_identity_aliases": _bounded_collection_tail(st.get("character_identity_aliases"), 60, "list"),
+            "character_body_parts": bounded_body_parts,
+            "character_anatomical_evaluations": bounded_anat_evals,
         },
         "locations_and_transitions": {
-            "locations": st.get("locations") or [],
-            "scene_milestones": st.get("scene_milestones") or [],
-            "completed_transitions": ws_obj.get("completed_environmental_transitions") or [],
-            "persistent_worlds": st.get("persistent_worlds") or [],
+            "locations": _bounded_collection_tail(st.get("locations"), 80, "list"),
+            "scene_milestones": _bounded_collection_tail(st.get("scene_milestones"), 40, "list"),
+            "completed_transitions": _bounded_collection_tail(
+                ws_obj.get("completed_environmental_transitions"),
+                40,
+                "list",
+            ),
+            "persistent_worlds": _bounded_collection_tail(st.get("persistent_worlds"), 30, "list"),
             "position_debug_summary": pos_debug_summary,
-            "position_debug_logs": pos_debug_entries[-80:],
+            "position_debug_logs": _bounded_collection_tail(pos_debug_entries, 60, "list"),
         },
         "position_debug_logs": {
             "debug_logging_enabled": is_debug_logging_enabled(st.get("settings") if isinstance(st.get("settings"), dict) else None),
@@ -19344,24 +22782,25 @@ def build_analysis_full_data_catalog(
             "cataloged_spatial_one_time_fixes": list(SPATIAL_ONE_TIME_FIX_CATALOG.values()),
         },
         "items_and_equipment": {
-            "items": st.get("items") or [],
-            "equipment_devices": st.get("equipment_devices") or [],
-            "financial_accounts": st.get("financial_accounts") or [],
-            "organic_entities": st.get("organic_entities") or [],
+            "items": _bounded_collection_tail(st.get("items"), 80, "list"),
+            "equipment_devices": _bounded_collection_tail(st.get("equipment_devices"), 50, "list"),
+            "financial_accounts": _bounded_collection_tail(st.get("financial_accounts"), 40, "list"),
+            "organic_entities": _bounded_collection_tail(st.get("organic_entities"), 40, "list"),
         },
         "actions_plans_and_lifecycles": {
-            "ongoing_actions": st.get("ongoing_actions") or [],
-            "character_plans": st.get("character_plans") or [],
-            "biological_lifecycles": st.get("biological_lifecycles") or [],
-            "pc_tasks": st.get("pc_tasks") or [],
+            "ongoing_actions": _bounded_collection_tail(st.get("ongoing_actions"), 50, "list"),
+            "character_plans": _bounded_collection_tail(st.get("character_plans"), 40, "list"),
+            "biological_lifecycles": _bounded_collection_tail(st.get("biological_lifecycles"), 40, "list"),
+            "character_anatomical_evaluations": bounded_anat_evals,
+            "pc_tasks": _bounded_collection_tail(st.get("pc_tasks"), 40, "list"),
         },
         "events_and_timers": {
-            "events": st.get("events") or [],
-            "scheduled_world_events": st.get("scheduled_world_events") or [],
-            "active_timers": st.get("active_timers") or [],
-            "faction_security": st.get("faction_security") or [],
-            "subconscious_memories": st.get("subconscious_memories") or [],
-            "cold_storage_facts": st.get("cold_storage_facts") or [],
+            "events": _bounded_collection_tail(st.get("events"), 50, "list"),
+            "scheduled_world_events": _bounded_collection_tail(st.get("scheduled_world_events"), 40, "list"),
+            "active_timers": _bounded_collection_tail(st.get("active_timers"), 40, "list"),
+            "faction_security": _bounded_collection_tail(st.get("faction_security"), 30, "list"),
+            "subconscious_memories": _bounded_collection_tail(st.get("subconscious_memories"), 30, "list"),
+            "cold_storage_facts": _bounded_collection_tail(st.get("cold_storage_facts"), 40, "list"),
         },
         "world_state_and_settings": {
             "world_state": st.get("world_state") or {},
@@ -19376,10 +22815,11 @@ def build_analysis_full_data_catalog(
                 {
                     "turn_id": t.get("turn_id"),
                     "user_input": t.get("user_input"),
-                    "narrative_output": str(t.get("narrative_output") or "")[:2000],
+                    "narrative_output": str(t.get("narrative_output") or "")[:1600],
                     "world_clock_stamp": t.get("world_clock_stamp"),
                 }
-                for t in turns
+                for t in _bounded_collection_tail(turns, 30, "list")
+                if isinstance(t, Mapping)
             ],
         },
         "audit_and_prior_notes": {
@@ -19805,6 +23245,22 @@ CODEBASE_ADDRESSED_ANALYSIS_ITEMS: List[Dict[str, str]] = [
         "addressed_in_version": "Session #37",
         "status": "ADDRESSED",
     },
+    {
+        "item_key": "sys_inv_anatomical_body_part_health_damage_type_treatment_and_vital_organ_mortality",
+        "item_type": "systematic_invariant",
+        "title": "Anatomical Body-Part Health (`character_body_parts`), Damage-Type Treatment Matching, Functional Impairments & Vital-Organ Mortality Countdown",
+        "item_text": "SYSTEMATIC INVARIANT (Anatomical Body-Part Health, Damage-Type Treatment Matching & Monotonic Recovery Floor): Track biological health per individual anatomical body part (`brain`, `heart`, `lungs`, `neck_airway`, `stomach_viscera`, `torso_spine`, `left_eye`, `right_eye`, `ears`, `jaw_mouth`, `left_arm`, `right_arm`, `left_hand`, `right_hand`, `left_leg`, `right_leg`) in `character_body_parts` and `people.body_parts_health_json` rather than a whole-person `health_pct`; evaluate medical treatment effectiveness against each body part's `damage_type` (`hypoglycemic_metabolic`, `neural_concussive`, `laceration_bleeding`, `blunt_fracture`, `burn_thermal`, `toxin_chemical`, `infection_biological`, `hypoxic_asphyxiation`, `radiation_cellular`, `surgical_incision`), derive functional abilities/impairments and vital-organ mortality countdowns (`mortality_turns_remaining` when a life-critical body part reaches `0%`), and maintain a monotonic `recovery_floor_pct` and `'Anatomical Recovery'` state in `biological_lifecycles` so successful treatments do not have to be reapplied every turn.",
+        "addressed_in_version": "Session #40",
+        "status": "ADDRESSED",
+    },
+    {
+        "item_key": "sys_inv_spatial_non_location_prose_fragment_rejection_and_icu_companion_sync",
+        "item_type": "systematic_invariant",
+        "title": "Spatial Non-Location Prose-Fragment Rejection, `'Intensive Care Unit'` Canonicalization & Companion `'Transit to ICU'` Synchronization",
+        "item_text": "SYSTEMATIC INVARIANT (Spatial Non-Location Prose-Fragment Rejection & ICU Companion Transit Synchronization): Filter all extracted destination candidates through `is_valid_spatial_location_candidate` to strictly reject metaphorical idioms, future-tense `'going to <verb>'` captures, and medical action clauses (`'High gear'`, `'A blur of medical expertise'`, `'A blur of diagnostic checks'`, `'With synchronized precision'`, `'a low drip to maintain her glucose levels'`, `'Need more than a medkit'`), canonicalize `'Intensive Care Unit'`, `\"Intensive Care Unit's front portal\"`, `'ICU'`, and `'Transit to ICU'` to `'Intensive Care Unit'` (`LOC410_INTENSIVE_CARE_UNIT_CLINICAL`), and atomically synchronize companion NPCs (`Elena`, `Vespera`) from `'Transit to ICU'` to `'Intensive Care Unit'`.",
+        "addressed_in_version": "Session #40",
+        "status": "ADDRESSED",
+    },
 ]
 
 
@@ -19967,7 +23423,7 @@ def evaluate_one_time_fix_lifetimes_from_analysis(
     When a one-time fix's lifetime has passed, marks it `EXPIRED_AND_RETIRED` and identifies any residual
     one-time `world_state` override keys to prune so they cannot interfere with subsequent gameplay turns.
     """
-    app_ver = str(current_app_version or CURRENT_APPLICATION_VERSION or "").strip()
+    app_ver = str(current_app_version or get_application_version_fingerprint() or "").strip()
     clock_h = _safe_float(world_clock_hours, 0.0)
     query_low = str(active_query_text or "").strip().lower()
     notes_list = list(analysis_notes or [])
@@ -20091,6 +23547,7 @@ def evaluate_one_time_fix_lifetimes_from_analysis(
         "expired_count": len(expired_fix_ids),
         "active_count": len(active_fix_ids),
         "expired_fix_ids": expired_fix_ids,
+        "retired_fix_ids": expired_fix_ids,
         "active_fix_ids": active_fix_ids,
         "world_state_keys_to_prune": world_state_keys_to_prune,
         "evaluated_fixes": evaluated_fixes,
@@ -20461,19 +23918,14 @@ def infer_broader_problem_category_and_systematic_fixes(
     filter_addressed: bool = True,
 ) -> Tuple[str, List[str]]:
     """
-    Ensures every `/analysis` session identifies not only the immediate bug, but also the
-    **broader category of problems** and **systematic architectural changes** that prevent
-    the entire class of bugs across `EternalFiction.py`.
-    Automatically excludes `SYSTEMATIC INVARIANT` items that have already been marked as
-    `[ADDRESSED]` in `CODEBASE_ADDRESSED_ANALYSIS_ITEMS` or `addressed_items` so `/analysis`
-    never repeats already-addressed historical invariants.
+    Prompt-Driven Broader Category & Systematic Invariant Synthesizer for `/analysis`:
+    Classifies the problem class strictly from `query_text` (never letting generic table dumps or
+    unqueried location names in `consistency_findings` hijack the category), contains zero hardcoded
+    campaign-specific character or location names, and filters out `[ADDRESSED]` invariants.
     """
-    # Match primarily against `query_text` (and non-telemetry sentences) so generic table-count summaries
-    # like `bio_and_situational_needs(bio_needs=21, situational_needs=3...)` never trigger unrelated old invariants!
-    q_low = (query_text or "").lower()
-    cleaned_intro = re.sub(r"inspected\s+mariadb\s*&\s*harness\s+slices\s*\[[^\]]*\]", "", (harness_introspection or ""), flags=re.IGNORECASE)
-    combined = f"{q_low} {cleaned_intro.lower()} {(consistency_findings or '').lower()}"
-    category = (existing_category or "").strip()
+    qf = decompose_analysis_query_focus(query_text)
+    q_low = qf["normalized_query"]
+    category = sanitize_broader_problem_category(existing_category)
     raw_recs: List[str] = [r.strip() for r in (existing_systematic_recs or []) if r and str(r).strip()]
     if filter_addressed:
         recs, _ = filter_addressed_analysis_items(
@@ -20484,335 +23936,98 @@ def infer_broader_problem_category_and_systematic_fixes(
     else:
         recs = list(raw_recs)
 
+    if qf["focus_tokens"]:
+        recs = [r for r in recs if score_analysis_item_query_relevance(r, qf) >= 0.22]
+
     inferred_categories: List[str] = []
     inferred_recs: List[str] = []
 
-    if any(
-        k in combined
-        for k in (
-            "turn response text does not appear",
-            "text-to-speech does not play",
-            "tts does not play",
-            "turn responses seem to get lost",
-            "/screenplay",
-            "screenplay",
-            "backgroundturnoutputinterceptor",
-            "eternalfictionpostnarrativesync",
-            "force_flush",
-            "output buffer deadlock",
-            "delivery race condition",
-        )
-    ):
+    if qf["is_world_state_regression_or_epoch_query"] or qf["is_antagonist_neutralization_query"]:
+        if qf["is_world_state_regression_or_epoch_query"] and qf["is_antagonist_neutralization_query"]:
+            inferred_categories.append(
+                "World-State Epoch Atmospheric Regression & Unenforced Antagonist Incapacitation / Neutralization Gate"
+            )
+        elif qf["is_world_state_regression_or_epoch_query"]:
+            inferred_categories.append(
+                "World-State Epoch Atmospheric Regression & Stale Pre-Transition Hazard Bleed-Through"
+            )
+        else:
+            inferred_categories.append(
+                "Unenforced Non-Lethal Antagonist Incapacitation / Containment Posture Across Turn & Event Pipelines"
+            )
+        if qf["is_world_state_regression_or_epoch_query"]:
+            inferred_recs.append(
+                "SYSTEMATIC INVARIANT (Evolved World-State Epoch Atmosphere Lock & Superseded Pre-Epoch Prose Sanitizer): Detect post-crisis environmental transitions (`detect_evolved_world_epoch_state` across `world_state`, `campaign_epochs`, `scene_milestones`, `locations`, and `campaigns.world_setting`), inject a top-level `[ACTIVE WORLD-STATE EPOCH & ANTI-REGRESSION ATMOSPHERE LOCK]` directive into `CampaignDatabase.format_context_prompt`, rewrite or annotate superseded pre-transition horror blurbs in legacy `locations` rows (`annotate_or_scrub_superseded_horror_prose`), and purge incompatible pre-epoch `scheduled_world_events` (`is_incompatible_pre_epoch_horror_event`) before execution."
+            )
+        if qf["is_antagonist_neutralization_query"]:
+            inferred_recs.append(
+                "SYSTEMATIC INVARIANT (Unified Lethal & Non-Lethal Antagonist Neutralization Gate): Evaluate `classify_antagonist_neutralization_state` across `campaigns.antagonist_status` AND matching antagonist `people` rows (`disposition`, `current_activity`, `description`) in `compute_antagonist_focus_and_posture`, `evaluate_world_state_epoch_and_briefing_promotion`, `CampaignDatabase.format_context_prompt`, `CampaignGeminiEngine.generate_antagonist_move`, and `resolve_due_world_events_with_causality` so incapacitated, comatose, subdued, captured, restrained, pacified, or deceased antagonists force `hostilities_active = False` and `effective_focus = 0` on every difficulty tier."
+            )
+
+    if qf["is_output_or_tts_query"]:
         inferred_categories.append(
             "Asynchronous Output Buffer Deadlock / Delivery Race Condition & Schema-Hint Mismatch in Multimodal Turn Pipelines"
         )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Sequential-Primary / Parallel-Secondary Turn Pipeline & Unified TURN_END Signal): Decouple primary user-facing delivery from secondary background state synchronization by executing Primary Narrative Output -> TTS Compilation & Dispatch BEFORE spawning `EternalFictionPostNarrativeSync` and `BackgroundTurnOutputInterceptor`, and guarantee single-pass buffer delivery via a fail-safe `force_flush()` watchdog timer and a unified `TURN_END` signal (`emit_turn_end()`).",
-            "SYSTEMATIC INVARIANT (Exhaustive Per-Schema Prompt Hint & Resilient Director-Narrative Coercion): Every structured-output schema (`ScreenplaySceneTurnOutcome`, `DeepGameAnalysisOutcome`, `WorldEventResolutionOutcome`, etc.) MUST have an explicit schema-hint branch in `_execute_ollama_call` (never falling through to `CampaignStatePayload`) paired with resilient field-by-field coercion and deterministic narrative synthesis (`ensure_screenplay_director_narrative`) so turn text and TTS are never dropped.",
-        ])
-
-    if any(
-        k in combined
-        for k in (
-            "state_change_event",
-            "arrival_completed",
-            "again and again",
-            "removed from the queue",
-            "transient event",
-            "event_consumed",
-            "is_consumed",
-            "consumption logic",
-            "level-triggering",
-            "edge-triggering",
+        inferred_recs.append(
+            "SYSTEMATIC INVARIANT (Sequential-Primary / Parallel-Secondary Turn Pipeline & Unified TURN_END Signal): Deliver primary narrative text and TTS dispatch before spawning background post-narrative state sync, backed by resilient per-schema coercion (`_coerce_deep_game_analysis_outcome_dict`, `ensure_screenplay_director_narrative`) and a fail-safe `force_flush()` watchdog."
         )
-    ):
+
+    if qf["is_duplicate_location_instance_query"]:
         inferred_categories.append(
-            "Transient Event Persistence & Missing Edge-Triggered Consumption Lifecycle in Layer-2 State-Transition Triggers"
+            "Dynamic Location Instance Aliasing & Overlapping Zero-Default (0,0,0) Spatial Coordinates"
         )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Edge-Triggered Consumable State-Change Event Queue & 1-Turn TTL Pruning): Every Layer-2 target-state completion anchor (`ongoing_actions` transits, `completed_environmental_transitions`, `character_plans`, `biological_lifecycles`) MUST operate as an edge-triggered state machine (`Condition == True AND NOT is_state_change_event_consumed(TransitionID)`). Upon first delivery of a `STATE_CHANGE_EVENT` (e.g. `ARRIVAL_COMPLETED`) to the narrative/HUD layer, atomically mark `TransitionID` as consumed in MariaDB (`world_state.last_consumed_arrival_destination` / `consumed_state_change_events`) and scrub all transient `STATE_CHANGE_EVENT:` flags from `locations.status`, `world_state`, and `ongoing_actions` after 1 turn of visibility.",
-            "SYSTEMATIC INVARIANT (Decoupled Entity Status vs. One-Shot Transition Notifications): Strictly separate persistent entity/location status in MariaDB (`locations.status = 'Occupied by Protagonist'`, `people.location`) from transient transition notifications (`[STATE_CHANGE_EVENT: ARRIVAL_COMPLETED]`) via a mandatory post-turn Clear-on-Read cleanup hook (`consume_and_prune_transient_state_change_events`).",
-        ])
+        inferred_recs.append(
+            "SYSTEMATIC INVARIANT (Dynamic Instance-Qualifier & Possessive-Owner Location Disambiguation + Collision-Free 3D Coordinate Allocation): Preserve distinguishing room instance qualifiers (`new`, `old`, `original`, `second`, `upper`, `lower`, `annex`, `wing`, `#2`) and possessive owners across `locations_have_conflicting_instance_qualifiers`, `locations_are_colocated`, and `normalize_canonical_station_location_name`, and allocate collision-free `(coord_x, coord_y, coord_z)` coordinates via `resolve_non_overlapping_location_coordinates`."
+        )
 
-    if any(k in q_low for k in ("womb", "pod", "containment", "still inside", "out of the", "vessel")):
+    if qf["is_spatial_divergence_query"] and not qf["is_duplicate_location_instance_query"]:
         inferred_categories.append(
-            "Entity Containment State Regression & Missing Symmetric Pre/Post-Turn Vessel Vacating Locks"
+            "Spatial Anchor Desynchronization & Non-Transit Protagonist Location Drift"
         )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Symmetric Entity Containment Extraction & Vessel Vacating Lock): Whenever an entity is extracted from a containment vessel (e.g. `Elena` from `Artificial Womb`), atomically transition `people.current_activity`, `items.status` ('Opened / Vacated'), `ongoing_actions`, `world_state`, and `scene_milestones`, scrub stale containment clauses from recent turn context, and inject `[STATE_LOCK: ENTITY_EXTRACTED_FROM_CONTAINMENT]`.",
-        ])
+        inferred_recs.append(
+            "SYSTEMATIC INVARIANT (Location-Agnostic Movement Intent Gate & Atomic Arrival Finalization): Gate protagonist location mutations in `set_protagonist_location_authoritative` and `upsert_payload` on verified transit intent (`evaluate_movement_intent_gate`), commit `world_state.current_location`, `people.location`, `people.anchor_location`, and `locations.status` atomically upon arrival, and prune completed transit rows from `ongoing_actions`."
+        )
 
-    if any(k in q_low for k in ("filter", "capacity", "saturation", "increment", "meter")):
+    if qf["is_bio_excretion_nutrition_hygiene_query"]:
         inferred_categories.append(
-            "Uncoupled Equipment/Stat Capacity Multipliers vs. Fixed-Rate Simulation Tickers & Unscaled Alert Thresholds"
+            "Metabolic/Excretory/Nutritional Ticker Suppression & Surface Contaminant Lifecycle Desynchronization"
         )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Capacity-Normalized Ticker Scaling): Any continuous accumulation or depletion meter (situational_needs saturation, equipment_devices charge/fuel drain, environmental exposure, consumable wear) MUST divide its base per-turn delta by the effective capacity/efficiency multiplier resolved from equipped items, skills, and world_state (`delta = base_increment / effective_capacity`).",
-            "SYSTEMATIC INVARIANT (Retroactive Upgrade Rescaling & Threshold Gating): When an item or capability upgrade increases capacity mid-campaign (e.g. 1x -> 5x), retroactively normalize existing unscaled saturation rows by `1 / effective_capacity` and gate all warning prompts/HUD alerts on capacity-scaled thresholds so stale critical warnings are automatically scrubbed.",
-        ])
+        inferred_recs.append(
+            "SYSTEMATIC INVARIANT (Unchanged-HUD-Echo Immunity, Fractional Metabolic Ledger & Endogenous/Environmental Contaminant Accumulation): Ignore unchanged `[HUD_SYNC]` echoes in `reconcile_hud_clock_and_needs`, persist sub-turn remainders in `tick_physiological_metabolism_excretion_and_nutrition`, and preserve `surface_contaminants` across `update_bio_needs` until explicit bathing/decontamination."
+        )
 
-    if any(k in q_low for k in ("sleep", "waking", "ongoing", "halt", "zeno", "advancing", "pseudopod", "distance_remaining", "sprinting")):
+    if qf["is_sleep_or_ongoing_action_query"]:
         inferred_categories.append(
-            "Missing Deterministic State-Completion Triggers & Lifecycle Termination Guards in Ongoing Action / Condition Queues"
+            "Ongoing-Action / Sleep Lifecycle Trigger & Completion Gate Desynchronization"
         )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Pre-Generation Target-State Auto-Completion): Every continuous action (`ongoing_actions`), timed condition (`timed_conditions`), and biological lifecycle (`biological_lifecycles`) MUST evaluate deterministic completion criteria (e.g. target bio_need reaching 100/0, target progress >= 100%, `distance_remaining <= 0`, or explicit narrative completion phrase) BEFORE next-turn prompt assembly and immediately transition status to 'Completed' while purging from the active queue.",
-            "SYSTEMATIC INVARIANT (Deterministic Target-State Completion Matrix for Transits): All transits (travel, sprinting, facilitated transport by pseudopods, teleportation) must be tracked in `ongoing_actions` with an explicit `target_state` (Destination Location ID/Name) and deterministic `completion_trigger` (`distance_remaining <= 0` / `progress_pct >= 100.0`). Upon completion, atomically update `people.location`, `world_state.current_location`, and `locations.status` ('Occupied by Protagonist' on destination; vacate prior transit corridor), purge the transit from `ongoing_actions`, and inject `[STATE_CHANGE_EVENT: ARRIVAL_COMPLETED]` into the LLM prompt.",
-            "SYSTEMATIC INVARIANT (Bidirectional Narrative-to-Queue Reconciliation): Whenever turn narrative depicts the completion or interruption of an ongoing state (e.g. waking up, finishing a repair, breaching a seal, arriving at a sanctuary), the post-turn state reconciler must deterministically close the corresponding DB row even if the LLM state-sync JSON omitted the status flip.",
-        ])
+        inferred_recs.append(
+            "SYSTEMATIC INVARIANT (Deterministic Ongoing-Action & Sleep Lifecycle Mutual-Exclusion Gate): Gate sleep time-skips on first-person present sleep intent (`is_restful_sleep_attempt_or_session`), keep co-travelling `Vocal_Social` actions active across room transits, and auto-complete or prune satisfied `ongoing_actions` before prompt assembly."
+        )
 
-    if any(k in q_low for k in ("slowed", "hibernat", "skip", "interval", "token", "sync time", "parallel", "thread")):
+    if qf["is_companion_health_query"]:
         inferred_categories.append(
-            "Unfiltered Entity Dispatch & Blocking Post-Narrative Pipelines Across Multi-Tier Simulation Loops"
+            "Cross-Table Character Health Lifecycle Desynchronization Across Anatomical Parts, Timed Conditions, and Actor Prose"
         )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Unified Simulation-Tier Gate Across All LLM Passes): Entity scheduling filters (`sim_tier == 'Active'`, `'Slowed'` modulo `SLOWED_INTERVAL`, `'Hibernating'` skip) MUST be enforced uniformly across ALL LLM pipelines—both autonomous turn generation AND post-turn State Sync actor rosters—unless the entity is co-located or directly referenced in the current turn transcript.",
-            "SYSTEMATIC INVARIANT (Asynchronous Post-Narrative Pipeline Overlap): Decouple user-facing narrative presentation/TTS playback from post-narrative database sync, world event evaluation, and autonomous NPC turns via a background worker thread with stdout buffering (`BackgroundTurnOutputInterceptor`) so I/O-bound post-processing overlaps with playback wait time.",
-        ])
+        inferred_recs.append(
+            "SYSTEMATIC INVARIANT (Cross-Table Health Stage Tracker & Stale Injury Scrubber): Synchronize `character_body_parts`, `character_timed_conditions`, `biological_lifecycles`, and `people` (`disposition`, `current_activity`, `description`) via `derive_character_health_condition_stage` and `scrub_stale_untreated_injury_from_npc_text` so state-sync payloads cannot regress treated characters."
+        )
 
-    if any(k in q_low for k in ("seal", "lever", "breach", "sarcophagus", "libido", "bladder", "hunger", "satisfied")):
+    if qf["is_directive_or_plan_query"]:
         inferred_categories.append(
-            "Narrative-to-Database State Transition Desynchronization & Priority Inversion Between Player Directives and Ambient Hazards"
+            "Unweighted Character Plan Competition & Stale Situational-Need Persistence"
         )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Explicit Mutable State Backing for Narrative Locks): Every narrative obstacle, seal, or environmental hazard must be backed by an explicit, mutable database record (`locations.current_status`, `completed_environmental_transitions`, `equipment_devices`) with deterministic player-action breach/override handlers that auto-create missing rows and transition spatial coordinates.",
-            "SYSTEMATIC INVARIANT (Resolution-First Directive Priority): Player inputs targeting explicit biological needs, emergency levers, or state transitions must be evaluated by a deterministic pre-turn detector that injects a 'Resolution First' system directive and guarantees corresponding DB payload deltas prior to any ambient world events.",
-        ])
+        inferred_recs.append(
+            "SYSTEMATIC INVARIANT (Priority-Weighted Character Plan & Obsolete Situational-Need Pruning): Enforce priority-weighted active objective resolution across `character_plans` and `ongoing_actions` while automatically expiring temporary `situational_needs` once their environmental precondition is resolved."
+        )
 
-    if any(k in q_low for k in ("model", "routing", "world_event", "31b", "latest", "latency")):
+    if any(k in q_low for k in ("filter", "capacity", "saturation", "increment", "meter")) and not inferred_categories:
         inferred_categories.append(
-            "Centralized Task-to-Model Tier Routing & Tag Normalization Across Multi-Model LLM Backends"
+            "Uncoupled Equipment/Stat Capacity Multipliers vs. Fixed-Rate Simulation Tickers"
         )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Declarative Task-Role Routing Table): Route all background, extraction, audit, and world-event tasks through a single declarative `TASK_MODEL_ROUTING_TABLE` mapping task prefixes (`world_event*`, `sync*`, `state_sync*`, `audit*`) to `active_model_routing['sync']` with automatic model-family tag normalization (e.g. bare `latest` -> `<primary_family>:latest`).",
-        ])
-
-    if any(
-        k in q_low
-        for k in (
-            "briefing",
-            "world_setting",
-            "world setting",
-            "photosynthetic",
-            "organism",
-            "demise",
-            "defeated the rival",
-            "biological transformation",
-            "antagonist_status",
-            "deceased",
-            "epoch",
-            "utopia",
-        )
-    ):
-        inferred_categories.insert(
-            0,
-            "Stale Static World-Setting Briefing vs. Mutated Campaign-Level Narrative Epochs & Unpromoted Antagonist/Environmental State Transitions",
-        )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Deterministic World State Epoch & Campaign Briefing Promotion Engine): Whenever narrative turns, player directives, or actor statuses resolve a Campaign-Level Milestone (e.g., demise/defeat/recycling of the primary antagonist or global environmental/biological transformation such as converting The Organism into a photosynthetic ecosystem), deterministically promote the milestone into `campaigns.world_setting`, `campaigns.antagonist_status` ('DECEASED'), `campaign_epochs`, and `scene_milestones` so high-level campaign definitions and startup/resume briefings remain synchronized with live narrative canon.",
-            "SYSTEMATIC INVARIANT (Epoch-Synchronized Startup Recap & Prompt Assembly): Reconcile `campaigns.world_setting` and `campaigns.antagonist_status` against `turn_history`, `people`, `campaign_epochs`, and `scene_milestones` BEFORE generating `[CAMPAIGN CONTEXT BRIEFING]` or assembling turn prompts, force `hostilities_on = False` when `antagonist_status` is non-active ('DECEASED'/'DEFEATED'), and inject recent narrative turns directly into `generate_startup_recap()` so briefings never regress to pre-victory premises.",
-        ])
-
-    if any(
-        k in combined
-        for k in (
-            "conflicting directives",
-            "processing mushrooms",
-            "mushroom processing",
-            "protecting elena",
-            "unanchored narrative imperatives",
-            "directive priority",
-            "single active primary objective",
-            "priority-weighted directive",
-            "directive suppression",
-        )
-    ):
-        inferred_categories.insert(
-            0,
-            "Unanchored Narrative Imperatives ; Unanchored Narrative Imperatives & Lack of Directive Priority Resolution",
-        )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Priority-Weighted Directive System & Single Active Primary Objective Lock): Extend `character_plans` with explicit priority weights (`priority_weight INT DEFAULT 50`), directive categories (`directive_category`), primary-objective flags (`is_primary_objective`), and suppressed-directive ledgers (`suppressed_directives_json`), enforce a `'Single Active Primary Objective'` lock per character so mutually exclusive high-effort tasks cannot execute simultaneously, and execute a deterministic priority-check loop (`if active_directive['priority'] < current_focus['priority'] and is_conflicting_directive(active_directive, current_focus): suppress(active_directive)`) that locks Mortimer Kramer's primary objective to `'Protect Elena & Maintain Verdant Arboretum Stability'` (`priority_weight = 95`, `Emotional_Protection`) and co-locates Elena at `'Transit Hub - Teleporter Aperture'`.",
-            "SYSTEMATIC INVARIANT (Directive Suppression Threshold & Unanchored Environmental Directive Purge): Automatically suppress and purge all mutually exclusive ambient environmental directives below `DIRECTIVE_SUPPRESSION_WEIGHT_THRESHOLD = 60` (specifically `'processing mushrooms'` / `'mushroom processing'` at weight `25`) from `character_plans`, `ongoing_actions`, `situational_needs`, `people.current_activity`, `world_state`, and prompt assembly whenever a high-priority directive (`priority_weight >= 80`, such as `'Protecting Elena'` at `95`) is active, and expose `/fix mushrooms` (`/fix directives`) for immediate manual narrative-context purging.",
-        ])
-
-    if any(
-        k in combined
-        for k in (
-            "teleported into the rival's vault",
-            "rival's vault",
-            "rivals vault",
-            "spatial_anchor_map",
-            "location mirroring",
-            "semantic state collision",
-            "spatial anchor mirroring",
-            "hydraulic slurry spray",
-            "loc102_verdant_arboretum",
-            "loc505_static_symbiotic_vault",
-        )
-    ):
-        inferred_categories.insert(
-            0,
-            "Semantic State Collision / Location Mirroring ; Spatial Anchor Mirroring / Semantic State Collision",
-        )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Spatial Anchor Map & LocationID-Namespaced Environmental States): Decouple physical Location IDs from semantic names via a dedicated `spatial_anchor_map` table (`location_id`, `location_uid`, `physical_name`, `semantic_name`, `namespaced_state`, `is_active_protagonist_anchor`) and prefix environmental state strings with their unique LocationID (`LOC102_VERDANT_ARBORETUM` for `'Transit Hub - Teleporter Aperture'` vs `LOC505_STATIC_SYMBIOTIC_VAULT` for `'The Rival's Vault'`) so distinct physical rooms sharing thematic descriptors ('Verdant Greenery' / 'Symbiotic Flora') never collide.",
-            "SYSTEMATIC INVARIANT (Spatial Anchor Validation Layer & Atomic Anchor Re-Mapping / Cross-Coordinate Event Purge): Prohibit status-string matching (`'Occupied by Protagonist'` or `'Verdant Greenery'`) from triggering location updates during status verification queries; require an explicit transit action (`has_transit_verb` / `has_teleport`) for any spatial move, execute an atomic Anchor Re-Mapping sequence that decouples vacated coordinates (`'The Rival's Vault'`), and purge all `scheduled_world_events` referencing decommissioned coordinates (`'Rival's Sphere'`, `'Vault'`, Event `#212` `'Hydraulic Slurry Spray'`).",
-        ])
-
-    if any(
-        k in combined
-        for k in (
-            "infuse the transit hub with greenery",
-            "attempt to infuse",
-            "botanical infusion",
-            "emerald forest",
-            "static tomb",
-            "funeral hum",
-            "glass-shard suspension",
-            "absolute predatory zenith",
-            "ghost intent",
-            "verdant_arboretum",
-        )
-    ):
-        inferred_categories.insert(
-            0,
-            "Environmental State Regression (Narrative-to-DB Sync Failure) ; Narrative-to-DB Asset Gap (Ghost Intent)",
-        )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Mandatory Post-Narrative Location Transformation Commit & VERDANT_ARBORETUM State-Lock): Whenever a turn's narrative depicts a room-wide environmental transformation (such as the Transit Hub shifting from a 'permanent, static tomb' with a 'funeral hum' to an 'emerald forest' / `VERDANT_ARBORETUM`), execute a mandatory post-turn database commit updating `locations.status = 'VERDANT_ARBORETUM'` and `locations.description` (preserving atmospheric tension elements like static 'glass-shard suspension' without reverting to concussive events), and preserve `'VERDANT_ARBORETUM'` across `set_protagonist_location_authoritative` movement updates.",
-            "SYSTEMATIC INVARIANT (Requirement-Asset Mapping & Ghost-Intent Validation Layer): Enforce a deterministic Requirement-Asset Mapping check (`evaluate_requirement_asset_mapping_and_ghost_intent_gate`) that validates environmental transformation attempts against concrete DB records in `items` ('Botanical Infusion Kit' with status 'Failed/Withered'), `equipment_devices` ('Transit Hub Thermal Sensor Array' thermal detection limits), and numeric `world_state` constants (`absolute_predatory_zenith_thermal_constant = 95.0` / `310.15K`) while synchronizing companion post-extraction state (Elena outside the artificial womb under 'Synchronized Hunt' pressure).",
-        ])
-
-    if any(
-        k in combined
-        for k in (
-            "verdant greenery",
-            "symbiotic_arboretum",
-            "symbiotic arboretum",
-            "verdant_aethelgard_forest",
-            "house of horrors",
-            "fused_monument_of_ruin",
-            "high_grit_industrial_grinder",
-            "heat signature management",
-            "crystalline lattices",
-            "calcified floors",
-            "room state has not transitioned",
-            "state-metadata stagnation",
-        )
-    ):
-        inferred_categories.insert(
-            0,
-            "Environmental State-Metadata Stagnation during Epoch Transitions",
-        )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Environmental Epoch State-Lock & Verdant Symbiotic Arboretum Synchronization): Once a location or sector transitions from a 'Horror/Industrial' epoch to a 'Verdant/Harmony' epoch (e.g. Transit Hub transitioning to Verdant Greenery / Symbiotic Arboretum), deterministically synchronize `world_state` (`transit_hub_atmospheric_state = 'VERDANT_AETHELGARD_FOREST'`, `transit_hub_status = 'SYMBIOTIC_ARBORETUM'`, `aurelian_sector_status = 'STABILIZED_HARMONY_PHOTOSYNTHETIC_ECOSYSTEM'`, `scenario_stage = 'Stabilized Harmony'`), update `locations` (`'Verdant Greenery (Symbiotic Arboretum)'`), and enforce a persistent State-Lock prohibiting narrative regression to 'biological concrete tomb' or 'fused horrors' unless an explicit Cataclysm Event is triggered.",
-            "SYSTEMATIC INVARIANT (Epoch-Transition Cascade Purge of Stale Situational Needs & Incompatible Scheduled World Events): Whenever an environmental or scenario-stage epoch transition occurs (e.g. Horror/Industrial -> Verdant Greenery / Stabilized Harmony), automatically cascade-purge obsolete prior-epoch `situational_needs` records (such as 'Heat Signature Management', 'Crystalline Lattices', and 'calcified floors') and incompatible horror-epoch `scheduled_world_events` (such as ID 211 'raw meat and bile' / 'liquefy geometry') from MariaDB so stale simulation metadata never drags the narrative backward.",
-        ])
-
-    if any(
-        k in combined
-        for k in (
-            "teleporting from place to place",
-            "indicated as the core",
-            "vespera's sanctuary and the industrial sector",
-            "blackout divergence",
-            "state-transition location drift",
-            "spatial state fragmentation",
-            "unanchored location drift",
-            "movement_intent_verified",
-            "movement intent gate",
-            "post-lifecycle completion",
-            "restful sleep",
-            "emergency beacon",
-            "room speakers",
-            "tactical flashlight",
-        )
-    ):
-        inferred_categories.insert(
-            0,
-            "State-Transition Location Drift (Blackout Divergence) ; Spatial State Fragmentation / Unanchored Location Drift",
-        )
-        inferred_recs.insert(
-            0,
-            "SYSTEMATIC INVARIANT (Post-Lifecycle Completion Spatial Validation & Multi-Sector Equipment Consolidation Hook): Execute a deterministic post-lifecycle completion hook (`evaluate_post_lifecycle_spatial_validation_and_equipment_consolidation`) whenever a biological state transition (`biological_lifecycles`, e.g., `'Restful Sleep'`) completes or blackout divergence occurs, forcing an authoritative update to the most recent narrative anchor (`\"Vespera's Sanctuary\"` `LOC204_VESPERAS_SANCTUARY_HARMONY` vs. stale `'The Core'`), consolidating fragmented multi-sector protagonist equipment (`'Emergency Beacon'`, `'Room Speakers'`, `'Tactical Flashlight'` across `'Industrial Sector'`, `'Mortimer''s Private Quarters'`, `'Vespera''s Sanctuary - Velvet Workbench'`, `'The Core'`) to `holder_or_location = 'Mortimer Kramer'`, resolving `'Navigational Stability'` alerts in `pc_tasks`, and locking `'The Core'`, `'Industrial Sector'`, `'Vespera''s Sanctuary'`, and `'Transit Hub'` to `VERDANT_SYMBIOTIC_ARBORETUM_LOCKED`.",
-        )
-        inferred_recs.insert(
-            0,
-            "SYSTEMATIC INVARIANT (Movement Intent Gate & Non-Spatial Turn-Phase Protagonist Location Write Lock): Wrap `set_protagonist_location_authoritative` and protagonist location writes in `upsert_payload` (`world_state.current_location`, `people.location`, `people.anchor_location`, `payload.current_location`) in a deterministic Movement Intent Gate (`evaluate_movement_intent_gate` / `movement_intent_verified = True`), strictly locking the protagonist's location field during non-spatial turn phases (biological lifecycle completions, sleep/rest blackouts, directive updates, status inspections) unless explicit movement intent or an authoritative narrative arrival is verified.",
+        inferred_recs.append(
+            "SYSTEMATIC INVARIANT (Capacity-Normalized Ticker Scaling): Scale continuous accumulation/depletion meters by `delta = base_increment / effective_capacity` resolved from active equipment, skills, and world_state."
         )
 
-    if any(
-        k in combined
-        for k in (
-            "rubber banded",
-            "rubber-banded",
-            "rubberbanding",
-            "rubber-banding",
-            "rubber banding",
-            "expecting to be in",
-            "expected to be in",
-            "should be at",
-            "still indicated as",
-            "central concourse",
-            "mortimer's private quarters",
-            "expected: mortimer's quarters",
-            "mortimer's quarters",
-            "mortimers quarters",
-            "spatial state divergence",
-            "transition state-reversion",
-            "state-sync priority inversion",
-            "narrative-db desync",
-            "user perception: rival's vault",
-        )
-    ):
-        if not any("State-Transition Location Drift" in c for c in inferred_categories):
-            inferred_categories.insert(
-                0,
-                "Transition State-Reversion (Rubberbanding) ; State-Sync Priority Inversion (Narrative Arrival vs. DB Anchor) ; Spatial State Divergence & Narrative Regression",
-            )
-        inferred_recs.insert(
-            0,
-            "SYSTEMATIC INVARIANT (`/analysis` Systematic-vs-Immediate Abstraction Boundary & Category Sanitizer): Enforce a strict abstraction boundary in `extract_and_deinterleave_immediate_and_systemic_fixes` so one-off room/entity-specific data mutations (e.g. force-updating `locations` to `'Central Concourse'`) are automatically routed to `Immediate Problem Fix Recommendations` while general architectural mechanisms (`Narrative Arrival Authority`, atomic transition finalization transactions, location-agnostic spatial anchor pipelines) are promoted to `Systematic Category-Wide Architectural Fix Recommendations`, and strip leaked markdown headings/bullets (`sanitize_broader_problem_category`) from `Consolidated Broader Problem Category`.",
-        )
-        inferred_recs.insert(
-            0,
-            "SYSTEMATIC INVARIANT (Location-Agnostic Narrative Arrival Authority & Atomic Transition Finalization Transaction): Wrap `reconcile_turn_completed_transitions`, `set_protagonist_location_authoritative`, `spatial_anchor_map` active-anchor promotion, and `ongoing_actions` transit purging into a single atomic MariaDB transaction across all station locations (`'Central Concourse'` `LOC105_CENTRAL_CONCOURSE_PROMENADE`, `'Mortimer's Quarters'` `LOC308_MORTIMERS_QUARTERS_SANCTUARY`, `'Transit Hub - Teleporter Aperture'` `LOC102_VERDANT_ARBORETUM`, or any dynamic destination), disambiguate stale-origin complaints (`'still indicated as <OldLoc>, but I should be at <NewLoc>'`) from target destinations, and enforce a location-agnostic Narrative Arrival Authority lock that immediately supersedes prior movement-vector or room-specific locks for a minimum 3-to-5 turn window.",
-        )
-
-    if any(
-        k in combined
-        for k in (
-            "transit hub",
-            "teleporter aperture",
-            "still at the velvet workbench",
-            "tried to go to",
-            "rubber-banding",
-            "rubber banding",
-            "movement vector lock",
-            "narrative state regression",
-        )
-    ):
-        if not any("Rubberbanding" in c or "Rubber-Banding" in c or "Location Drift" in c for c in inferred_categories):
-            inferred_categories.insert(
-                0,
-                "Narrative State Regression / Location Rubber-Banding",
-            )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (5-Turn Movement Vector Lock & Mandatory Immediate DB Commit on Narrative Arrival): Enforce a 5-turn 'Movement Vector Lock' (`MOVEMENT_VECTOR_LOCK_WINDOW_TURNS = 5`) and mandatory immediate MariaDB commit (`people.location`, `people.anchor_location`, `locations.status = 'Occupied by Protagonist'`, `world_state.current_location`, `spatial_registry`) whenever the player or narrative initiates or completes a location transition, prohibiting location rubber-banding back to a previous anchor unless reverse-direction intent is explicitly detected in `player_input`.",
-            "SYSTEMATIC INVARIANT (Authoritative Verification-Delta Bio-Need Sanitizer & Concise 3-Part Robotic Octopus Summary): Sanitize `verification_delta` against authoritative post-turn database state (`sanitize_verification_delta_against_authoritative_state`, eliminating phantom `libido=10` deltas when `libido=0` / `'Relieved (0/100)'`), and enforce concise 3-part Robotic Octopus summaries (`Problem`, `Looked at`, `Fix`) without reciting raw `Consolidated Harness & Database Introspection` slice dumps.",
-        ])
-
-    if any(k in q_low for k in ("banana", "slip", "restraint", "milestone", "plot beat", "deus ex machina")):
-        inferred_categories.append(
-            "Stateless Narrative Plot-Beat Re-Triggering & Missing Persistent Scene Milestone / Event Flag Exhaustion in MariaDB"
-        )
-        inferred_recs.extend([
-            "SYSTEMATIC INVARIANT (Persistent Scene Milestones & Plot-Beat Exhaustion Table): Persist all one-shot scene events, deus ex machina beats, and physical restraint/incapacitation transitions in a dedicated MariaDB `scene_milestones` table (`campaign_id`, `milestone_key`, `timestamp`) queried before every turn generation.",
-            "SYSTEMATIC INVARIANT (Completed Milestones Prompt Prohibition & Deterministic World-State Sync): Inject a 'Completed Milestones' prohibition block into the LLM prompt template (`event_rival_slip = TRUE`, `restraints_status = OPEN`), update co-located NPC/ongoing-action DB state deterministically when a milestone fires, and strictly forbid any milestone in `scene_milestones` from re-occurring unless an explicit 'Reset' trigger is activated.",
-        ])
-
-    # Filter out any inferred_recs that have already been marked as ADDRESSED in `addressed_items`
     if filter_addressed:
         filtered_inferred, _ = filter_addressed_analysis_items(
             inferred_recs,
@@ -20820,25 +24035,31 @@ def infer_broader_problem_category_and_systematic_fixes(
             include_codebase_addressed=include_codebase_addressed,
         )
         if not filtered_inferred and not recs:
-            if inferred_recs:
-                filtered_inferred, _ = filter_addressed_analysis_items(
-                    inferred_recs,
-                    addressed_items=addressed_items,
-                    include_codebase_addressed=False,
-                )
-            if not filtered_inferred:
-                filtered_inferred = [
-                    "SYSTEMATIC INVARIANT (Movement Intent Gate & Non-Spatial Turn-Phase Protagonist Location Write Lock): Wrap `set_protagonist_location_authoritative` and protagonist location writes in `upsert_payload` (`world_state.current_location`, `people.location`, `people.anchor_location`, `payload.current_location`) in a deterministic Movement Intent Gate (`evaluate_movement_intent_gate` / `movement_intent_verified = True`), strictly locking the protagonist's location field during non-spatial turn phases (biological lifecycle completions, sleep/rest blackouts, directive updates, status inspections) unless explicit movement intent or an authoritative narrative arrival is verified."
-                ]
+            filtered_inferred = [
+                f"SYSTEMATIC INVARIANT (Prompt-Anchored Deterministic State Guard for '{_clip(str(query_text or 'Active Query').strip(), 80)}'): Enforce deterministic pre-prompt and post-sync invariants across the exact MariaDB tables and simulation hooks implicated by the analysis prompt so LLM narrative or state-sync drift cannot override authoritative campaign state."
+            ]
+            filtered_inferred, _ = filter_addressed_analysis_items(
+                filtered_inferred,
+                addressed_items=addressed_items,
+                include_codebase_addressed=False,
+            )
     else:
         filtered_inferred = list(inferred_recs)
 
     if not inferred_categories:
         inferred_categories.append(
-            "Cross-Layer Deterministic Invariant Enforcement & Consumable Event Lifecycle Management"
+            "Cross-Layer Narrative-to-Database State Invariant Desynchronization"
         )
 
-    if not category:
+    if inferred_categories and (
+        not category
+        or "cross-layer deterministic invariant" in category.lower()
+        or (
+            (qf["is_world_state_regression_or_epoch_query"] or qf["is_antagonist_neutralization_query"])
+            and ("rubber" in category.lower() or "spatial" in category.lower())
+            and not qf["is_spatial_divergence_query"]
+        )
+    ):
         category = " ; ".join(inferred_categories)
     category = sanitize_broader_problem_category(category)
     for r in filtered_inferred:
@@ -20929,7 +24150,7 @@ def _deduplicate_and_consolidate_analysis_items(
         if drop_low_signal_stubs:
             s_no_slice = _VERBOSE_INTROSPECTION_SLICE_DUMP_RE.sub(" ", s).strip()
             if not s_no_slice or re.match(
-                r"^(?:(?:\[Pass\s*#\d+\]\s*)?(?:Inspected\s+(?:domain\s+telemetry|MariaDB\s*&\s*harness\s+slices).*|Consistent\.?|Examined\s+full\s+harness.*))$",
+                r"^(?:(?:\[Pass\s*#\d+\]\s*)?(?:Inspected\s+(?:domain\s+telemetry|MariaDB\s*&\s*harness\s+slices).*|Consistent\.?|Examined\s+full\s+harness.*|Examined\s+[a-z0-9_,\s]+\s+tables\s+and\s+harness\s+state\s+for\s+'.*|Cross-checked\s+narrative\s+turn\s+history\s+against\s+[a-z0-9_,\s]+\s+tables\.?))$",
                 s,
                 re.IGNORECASE,
             ):
@@ -21097,19 +24318,12 @@ def _is_too_specific_immediate_data_patch_statement(text: str) -> bool:
             low,
         )
     )
-    mentions_specific_instance_only = any(
-        inst in low
-        for inst in (
-            "'central concourse'",
-            "\"central concourse\"",
-            "'mortimer's private quarters'",
-            "\"mortimer's private quarters\"",
-            "'mortimer's quarters'",
-            "\"mortimer's quarters\"",
-            "related to this movement",
-            "for the player character to",
-            "treating 'the core' as a stale",
-            "consolidate all equipment fragmented across 'the core'",
+    mentions_specific_instance_only = bool(
+        re.search(
+            r"\b(?:where\s+(?:location_id|person_id|item_id|sched_event_id)\s*=|"
+            r"set\s+(?:location|anchor_location|current_location|holder_or_location)\s*=\s*['\"]|"
+            r"related\s+to\s+this\s+movement|for\s+the\s+player\s+character\s+to)\b",
+            low,
         )
     )
     if is_point_mutation_or_verification or (
@@ -21216,10 +24430,10 @@ def _is_systemic_analysis_statement(text: str) -> bool:
 
 def _is_non_technical_story_advice_statement(text: str) -> bool:
     """
-    Returns True if an `/analysis` advice bullet is pure in-world gameplay/story coaching,
+    Returns True if an `/analysis` advice bullet is pure in-world gameplay/story/creative-writing coaching,
     a bare markdown section heading (e.g., `### 1. Current State Validation`), a truncated mid-clause
-    fragment (e.g. ending with `'expires at turn'`), or non-technical status-observation / narrative-focus
-    commentary rather than a concrete code, database, or architectural fix recommendation.
+    fragment, or non-technical status-observation / narrative-focus commentary rather than a concrete
+    code, database, or architectural fix recommendation.
     """
     s = (text or "").strip()
     if not s:
@@ -21227,68 +24441,529 @@ def _is_non_technical_story_advice_statement(text: str) -> bool:
     if re.match(r"^#{1,6}\s+[^:]+$", s):
         return True
     low = s.lower()
-    # Session #36 Fix: Filter out truncated mid-clause fragments and status-observation / narrative-focus commentary
     if re.search(r"\b(?:expires\s+at\s+turn|until\s+the\s+movement\s+vector\s+lock\s+expires\s+at\s+turn)\s*\.?$", low):
         return True
-    if any(
-        obs_phrase in low
-        for obs_phrase in (
-            "the spatial state is currently synchronized",
-            "environmental consistency is high",
-            "the system should now focus on the interaction between",
-            "mortimer's cognitive dissonance regarding 'mushroom processing' has been resolved",
-            "no active ongoing_actions are causing transit loops",
-        )
-    ):
-        return True
-    # Session #34 Fix: Explicitly detect non-technical narrative-epoch / thematic commentary
-    # even when it contains words like "status", "locked", or "directive" without any code/DB targets.
-    has_code_or_db_anchor = bool(
+
+    # Session #47 Creative-Writing / Roleplay / Sensory Prose Coaching Filter:
+    # Reject bullets like "Lean into this shift in the narrative", "her reaction should be felt... as an emotional wave",
+    # "reflect her unique nature", "sensory contrast", etc. unless anchored to an actual code/DB table/function.
+    creative_story_coaching_phrases = (
+        "lean into this shift",
+        "in the narrative",
+        "sensory contrast",
+        "emotional wave",
+        "should be felt",
+        "reflect her unique nature",
+        "dramatic tension",
+        "narrative tension",
+        "character arc",
+        "emotional resonance",
+        "thematic contrast",
+        "narrative beats should",
+        "ensure future narrative prompts maintain this",
+        "the environment has successfully transitioned into",
+        "shifting away from the 'industrial grinder'",
+        "symbiotic, eerie stillness",
+        "mortimer's primary objective is now locked to elena's protection",
+        "the spatial state is currently synchronized",
+        "environmental consistency is high",
+        "the system should now focus on the interaction between",
+        "mortimer's cognitive dissonance regarding 'mushroom processing' has been resolved",
+        "no active ongoing_actions are causing transit loops",
+        "maintain high engagement",
+        "keep an eye on your",
+        "continue exploring",
+        "enjoy the ",
+    )
+
+    has_strict_code_or_db_anchor = bool(
         "`" in s
         or re.search(r"\b[a-z]+_[a-z0-9_]+\b", s)
         or any(
             k in low
             for k in (
-                "sql", "table", "column", "mariadb", "database", "db", "function", "method",
-                "schema", "pydantic", "json", "hook", "invariant", "handler", "endpoint",
-                "class", "people.", "locations.", "world_state", "ongoing_actions",
-                "character_plans", "spatial_anchor", "synapse_anchors", "turn_history",
+                "sql", "table", "column", "mariadb", "database", "function", "method",
+                "schema", "pydantic", "regex", "invariant", "handler", "endpoint",
+                "people.", "locations.", "world_state", "ongoing_actions", "biological_needs",
+                "surface_contaminants", "character_plans", "spatial_anchor", "spatial_registry",
+                "coord_x", "coord_y", "coord_z",
             )
         )
     )
-    if not has_code_or_db_anchor:
-        if any(
-            phrase in low
-            for phrase in (
-                "the environment has successfully transitioned into",
-                "ensure future narrative prompts maintain this",
-                "narrative beats should reflect this shift",
-                "shifting away from the 'industrial grinder'",
-                "symbiotic, eerie stillness",
-                "mortimer's primary objective is now locked to elena's protection",
-                "maintain high engagement",
-                "keep an eye on your",
-                "continue exploring",
-                "enjoy the ",
+    if any(cp in low for cp in creative_story_coaching_phrases) and not has_strict_code_or_db_anchor:
+        return True
+    if re.search(
+        r"\b(?:narrate\s+her|describe\s+how\s+(?:he|she|they)\s+feel|emphasize\s+the\s+emotional|portray\s+her|let\s+the\s+scene\s+breathe|sensory\s+details?\s+of)\b",
+        low,
+    ) and not has_strict_code_or_db_anchor:
+        return True
+    if not has_strict_code_or_db_anchor:
+        if not any(
+            w in low
+            for w in (
+                "refactor", "implement", "execute", "sql", "table", "column",
+                "function", "method", "thread", "buffer", "flush", "watchdog", "timeout", "interceptor",
+                "pipeline", "schema", "pydantic", "json", "hook", "invariant",
+                "queue", "mariadb", "database", "reconcil", "layer", "handler", "endpoint", "class",
             )
         ):
             return True
-    if has_code_or_db_anchor:
-        return False
-    if any(
-        w in low
-        for w in (
-            "update", "modify", "refactor", "implement", "add", "execute", "sql", "table", "column",
-            "function", "method", "thread", "buffer", "flush", "watchdog", "timeout", "interceptor",
-            "pipeline", "schema", "pydantic", "json", "prompt", "hook", "invariant", "trigger",
-            "queue", "status", "flag", "mariadb", "database", "db", "tts", "stdout", "sync",
-            "audit", "reconcil", "layer", "handler", "endpoint", "class",
-        )
-    ):
-        return False
-    if re.match(r"^(?:maintain\s+high\s+engagement|keep\s+an\s+eye\s+on\s+your|continue\s+exploring|enjoy\s+the\s+|the\s+environment\s+has\s+successfully\s+transitioned)", low):
-        return True
     return False
+
+
+_QUERY_FOCUS_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "have", "has", "had", "been", "were", "was",
+    "are", "into", "unto", "appear", "appears", "seem", "seems", "notice", "noticed", "when", "while",
+    "even", "also", "very", "long", "time", "after", "mostly", "never", "stay", "stayed", "their",
+    "there", "they", "them", "our", "we", "you", "could", "would", "should", "make", "sometimes",
+    "almost", "ignoring", "query", "player", "character", "characters", "attempting", "attempted",
+    "believe", "aware", "least", "built", "created", "some", "such",
+})
+
+
+def decompose_analysis_query_focus(query_text: str) -> Dict[str, Any]:
+    """
+    Dynamic Query-Intent Decomposer for `/analysis`:
+    Extracts concrete subject tokens and diagnostic facets strictly from `query_text`
+    with zero hardcoded campaign-specific character, item, or location names.
+    """
+    q_raw = str(query_text or "").strip()
+    q_low = re.sub(r"['’`]", "'", q_raw.lower())
+    raw_words = re.findall(r"[a-z0-9_]{3,}", re.sub(r"['’`]", "", q_low))
+    focus_tokens = [w for w in raw_words if w not in _QUERY_FOCUS_STOPWORDS]
+
+    has_new_vs_old_room = bool(re.search(r"\bnew\s+[a-z0-9_-]+", q_low) and re.search(r"\bold\s+[a-z0-9_-]+", q_low))
+    is_dup_location = has_new_vs_old_room or any(
+        p in q_low
+        for p in (
+            "built a new room",
+            "new room for",
+            "created a new",
+            "two instances",
+            "at least two",
+            "multiple instances",
+            "overlapping",
+            "coordinates",
+            "stepped into the old",
+            "entered her old",
+            "entered his old",
+            "entered the old",
+            "wrong instance",
+        )
+    )
+    is_world_state_regression = any(
+        p in q_low
+        for p in (
+            "world state",
+            "world_state",
+            "world setting",
+            "world_setting",
+            "reverting",
+            "reverted",
+            "former state",
+            "state of horror",
+            "horror",
+            "verdant",
+            "photosynthetic",
+            "symbiotic",
+            "arboretum",
+            "utopia",
+            "epoch",
+            "transitioned to",
+            "cleansed",
+            "purified",
+            "terraformed",
+        )
+    )
+    is_antagonist_neutralization = any(
+        p in q_low
+        for p in (
+            "antagonist",
+            "incapacitated",
+            "comatose",
+            "subdued",
+            "captured",
+            "imprisoned",
+            "pacified",
+            "neutralized",
+            "defeated",
+            "deceased",
+            "antagonist_status",
+            "hostilities",
+        )
+    )
+    is_spatial_divergence = any(
+        p in q_low
+        for p in (
+            "rubber banded",
+            "rubber-banded",
+            "rubberbanding",
+            "rubber banding",
+            "rubber-banding",
+            "expecting to be in",
+            "expected to be in",
+            "should be at",
+            "should be in",
+            "still indicated as",
+            "current location is indicated as",
+            "teleporting from place to place",
+            "teleported back",
+            "wrong location",
+            "wrong room",
+            "position tracking",
+            "position log",
+        )
+    )
+    is_bio_hygiene_nutrition = any(
+        p in q_low
+        for p in (
+            "bladder",
+            "solids",
+            "nutritional",
+            "nutrition",
+            "/needs",
+            "hygiene",
+            "hygeine",
+            "contaminant",
+            "sweat",
+            "grease",
+            "dead skin",
+            "enclosed suit",
+            "sulphur",
+            "sulfur",
+            "tinged with copper",
+            "copper",
+            "hunger",
+            "thirst",
+            "filth",
+            "libido",
+            "[-] energy",
+        )
+    )
+    is_sleep_or_ongoing = any(
+        p in q_low
+        for p in (
+            "slept",
+            "asleep",
+            "awakened",
+            "wakefulness",
+            "sleeping",
+            "ongoing_actions",
+            "ongoing action",
+            "walking and talking",
+            "moved time forward",
+            "arrival_completed",
+            "state_change_event",
+        )
+    )
+    is_companion_health = any(
+        p in q_low
+        for p in (
+            "not getting healthier",
+            "getting healthier",
+            "health condition",
+            "combat medic",
+            "injured",
+            "healing",
+            "anatomical",
+            "body_parts",
+        )
+    )
+    is_output_or_tts = any(
+        p in q_low
+        for p in (
+            "turn response text does not appear",
+            "text-to-speech",
+            "tts does not play",
+            "/screenplay",
+            "output buffer",
+            "responses seem to get lost",
+        )
+    )
+    is_directive_or_plan = any(
+        p in q_low
+        for p in (
+            "conflicting directives",
+            "directive priority",
+            "character_plans",
+            "primary objective",
+            "situational need",
+        )
+    )
+
+    return {
+        "raw_query": q_raw,
+        "normalized_query": q_low,
+        "focus_tokens": sorted(set(focus_tokens)),
+        "is_world_state_regression_or_epoch_query": is_world_state_regression,
+        "is_antagonist_neutralization_query": is_antagonist_neutralization,
+        "is_spatial_divergence_query": is_spatial_divergence,
+        "is_duplicate_location_instance_query": is_dup_location,
+        "is_bio_excretion_nutrition_hygiene_query": is_bio_hygiene_nutrition,
+        "is_sleep_or_ongoing_action_query": is_sleep_or_ongoing,
+        "is_companion_health_query": is_companion_health,
+        "is_output_or_tts_query": is_output_or_tts,
+        "is_directive_or_plan_query": is_directive_or_plan,
+    }
+
+
+def score_analysis_item_query_relevance(item_text: str, query_focus: Dict[str, Any]) -> float:
+    """
+    Computes how strongly an `/analysis` recommendation addresses `query_focus` (`0.0` = off-topic drift,
+    `1.0` = directly addresses the queried state/tables/subsystems). Penalizes unqueried subsystem drift.
+    """
+    s_low = re.sub(r"['’`]", "", str(item_text or "").lower())
+    if not s_low:
+        return 0.0
+    focus_toks = set(query_focus.get("focus_tokens") or [])
+    if not focus_toks:
+        return 1.0
+    item_words = set(re.findall(r"[a-z0-9_]{3,}", s_low))
+    direct_hits = focus_toks & item_words
+    score = len(direct_hits) / float(max(1, min(4, len(focus_toks))))
+
+    if query_focus.get("is_world_state_regression_or_epoch_query"):
+        if any(
+            k in s_low
+            for k in (
+                "world_state",
+                "world_setting",
+                "campaign_epochs",
+                "scene_milestones",
+                "verdant",
+                "horror",
+                "epoch",
+                "atmosphere",
+                "scheduled_world_events",
+                "detect_evolved_world_epoch_state",
+                "evaluate_world_state_epoch",
+                "annotate_or_scrub_superseded_horror",
+            )
+        ):
+            score += 0.55
+    if query_focus.get("is_antagonist_neutralization_query"):
+        if any(
+            k in s_low
+            for k in (
+                "antagonist",
+                "incapacitated",
+                "neutraliz",
+                "hostilities",
+                "antagonist_status",
+                "antagonist_focus",
+                "compute_antagonist_focus_and_posture",
+                "classify_antagonist_neutralization_state",
+                "generate_antagonist_move",
+            )
+        ):
+            score += 0.55
+    if query_focus.get("is_duplicate_location_instance_query"):
+        if any(k in s_low for k in ("instance", "qualifier", "coord_x", "overlapping", "locations_are_colocated", "resolve_non_overlapping", "locations_have_conflicting")):
+            score += 0.65
+    if query_focus.get("is_bio_excretion_nutrition_hygiene_query"):
+        if any(k in s_low for k in ("bladder", "solids", "macro_balance", "micro_status", "calories_kcal", "filth", "contaminant", "sweat", "sebum", "dead skin", "sulphur", "sulfur", "copper", "cupric")):
+            score += 0.65
+    if query_focus.get("is_spatial_divergence_query"):
+        if any(k in s_low for k in ("current_location", "anchor_location", "movement_intent", "set_protagonist_location", "ongoing_actions", "spatial_anchor")):
+            score += 0.55
+
+    # Penalize unqueried spatial/quarters/equipment consolidation drift when the user did NOT ask about spatial drift
+    if not query_focus.get("is_spatial_divergence_query") and not query_focus.get("is_duplicate_location_instance_query"):
+        if any(
+            drift_kw in s_low
+            for drift_kw in (
+                "rubberbanding",
+                "rubber-banding",
+                "movement_intent_verified",
+                "movement vector lock",
+                "consolidate fragmented multi-sector",
+                "emergency beacon",
+                "tactical flashlight",
+                "room speakers",
+                "quarters",
+            )
+        ) and "quarters" not in focus_toks:
+            score -= 0.65
+
+    # Penalize unqueried bio/hygiene drift when the user did NOT ask about bio_needs
+    if not query_focus.get("is_bio_excretion_nutrition_hygiene_query"):
+        if any(drift_kw in s_low for drift_kw in ("bladder", "solids", "surface_contaminants", "sebum", "calories_kcal")):
+            score -= 0.55
+
+    return max(0.0, min(1.0, round(score, 3)))
+
+
+def build_query_targeted_live_db_diagnostics(
+    query_text: str,
+    full_state: Optional[Dict[str, Any]] = None,
+    selected_domains: Optional[List[str]] = None,
+) -> Dict[str, str]:
+    """
+    Prompt-Driven Live MariaDB Anomaly Pre-Inspector for `/analysis`:
+    Coerces `world_state` accurately whether stored as `List[Dict]` or `Dict`, always surfaces the
+    authoritative `world_state.current_location`, and emits ONLY the table diagnostics relevant to
+    `decompose_analysis_query_focus(query_text)` (never dumping unrelated BioNeeds or coordinate
+    clusters when the user asked about world-state horror regression or antagonist incapacitation).
+    """
+    st = full_state or {}
+    qf = decompose_analysis_query_focus(query_text)
+    focus_set = set(qf.get("focus_tokens") or [])
+    dom_set = set(selected_domains or [])
+    camp = st.get("campaign") if isinstance(st.get("campaign"), dict) else {}
+    ws = _coerce_world_state_mapping(st.get("world_state"))
+    locs = [lr for lr in (st.get("locations") or []) if isinstance(lr, dict)]
+    people = [pr for pr in (st.get("people") or []) if isinstance(pr, dict)]
+    epochs = [ep for ep in (st.get("campaign_epochs") or []) if isinstance(ep, dict)]
+    milestones = [ms for ms in (st.get("scene_milestones") or []) if isinstance(ms, dict)]
+    sched_events = [ev for ev in (st.get("scheduled_world_events") or []) if isinstance(ev, dict)]
+    bn = st.get("bio_needs") if isinstance(st.get("bio_needs"), dict) else {}
+    contams = [cr for cr in (st.get("surface_contaminants") or []) if isinstance(cr, dict)]
+
+    cur_ws_loc = str(ws.get("current_location") or "").strip()
+    if not cur_ws_loc and camp:
+        pc_nm_low = str(camp.get("character_name") or "").strip().lower()
+        for pr in people:
+            if pc_nm_low and str(pr.get("name") or "").strip().lower() == pc_nm_low:
+                cur_ws_loc = str(pr.get("location") or "").strip()
+                break
+
+    anomalies: List[str] = []
+
+    # 1. World-state / Epoch / Horror-regression inspection (when queried)
+    if qf["is_world_state_regression_or_epoch_query"] or "world_state_and_settings" in dom_set:
+        if camp and (qf["is_world_state_regression_or_epoch_query"] or qf["is_antagonist_neutralization_query"]):
+            anomalies.append(
+                f"Campaign Setting & Antagonist Header: world_setting='{_clip(str(camp.get('world_setting') or ''), 160)}', "
+                f"antagonist='{camp.get('antagonist_name') or 'None'}' (status='{camp.get('antagonist_status') or 'Active'}', "
+                f"hostilities_active={bool(camp.get('antagonist_hostilities_active'))}, focus={camp.get('antagonist_focus')})"
+            )
+        env_ws_pairs = [
+            f"{k}='{_clip(str(v), 90)}'"
+            for k, v in ws.items()
+            if any(
+                tok in k.lower() or tok in str(v).lower()
+                for tok in ("epoch", "verdant", "horror", "atmosphere", "ecosystem", "scenario_stage", "antagonist", "status", "harmony", "flora", "photosynthetic")
+            )
+            and k != "current_location"
+        ]
+        if env_ws_pairs:
+            anomalies.append(f"Relevant `world_state` keys: [{'; '.join(env_ws_pairs[:6])}]")
+        if epochs and qf["is_world_state_regression_or_epoch_query"]:
+            ep_desc = "; ".join(f"#{e.get('epoch_number')}: '{e.get('title')}'" for e in epochs[-3:])
+            anomalies.append(f"Recent `campaign_epochs`: [{ep_desc}]")
+        if milestones and qf["is_world_state_regression_or_epoch_query"]:
+            ms_desc = "; ".join(f"'{m.get('milestone_key')}'" for m in milestones[-4:])
+            anomalies.append(f"Active `scene_milestones`: [{ms_desc}]")
+
+    # 2. Antagonist & Actor inspection (when queried)
+    if qf["is_antagonist_neutralization_query"] and people:
+        antag_nm_low = str(camp.get("antagonist_name") or "").strip().lower()
+        antag_people = [
+            p for p in people
+            if (antag_nm_low and str(p.get("name") or "").strip().lower() == antag_nm_low)
+            or "antagonist" in str(p.get("role") or "").lower()
+            or "rival" in str(p.get("name") or "").lower()
+        ]
+        if antag_people:
+            ap_desc = "; ".join(
+                f"'{p.get('name')}' (role='{p.get('role')}', loc='{p.get('location')}', disp='{_clip(str(p.get('disposition') or ''), 60)}', act='{_clip(str(p.get('current_activity') or ''), 70)}', tier='{p.get('sim_tier')}')"
+                for p in antag_people[:3]
+            )
+            anomalies.append(f"Antagonist rows in `people`: [{ap_desc}]")
+
+    # 3. Current location + query-matched or stale-horror locations
+    generic_loc_ignore = {"station", "world", "state", "former", "reverting", "transitioned", "happening"}
+    specific_loc_tokens = focus_set - generic_loc_ignore
+    matched_loc_rows: List[Dict[str, Any]] = []
+    stale_horror_locs: List[str] = []
+    horror_probe_re = re.compile(
+        r"\b(?:horror|visceral|gore|flesh[\s-]wall|bile|slurry|predatory|nightmare|screaming|calcified\s+tomb|consuming\s+the\s+inhabitants)\b",
+        re.IGNORECASE,
+    )
+    for lr in locs:
+        nm = str(lr.get("name") or "").strip()
+        if not nm:
+            continue
+        if cur_ws_loc and nm.lower() == cur_ws_loc.lower():
+            matched_loc_rows.insert(0, lr)
+            continue
+        nm_words = set(re.findall(r"[a-z0-9_]{3,}", re.sub(r"['’`]", "", nm.lower())))
+        if specific_loc_tokens and (specific_loc_tokens & nm_words):
+            matched_loc_rows.append(lr)
+        if qf["is_world_state_regression_or_epoch_query"]:
+            l_blob = f"{lr.get('status', '')} {lr.get('description', '')}"
+            if horror_probe_re.search(l_blob):
+                stale_horror_locs.append(f"'{nm}' (status='{_clip(str(lr.get('status') or ''), 48)}')")
+
+    if matched_loc_rows:
+        loc_desc = "; ".join(
+            f"'{r.get('name')}' (status='{_clip(str(r.get('status') or ''), 56)}')"
+            for r in matched_loc_rows[:5]
+        )
+        anomalies.append(f"Active / query-matched `locations`: [{loc_desc}]")
+    if stale_horror_locs:
+        anomalies.append(f"Locations still carrying pre-epoch horror prose/status: [{'; '.join(stale_horror_locs[:5])}]")
+
+    # 4. Scheduled world events check when world-state regression or events queried
+    if (qf["is_world_state_regression_or_epoch_query"] or qf["is_antagonist_neutralization_query"]) and sched_events:
+        active_ev = [
+            f"#{ev.get('sched_event_id')} '{ev.get('event_name')}' (status='{ev.get('status')}', entities='{ev.get('affected_entities')}')"
+            for ev in sched_events
+            if str(ev.get("status") or "").strip().lower() not in ("completed", "cancelled", "resolved", "prevented", "expired", "deleted")
+        ]
+        if active_ev:
+            anomalies.append(f"Pending `scheduled_world_events`: [{'; '.join(active_ev[:4])}]")
+
+    # 5. Overlapping 3D coordinate clusters ONLY when duplicate-instance / overlap / spatial query
+    if qf["is_duplicate_location_instance_query"] or any(t in focus_set for t in ("coord", "coordinate", "coordinates", "overlap", "overlapping", "cluster")):
+        coord_buckets: Dict[Tuple[float, float, float], List[str]] = {}
+        for lr in locs:
+            nm = str(lr.get("name") or "").strip()
+            if not nm:
+                continue
+            cx = round(_safe_float(lr.get("coord_x"), 0.0), 1)
+            cy = round(_safe_float(lr.get("coord_y"), 0.0), 1)
+            cz = round(_safe_float(lr.get("coord_z"), 0.0), 1)
+            coord_buckets.setdefault((cx, cy, cz), []).append(nm)
+        overlapping_clusters = [
+            f"coord={coords}: {names}"
+            for coords, names in coord_buckets.items()
+            if len(names) >= 2
+        ]
+        if overlapping_clusters:
+            anomalies.append(f"Overlapping 3D coordinate clusters in `locations`: {'; '.join(overlapping_clusters[:3])}")
+
+    # 6. BioNeeds & surface_contaminants ONLY when bio/hygiene/nutrition is relevant to the query
+    if bn and (qf["is_bio_excretion_nutrition_hygiene_query"] or "bio_and_situational_needs" in dom_set):
+        anomalies.append(
+            f"BioNeeds snapshot: bladder={bn.get('bladder')}, solids={bn.get('solids')}, hunger={bn.get('hunger')}, "
+            f"thirst={bn.get('thirst')}, filth={bn.get('filth')} ('{bn.get('hygiene_word')}'), "
+            f"kcal={bn.get('calories_kcal')}, active_surface_contaminants={len(contams)}"
+        )
+
+    # 7. Corrupted NPC locations ONLY when spatial/sleep/corrupted-location query
+    if qf["is_spatial_divergence_query"] or qf["is_sleep_or_ongoing_action_query"]:
+        bad_people = [
+            f"{p.get('name')}->'{p.get('location')}'"
+            for p in people
+            if is_corrupted_or_non_spatial_location(str(p.get("location") or ""))
+        ]
+        if bad_people:
+            anomalies.append(f"Corrupted NPC locations in `people`: {', '.join(bad_people[:6])}")
+
+    dom_str = ", ".join(selected_domains or ["world_state_and_settings", "campaign_and_clock", "locations_and_transitions", "people_and_groups"])
+    brief = (
+        f"Query Focus Tokens={qf['focus_tokens']} | world_state.current_location='{cur_ws_loc}' | "
+        + (" | ".join(anomalies) if anomalies else "No off-canon table anomalies detected in targeted slices.")
+    )
+    consistency = (
+        f"Cross-checked query '{_clip(str(query_text or '').strip(), 120)}' at current_location='{cur_ws_loc}' against MariaDB slices ({dom_str}): "
+        + (" ; ".join(anomalies) if anomalies else f"verified authoritative `world_state.current_location = '{cur_ws_loc}'`.")
+    )
+    return {
+        "anomaly_brief": brief,
+        "consistency_summary": consistency,
+    }
 
 
 def evaluate_analysis_query_intent_alignment_and_anti_drift(
@@ -21299,38 +24974,27 @@ def evaluate_analysis_query_intent_alignment_and_anti_drift(
     broader_category: str = "",
 ) -> Dict[str, Any]:
     """
-    Session #34, #35 & #36 `/analysis` Query-Intent Anchoring, Anti-Drift & Abstraction-Boundary Engine:
-    - Inspects the user's `/analysis` query (`query_text`) and `narrative_vs_db_consistency` findings.
-    - Filters out non-technical story/epoch commentary (`_is_non_technical_story_advice_statement`),
-      truncated fragments, and contradictory stale-origin lock bullets (e.g. "Maintain the 'Narrative Arrival Authority'
-      for the Core location..." when `'The Core'` is the complained-about stale DB location).
-    - Enforces the Systematic-vs-Immediate Abstraction Boundary: demotes any one-off room/entity-specific
-      data patch (`_is_too_specific_immediate_data_patch_statement`) out of `systemic_fixes` into `immediate_fixes`,
-      and promotes any general architectural mechanism (`_is_systemic_analysis_statement`) out of `immediate_fixes`
-      into `systemic_fixes`.
+    Prompt-Driven `/analysis` Query-Intent Alignment, Anti-Drift & Abstraction-Boundary Engine:
+    - Anchors strictly to `decompose_analysis_query_focus(query_text)` (never allowing generic words in
+      `consistency_findings` or legacy categories to hijack the diagnosis into unqueried rooms or subsystems).
+    - Contains zero hardcoded campaign-specific character, item, or location names.
+    - Prunes off-topic recommendations (`score_analysis_item_query_relevance < 0.22`) across ALL queries.
+    - Routes point data mutations to `immediate_fixes` and reusable architectural guards to `systemic_fixes`.
     """
-    q_low = (query_text or "").strip().lower()
-    c_low = (consistency_findings or "").strip().lower()
+    query_focus = decompose_analysis_query_focus(query_text)
     cat_str = sanitize_broader_problem_category(broader_category)
-    combined = f"{q_low} {c_low} {cat_str.lower()}"
 
-    # Detect if a stale indicated location (like 'The Core') is being complained about
-    stale_origin_match = STALE_INDICATED_LOCATION_COMPLAINT_REGEX.search(f"{query_text}\n{consistency_findings}")
+    stale_origin_match = STALE_INDICATED_LOCATION_COMPLAINT_REGEX.search(str(query_text or ""))
     stale_origin_low = (stale_origin_match.group(1) or "").strip().lower() if stale_origin_match else ""
 
     def _is_contradictory_stale_origin_lock_bullet(bullet: str) -> bool:
         b_low = (bullet or "").strip().lower()
         if not stale_origin_low:
             return False
-        if (
-            "maintain the 'narrative arrival authority' for" in b_low
-            or "maintain the \"narrative arrival authority\" for" in b_low
-        ) and (
-            stale_origin_low in b_low
-            or (stale_origin_low.startswith("the ") and stale_origin_low[4:] in b_low)
-        ):
-            return True
-        return False
+        return (
+            ("maintain the 'narrative arrival authority' for" in b_low or 'maintain the "narrative arrival authority" for' in b_low)
+            and stale_origin_low in b_low
+        )
 
     surviving_imm: List[str] = []
     surviving_sys: List[str] = []
@@ -21353,116 +25017,142 @@ def evaluate_analysis_query_intent_alignment_and_anti_drift(
         else:
             surviving_sys.append(s_it)
 
-    is_spatial_rubberband_or_divergence = any(
-        k in combined
-        for k in (
-            "rubber banded",
-            "rubber-banded",
-            "rubberbanding",
-            "rubber banding",
-            "rubber-banding",
-            "expecting to be in",
-            "expected to be in",
-            "should be at",
-            "still indicated as",
-            "current location is indicated as",
-            "teleporting from place to place",
-            "blackout divergence",
-            "state-transition location drift",
-            "spatial state fragmentation",
-            "unanchored location drift",
-            "central concourse",
-            "mortimer's private quarters",
-            "expected: mortimer's quarters",
-            "mortimer's quarters",
-            "spatial state divergence",
-            "transition state-reversion",
-            "state-sync priority inversion",
-            "narrative-db desync",
-            "user perception: rival's vault",
-            "teleported into",
-            "still at the",
-        )
-    )
-
-    imm_mentions_spatial = any(
-        any(
-            tok in it.lower()
-            for tok in (
-                "location", "anchor_location", "current_location", "quarters", "concourse", "transit hub",
-                "vespera's sanctuary", "the core", "industrial sector", "rival's vault", "rubber", "spatial",
-                "coordinate_ledger", "reconcile_environmental_epoch", "set_protagonist_location", "ongoing_actions",
-            )
-        )
-        for it in surviving_imm
-    )
-
     drift_detected = False
-    expected_dest = (
-        detect_expected_or_quarters_destination_from_context(
-            player_input=query_text,
-            narrative_text=consistency_findings,
-        )
-        or (
-            "Vespera's Sanctuary"
-            if "vespera's sanctuary" in combined
-            else ("Central Concourse" if "central concourse" in combined else "Mortimer's Quarters")
-        )
-    )
-    expected_loc_id = resolve_deterministic_location_id(0, expected_dest)
-    if "vespera" in expected_dest.lower():
-        expected_base_st = "VESPERAS_SANCTUARY_HARMONY"
-    elif "concourse" in expected_dest.lower():
-        expected_base_st = "CENTRAL_CONCOURSE_PROMENADE"
-    elif "quarter" in expected_dest.lower():
-        expected_base_st = "MORTIMERS_QUARTERS_SANCTUARY"
-    else:
-        expected_base_st = "OCCUPIED_BY_PROTAGONIST"
-    expected_ns = format_namespaced_location_state(expected_loc_id, expected_dest, expected_base_st)
+    if query_focus.get("focus_tokens"):
+        rel_imm = [it for it in surviving_imm if score_analysis_item_query_relevance(it, query_focus) >= 0.22]
+        if rel_imm != surviving_imm:
+            drift_detected = True
+            surviving_imm = rel_imm
+        rel_sys = [it for it in surviving_sys if score_analysis_item_query_relevance(it, query_focus) >= 0.22]
+        if rel_sys != surviving_sys:
+            drift_detected = True
+            surviving_sys = rel_sys
 
-    if is_spatial_rubberband_or_divergence and not imm_mentions_spatial:
-        drift_detected = True
-        synthesized_imm = [
-            f"Authoritatively update `people.location = \"{expected_dest}\"` , `people.anchor_location = \"{expected_dest}\"` , `world_state.current_location = \"{expected_dest}\"` , and `locations.status = 'Occupied by Protagonist'` for `\"{expected_dest}\"` (`spatial_anchor_map` `location_id = {expected_loc_id}`, `namespaced_state = '{expected_ns}'`, `is_active_protagonist_anchor = 1`), demote stale `'The Core'` / `'Mortimer''s Private Quarters'` occupancy rows to `'Visited / Vacated'`, consolidate fragmented multi-sector equipment (`'Emergency Beacon'`, `'Room Speakers'`, `'Tactical Flashlight'`) to `holder_or_location = 'Mortimer Kramer'`, and resolve `'Navigational Stability'` in `pc_tasks`.",
-        ]
-        surviving_imm = synthesized_imm + [x for x in surviving_imm if x not in synthesized_imm]
+    is_world_epoch_q = bool(query_focus.get("is_world_state_regression_or_epoch_query"))
+    is_antag_q = bool(query_focus.get("is_antagonist_neutralization_query"))
+    is_spatial_q = bool(query_focus.get("is_spatial_divergence_query"))
+    is_dup_loc_q = bool(query_focus.get("is_duplicate_location_instance_query"))
+    is_bio_q = bool(query_focus.get("is_bio_excretion_nutrition_hygiene_query"))
+    is_health_q = bool(query_focus.get("is_companion_health_query"))
 
-    if is_spatial_rubberband_or_divergence:
-        has_category_wide_spatial_invariant = any(
+    if is_world_epoch_q or is_antag_q:
+        has_epoch_or_antag_imm = any(
             any(
-                kw in s_it.lower()
-                for kw in (
-                    "movement_intent_verified",
-                    "movement intent gate",
-                    "post-lifecycle completion",
-                    "narrative arrival authority",
-                    "atomic db transaction",
-                    "atomic transition finalization",
-                    "location-agnostic",
-                    "cross-room protagonist movement freedom",
+                tok in it.lower()
+                for tok in (
+                    "world_setting",
+                    "world_state",
+                    "antagonist_status",
+                    "antagonist_hostilities_active",
+                    "incapacitated",
+                    "verdant",
+                    "horror",
+                    "scheduled_world_events",
+                    "reconcile_campaign_briefing_and_world_state_epochs",
+                )
+            )
+            for it in surviving_imm
+        )
+        if not has_epoch_or_antag_imm:
+            drift_detected = True
+            synth_epoch_imm: List[str] = []
+            if is_world_epoch_q:
+                synth_epoch_imm.append(
+                    "Synchronize `campaigns.world_setting`, `world_state['world_state_epoch_directive']`, and `campaign_epochs` via `reconcile_campaign_briefing_and_world_state_epochs` so the active post-transition verdant/harmonized world state supersedes stale horror descriptions in `locations` and deletes incompatible pre-epoch rows from `scheduled_world_events`."
+                )
+            if is_antag_q:
+                synth_epoch_imm.append(
+                    "Normalize `campaigns.antagonist_status` (`INCAPACITATED` / `DECEASED` via `classify_antagonist_neutralization_state`), set `campaigns.antagonist_hostilities_active = 0` and `campaigns.antagonist_focus = 0`, and transition the matching antagonist row in `people` to `sim_tier = 'Hibernating'` (`is_hibernating = 1`, `busy_until_hours = 0.0`) so no hostile antagonist turns or threat broadcasts fire while incapacitated."
+                )
+            surviving_imm = synth_epoch_imm + [x for x in surviving_imm if x not in synth_epoch_imm]
+
+        has_epoch_or_antag_sys = any(
+            any(
+                tok in s_it.lower()
+                for tok in (
+                    "classify_antagonist_neutralization_state",
+                    "detect_evolved_world_epoch_state",
+                    "annotate_or_scrub_superseded_horror_prose",
+                    "world_state_epoch",
+                    "incapacitation",
                 )
             )
             for s_it in surviving_sys
         )
-        if not surviving_sys or not has_category_wide_spatial_invariant:
-            surviving_sys.extend([
-                "SYSTEMATIC INVARIANT (Movement Intent Gate & Non-Spatial Turn-Phase Protagonist Location Write Lock): Wrap `set_protagonist_location_authoritative` and protagonist location writes in `upsert_payload` (`world_state.current_location`, `people.location`, `people.anchor_location`, `payload.current_location`) in a deterministic Movement Intent Gate (`evaluate_movement_intent_gate` / `movement_intent_verified = True`), strictly locking the protagonist's location field during non-spatial turn phases (biological lifecycle completions, sleep/rest blackouts, directive updates, status inspections) unless explicit movement intent or an authoritative narrative arrival is verified.",
-                "SYSTEMATIC INVARIANT (Post-Lifecycle Completion Spatial Validation & Multi-Sector Equipment Consolidation Hook): Execute a deterministic post-lifecycle completion hook (`evaluate_post_lifecycle_spatial_validation_and_equipment_consolidation`) whenever a biological state transition (`biological_lifecycles`, e.g., `'Restful Sleep'`) completes or blackout divergence occurs, forcing an authoritative update to the most recent narrative anchor (`\"Vespera's Sanctuary\"` `LOC204_VESPERAS_SANCTUARY_HARMONY` vs. stale `'The Core'`), consolidating fragmented multi-sector protagonist equipment (`'Emergency Beacon'`, `'Room Speakers'`, `'Tactical Flashlight'` across `'Industrial Sector'`, `'Mortimer''s Private Quarters'`, `'Vespera''s Sanctuary - Velvet Workbench'`, `'The Core'`) to `holder_or_location = 'Mortimer Kramer'`, resolving `'Navigational Stability'` alerts in `pc_tasks`, and locking `'The Core'`, `'Industrial Sector'`, `'Vespera''s Sanctuary'`, and `'Transit Hub'` to `VERDANT_SYMBIOTIC_ARBORETUM_LOCKED`.",
-            ])
+        if not surviving_sys or not has_epoch_or_antag_sys:
+            if is_world_epoch_q:
+                surviving_sys.append(
+                    "SYSTEMATIC INVARIANT (Evolved World-State Epoch Atmosphere Lock & Superseded Pre-Epoch Prose Sanitizer): Detect post-crisis environmental transitions (`detect_evolved_world_epoch_state` across `world_state`, `campaign_epochs`, `scene_milestones`, `locations`, and `campaigns.world_setting`), inject `[ACTIVE WORLD-STATE EPOCH & ANTI-REGRESSION ATMOSPHERE LOCK]` into `CampaignDatabase.format_context_prompt`, sanitize superseded pre-transition horror prose in legacy `locations` rows (`annotate_or_scrub_superseded_horror_prose`), and purge incompatible pre-epoch `scheduled_world_events` (`is_incompatible_pre_epoch_horror_event`)."
+                )
+            if is_antag_q:
+                surviving_sys.append(
+                    "SYSTEMATIC INVARIANT (Unified Lethal & Non-Lethal Antagonist Neutralization Gate): Enforce `classify_antagonist_neutralization_state` across `campaigns.antagonist_status` AND matching antagonist `people` rows in `compute_antagonist_focus_and_posture`, `evaluate_world_state_epoch_and_briefing_promotion`, `CampaignDatabase.format_context_prompt`, `CampaignGeminiEngine.generate_antagonist_move`, and `resolve_due_world_events_with_causality` so incapacitated, comatose, subdued, captured, restrained, pacified, or deceased antagonists halt hostilities across all difficulty tiers."
+                )
+
+    if is_dup_loc_q:
+        imm_mentions_dup_inst = any(
+            any(tok in it.lower() for tok in ("locations_have_conflicting_instance_qualifiers", "resolve_non_overlapping_location_coordinates", "coord_x", "overlapping"))
+            for it in surviving_imm
+        )
+        if not imm_mentions_dup_inst:
+            drift_detected = True
+            q_txt_str = str(query_text or "")
+            m_poss_new = re.search(r"\b([A-Z][a-z0-9_-]+['’]s\s+[Nn]ew\s+[A-Za-z][A-Za-z0-9_-]+)", q_txt_str)
+            queried_room_label = (
+                format_dynamic_location_display_name(m_poss_new.group(1))
+                if m_poss_new
+                else "the newly created location instance"
+            )
+            surviving_imm.insert(
+                0,
+                f"Disambiguate `{queried_room_label}` from any pre-existing location sharing the same base noun or owner via `locations_have_conflicting_instance_qualifiers` and assign collision-free 3D coordinates via `resolve_non_overlapping_location_coordinates`.",
+            )
+
+    if is_spatial_q and not is_dup_loc_q:
+        imm_mentions_spatial = any(
+            any(tok in it.lower() for tok in ("current_location", "anchor_location", "set_protagonist_location", "ongoing_actions", "movement_intent"))
+            for it in surviving_imm
+        )
+        if not imm_mentions_spatial:
+            drift_detected = True
+            target_loc_hint = detect_expected_or_quarters_destination_from_context(
+                player_input=query_text,
+                narrative_text="",
+            ) or "the authoritative active destination"
+            surviving_imm.insert(
+                0,
+                f"Synchronize `world_state.current_location`, `people.location`, `people.anchor_location`, and `locations.status = 'Occupied by Protagonist'` to `{target_loc_hint}` via `set_protagonist_location_authoritative(..., movement_intent_verified=True)` and clear stale transit rows from `ongoing_actions`.",
+            )
 
     resolved_category = cat_str
-    if is_spatial_rubberband_or_divergence and (
-        not resolved_category
-        or "cross-layer deterministic invariant" in resolved_category.lower()
-    ):
-        if any(k in combined for k in ("teleporting from place to place", "indicated as the core", "blackout divergence", "spatial state fragmentation")):
-            resolved_category = "State-Transition Location Drift (Blackout Divergence) ; Spatial State Fragmentation / Unanchored Location Drift"
-        else:
-            resolved_category = "Transition State-Reversion (Rubberbanding) ; State-Sync Priority Inversion (Narrative Arrival vs. DB Anchor) ; Spatial State Divergence & Narrative Regression"
+    if is_world_epoch_q or is_antag_q:
+        if (
+            not resolved_category
+            or "cross-layer deterministic invariant" in resolved_category.lower()
+            or ("rubber" in resolved_category.lower() and not is_spatial_q)
+            or ("spatial" in resolved_category.lower() and not is_spatial_q)
+        ):
+            if is_world_epoch_q and is_antag_q:
+                resolved_category = "World-State Epoch Atmospheric Regression & Unenforced Antagonist Incapacitation / Neutralization Gate"
+            elif is_world_epoch_q:
+                resolved_category = "World-State Epoch Atmospheric Regression & Stale Pre-Transition Hazard Bleed-Through"
+            else:
+                resolved_category = "Unenforced Non-Lethal Antagonist Incapacitation / Containment Posture Across Turn & Event Pipelines"
+    elif is_dup_loc_q and (not resolved_category or "cross-layer deterministic invariant" in resolved_category.lower()):
+        resolved_category = "Dynamic Location Instance Aliasing & Overlapping Zero-Default (0,0,0) Spatial Coordinates"
+    elif is_bio_q and (not resolved_category or "cross-layer deterministic invariant" in resolved_category.lower()):
+        resolved_category = "Metabolic/Excretory/Nutritional Ticker Suppression & Surface Contaminant Lifecycle Desynchronization"
+    elif is_spatial_q and (not resolved_category or "cross-layer deterministic invariant" in resolved_category.lower()):
+        resolved_category = "Spatial Anchor Desynchronization & Non-Transit Protagonist Location Drift"
 
     return {
         "drift_detected": drift_detected,
-        "is_spatial_rubberband_or_divergence": is_spatial_rubberband_or_divergence,
+        "is_world_state_regression_or_epoch_query": is_world_epoch_q,
+        "is_antagonist_neutralization_query": is_antag_q,
+        "is_spatial_rubberband_or_divergence": is_spatial_q,
+        "is_companion_health_or_recovery_query": is_health_q,
+        "is_duplicate_location_instance_query": is_dup_loc_q,
+        "is_bio_excretion_nutrition_hygiene_query": is_bio_q,
         "immediate_fixes": surviving_imm,
         "systemic_fixes": surviving_sys,
         "broader_problem_category": resolved_category,
@@ -21712,8 +25402,23 @@ def extract_and_deinterleave_immediate_and_systemic_fixes(
             systemic_fixes=consolidated_systemic,
             broader_category=final_category,
         )
-        consolidated_immediate = _deduplicate_and_consolidate_analysis_items(aligned["immediate_fixes"])
-        consolidated_systemic = _deduplicate_and_consolidate_analysis_items(aligned["systemic_fixes"])
+        post_imm = list(aligned["immediate_fixes"])
+        post_sys = list(aligned["systemic_fixes"])
+        if filter_addressed:
+            post_imm, extra_addr_imm = filter_addressed_analysis_items(
+                post_imm,
+                addressed_items=addressed_items,
+                include_codebase_addressed=False,
+            )
+            post_sys, extra_addr_sys = filter_addressed_analysis_items(
+                post_sys,
+                addressed_items=addressed_items,
+                include_codebase_addressed=include_codebase_addressed_invariants,
+            )
+            addressed_imm.extend(extra_addr_imm)
+            addressed_sys.extend(extra_addr_sys)
+        consolidated_immediate = _deduplicate_and_consolidate_analysis_items(post_imm)
+        consolidated_systemic = _deduplicate_and_consolidate_analysis_items(post_sys)
         if aligned.get("broader_problem_category"):
             final_category = sanitize_broader_problem_category(aligned["broader_problem_category"])
 
@@ -21767,11 +25472,19 @@ def extract_and_deinterleave_immediate_and_systemic_fixes(
 
 _ANTAGONIST_DEMISE_RE = re.compile(
     r"\b(?:"
-    r"(?:defeated|killed|slain|recycled|eliminated|destroyed|neutralized|overthrew|disintegrated|assimilated)\s+(?:the\s+)?rival\b|"
-    r"(?:the\s+)?rival(?:'s|\s+is|\s+was|\s+has\s+been|\s+remains)\s+(?:demise|deceased|dead|defeated|recycled|killed|slain|neutralized|eliminated|no\s+more|gone)\b|"
-    r"after\s+(?:the\s+)?rival(?:'s)?\s+(?:demise|death|defeat|recycling)\b|"
-    r"before\s+(?:the\s+)?rival(?:'s)?\s+(?:demise|death|defeat)\b|"
+    r"(?:defeated|killed|slain|recycled|eliminated|destroyed|neutralized|overthrew|disintegrated|assimilated)\s+(?:the\s+)?(?:rival|antagonist)\b|"
+    r"(?:the\s+)?(?:rival|antagonist)(?:'s|\s+is|\s+was|\s+has\s+been|\s+remains)\s+(?:demise|deceased|dead|defeated|recycled|killed|slain|neutralized|eliminated|no\s+more|gone)\b|"
+    r"after\s+(?:the\s+)?(?:rival|antagonist)(?:'s)?\s+(?:demise|death|defeat|recycling)\b|"
     r"antagonist_status\s*=\s*['\"]?deceased['\"]?"
+    r")",
+    re.IGNORECASE,
+)
+
+_ANTAGONIST_INCAPACITATED_CORPUS_RE = re.compile(
+    r"\b(?:"
+    r"(?:incapacitated|subdued|captured|imprisoned|restrained|pacified|contained|immobilized|sedated|knocked\s+out)\s+(?:the\s+)?(?:rival|antagonist)\b|"
+    r"(?:the\s+)?(?:rival|antagonist)(?:\s+is|\s+was|\s+has\s+been|\s+remains)\s+(?:incapacitated|comatose|unconscious|subdued|captured|imprisoned|restrained|pacified|contained|immobilized|dormant|catatonic|paralyzed|in\s+stasis|helpless)\b|"
+    r"antagonist_status\s*=\s*['\"]?(?:incapacitated|comatose|subdued|captured|imprisoned|pacified|contained|dormant)['\"]?"
     r")",
     re.IGNORECASE,
 )
@@ -21783,9 +25496,27 @@ _PHOTOSYNTHETIC_TRANSFORMATION_RE = re.compile(
     r"directed\s+a\s+biological\s+transformation|"
     r"genetically\s+modified.*?\borganism\b|"
     r"predatory\s+to\s+photosynthetic|"
-    r"post[-\s]rival\s+biological\s+utopia|"
-    r"photosynthetic\s+utopia"
+    r"post[-\s]rival\s+biological\s+utopia"
     r")\b",
+    re.IGNORECASE,
+)
+
+_EVOLVED_VERDANT_OR_HARMONIZED_EPOCH_RE = re.compile(
+    r"\b(?:"
+    r"verdant(?:[\s_-]+green|[\s_-]+greenery|[\s_-]+arboretum|[\s_-]+sanctuary|[\s_-]+ecosystem|[\s_-]+canopy|[\s_-]+flora)?|"
+    r"photosynthetic(?:[\s_-]+utopia|[\s_-]+ecosystem|[\s_-]+flora|[\s_-]+symbiosis)?|"
+    r"symbiotic[\s_-]+(?:arboretum|flora|ecosystem|sanctuary|harmony)|"
+    r"stabilized[\s_-]+harmony|"
+    r"lush[\s_-]+(?:greenery|botanical|ecosystem|foliage)|"
+    r"world[\s_-]+state[\s_-]+has[\s_-]+transitioned[\s_-]+to[\s_-]+verdant|"
+    r"cleansed[\s_-]+and[\s_-]+restored|"
+    r"post[-\s]horror[\s_-]+(?:sanctuary|harmony|ecosystem)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ACTIVE_RECORRUPTION_OVERRIDE_RE = re.compile(
+    r"\b(?:cataclysm_recorruption_active|world_recorrupted|epoch_reverted_to_horror)\s*[=:]\s*(?:true|1|yes|active)\b",
     re.IGNORECASE,
 )
 
@@ -21794,11 +25525,159 @@ _STALE_PREDATORY_CLAUSE_RE = re.compile(
     r"rapidly\s+consuming\s+the\s+inhabitants|"
     r"consuming\s+the\s+inhabitants\s+of\s+the\s+station|"
     r"predatory\s+horror|"
+    r"house\s+of\s+horrors|"
+    r"flesh[-\s]lined\s+nightmare|"
+    r"visceral\s+slaughterhouse|"
     r"organism\s+(?:is|was)\s+(?:still\s+)?(?:rapidly\s+)?consuming|"
     r"bleak\s+story\s+from\s+before\s+the\s+rival"
     r")[^.!?\n]*[.!?]?",
     re.IGNORECASE,
 )
+
+_PRE_EPOCH_HORROR_PROSE_TOKEN_RE = re.compile(
+    r"\b(?:"
+    r"house\s+of\s+horrors|predatory\s+horror|flesh[-\s]wall|raw\s+meat\s+and\s+bile|"
+    r"hydraulic\s+slurry|consuming\s+the\s+inhabitants|calcified\s+tomb|visceral\s+gore|"
+    r"screaming\s+biomass|digestive\s+slurry|liquefy\s+geometry|necrotic\s+corridor"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def detect_evolved_world_epoch_state(
+    world_setting: str = "",
+    world_state: Any = None,
+    existing_epochs: Optional[List[Dict[str, Any]]] = None,
+    existing_milestones: Optional[List[Dict[str, Any]]] = None,
+    locations: Optional[List[Dict[str, Any]]] = None,
+    recent_turns: Optional[List[Dict[str, Any]]] = None,
+    latest_turn_text: str = "",
+) -> Dict[str, Any]:
+    """
+    Campaign-Agnostic Evolved World-State Epoch Detector:
+    Determines whether the campaign world has transitioned into a verdant, photosynthetic, symbiotic,
+    cleansed, or stabilized-harmony post-horror epoch across `world_state`, `campaign_epochs`,
+    `scene_milestones`, `locations`, `world_setting`, and recent narrative canon.
+    """
+    ws_map = _coerce_world_state_mapping(world_state)
+    ws_serial = " ; ".join(f"{k}={v}" for k, v in ws_map.items() if k != "world_state_epoch_directive")
+    if _ACTIVE_RECORRUPTION_OVERRIDE_RE.search(ws_serial):
+        return {
+            "is_evolved_verdant_or_harmonized": False,
+            "is_photosynthetic": False,
+            "epoch_label": "",
+            "evidence_sources": [],
+        }
+
+    evidence_sources: List[str] = []
+    if _EVOLVED_VERDANT_OR_HARMONIZED_EPOCH_RE.search(ws_serial):
+        evidence_sources.append("world_state")
+    if _EVOLVED_VERDANT_OR_HARMONIZED_EPOCH_RE.search(str(world_setting or "")):
+        evidence_sources.append("campaigns.world_setting")
+
+    ep_blob = " ".join(
+        f"{ep.get('title', '')} {ep.get('summary', '')}"
+        for ep in list(existing_epochs or [])
+        if isinstance(ep, dict)
+    )
+    if _EVOLVED_VERDANT_OR_HARMONIZED_EPOCH_RE.search(ep_blob):
+        evidence_sources.append("campaign_epochs")
+
+    ms_blob = " ".join(
+        f"{ms.get('milestone_key', '')} {ms.get('milestone_description', '')} {ms.get('summary', '')}"
+        for ms in list(existing_milestones or [])
+        if isinstance(ms, dict)
+    )
+    if _EVOLVED_VERDANT_OR_HARMONIZED_EPOCH_RE.search(ms_blob):
+        evidence_sources.append("scene_milestones")
+
+    verdant_loc_count = 0
+    for lr in list(locations or []):
+        if not isinstance(lr, dict):
+            continue
+        l_txt = f"{lr.get('status', '')} {lr.get('description', '')}"
+        if _EVOLVED_VERDANT_OR_HARMONIZED_EPOCH_RE.search(l_txt):
+            verdant_loc_count += 1
+    if verdant_loc_count >= 1:
+        evidence_sources.append(f"locations({verdant_loc_count})")
+
+    turns_blob_parts: List[str] = []
+    if latest_turn_text and latest_turn_text.strip():
+        turns_blob_parts.append(latest_turn_text.strip())
+    for t in list(recent_turns or [])[:12]:
+        if isinstance(t, dict):
+            turns_blob_parts.append(f"{t.get('user_input', '')} {t.get('narrative_output', '')}")
+    turns_blob = " ".join(turns_blob_parts)
+    if _PHOTOSYNTHETIC_TRANSFORMATION_RE.search(turns_blob) or re.search(
+        r"\bworld\s+state\s+has\s+transitioned\s+to\s+verdant(?:\s+green)?\b",
+        turns_blob,
+        re.IGNORECASE,
+    ):
+        evidence_sources.append("turn_history")
+
+    combined_probe = " ".join([str(world_setting or ""), ws_serial, ep_blob, ms_blob, turns_blob])
+    is_photo = bool(_PHOTOSYNTHETIC_TRANSFORMATION_RE.search(combined_probe))
+    is_evolved = bool(evidence_sources or is_photo)
+    label = (
+        "Photosynthetic / Verdant Ecological Harmony"
+        if is_photo
+        else ("Verdant / Harmonized Post-Crisis World State" if is_evolved else "")
+    )
+    return {
+        "is_evolved_verdant_or_harmonized": is_evolved,
+        "is_photosynthetic": is_photo,
+        "epoch_label": label,
+        "evidence_sources": evidence_sources,
+    }
+
+
+def annotate_or_scrub_superseded_horror_prose(text: str, epoch_info: Optional[Dict[str, Any]] = None) -> str:
+    """
+    When an evolved verdant / harmonized world-state epoch is active, strips obsolete pre-epoch horror
+    clauses or marks legacy unvisited horror room blurbs as superseded historical remnants so `[MODULE: ATLAS]`
+    never pulls turn narration backward into pre-transition horror.
+    """
+    raw = str(text or "").strip()
+    if not raw or not isinstance(epoch_info, dict) or not epoch_info.get("is_evolved_verdant_or_harmonized"):
+        return raw
+    if not _PRE_EPOCH_HORROR_PROSE_TOKEN_RE.search(raw):
+        return raw
+    scrubbed = _STALE_PREDATORY_CLAUSE_RE.sub("", raw).strip()
+    if _PRE_EPOCH_HORROR_PROSE_TOKEN_RE.search(scrubbed):
+        return (
+            f"[SUPERSEDED PRE-TRANSITION RECORD — OVERWRITTEN BY ACTIVE {epoch_info.get('epoch_label') or 'VERDANT WORLD EPOCH'}; "
+            f"DO NOT NARRATE ACTIVE HORROR]: {scrubbed}"
+        )
+    return scrubbed or f"Reclaimed by the active {epoch_info.get('epoch_label') or 'Verdant World Epoch'}."
+
+
+def is_incompatible_pre_epoch_horror_event(
+    ev_row: Dict[str, Any],
+    epoch_info: Optional[Dict[str, Any]] = None,
+    antag_info: Optional[Dict[str, Any]] = None,
+    antagonist_name: str = "",
+) -> bool:
+    """
+    Returns True if a `scheduled_world_events` row represents an obsolete pre-epoch horror hazard
+    or an active hostile plot by an incapacitated/deceased antagonist that must be suppressed & purged.
+    """
+    if not isinstance(ev_row, dict):
+        return False
+    blob = " ".join(
+        str(ev_row.get(k) or "")
+        for k in ("event_name", "affected_locations", "affected_entities", "preconditions", "description_and_consequences")
+    )
+    if isinstance(epoch_info, dict) and epoch_info.get("is_evolved_verdant_or_harmonized"):
+        if _PRE_EPOCH_HORROR_PROSE_TOKEN_RE.search(blob):
+            return True
+    if isinstance(antag_info, dict) and antag_info.get("is_neutralized"):
+        ant_nm = str(antagonist_name or "").strip().lower()
+        aff_ents = str(ev_row.get("affected_entities") or "").lower()
+        ev_nm = str(ev_row.get("event_name") or "").lower()
+        if (ant_nm and ant_nm not in ("none", "unknown") and (ant_nm in aff_ents or ant_nm in ev_nm)) or "antagonist" in aff_ents:
+            if re.search(r"\b(?:attack|ambush|hunt|assault|sabotage|strike|slaughter|retaliat|hound|invade|purge)\b", blob, re.IGNORECASE):
+                return True
+    return False
 
 
 def evaluate_world_state_epoch_and_briefing_promotion(
@@ -21812,17 +25691,18 @@ def evaluate_world_state_epoch_and_briefing_promotion(
     explicit_world_setting_update: Optional[str] = None,
     explicit_antagonist_status: Optional[str] = None,
     campaign: Optional[Dict[str, Any]] = None,
+    world_state: Any = None,
+    locations: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
-    Deterministic 'World State Epoch' Trigger & Campaign Context Briefing Promotion Engine:
-    - Inspects narrative turns, actor records, existing epochs/milestones, and explicit State-Sync updates
-      for Campaign-Level Milestones (e.g., demise/defeat/recycling of The Rival / primary antagonist,
-      or global environmental/biological transformation of the station such as genetically modifying
-      'The Organism' from predatory to a 'Photosynthetic Utopia').
-    - Promotes narrative milestones into mutable `campaigns.world_setting` and `campaigns.antagonist_status`
-      (`'DECEASED'`), halts active antagonist hostilities, and emits persistent `campaign_epochs` and
-      `scene_milestones` records so the Campaign Context Briefing and LLM prompts never regress to a
-      stale pre-victory premise.
+    Deterministic 'World State Epoch' & Antagonist Neutralization Promotion Engine:
+    - Detects BOTH lethal antagonist demise (`DECEASED`) AND non-lethal antagonist incapacitation /
+      containment (`INCAPACITATED`, `COMATOSE`, `SUBDUED`, `CAPTURED`, `PACIFIED`, etc.) across
+      `campaigns.antagonist_status`, `people`, `world_state`, `campaign_epochs`, `scene_milestones`, and `turn_history`.
+    - Detects evolved verdant / photosynthetic / symbiotic / cleansed world-state epochs (`detect_evolved_world_epoch_state`).
+    - Promotes milestones into `campaigns.world_setting` and `campaigns.antagonist_status`, halts active
+      hostilities (`antagonist_hostilities_active = False`, `antagonist_focus = 0`), and emits a binding
+      anti-regression `briefing_epoch_directive` so turn narration never reverts to former horror.
     """
     camp = dict(campaign_meta or campaign or {})
     cid = _safe_int(camp.get("campaign_id"), 0)
@@ -21865,73 +25745,64 @@ def evaluate_world_state_epoch_and_briefing_promotion(
                 f"{an.get('query_text', '')} {an.get('harness_introspection', '')} {an.get('consistency_findings', '')}"
             )
 
+    ws_map = _coerce_world_state_mapping(world_state)
+    if ws_map:
+        text_blobs.append(
+            " ".join(f"{k}={v}" for k, v in ws_map.items() if k != "world_state_epoch_directive")
+        )
+
     combined_corpus = "\n".join(text_blobs)
 
-    # 1. Detect Antagonist Demise / Defeat / Recycling
-    antag_deceased = cur_antag_status.upper() in (
-        "DECEASED",
-        "DEAD",
-        "DEFEATED",
-        "RECYCLED",
-        "NEUTRALIZED",
-        "ELIMINATED",
-    )
-    if explicit_antagonist_status and str(explicit_antagonist_status).strip().upper() in (
-        "DECEASED",
-        "DEAD",
-        "DEFEATED",
-        "RECYCLED",
-        "NEUTRALIZED",
-        "ELIMINATED",
-    ):
-        antag_deceased = True
-
-    if not antag_deceased and _ANTAGONIST_DEMISE_RE.search(combined_corpus):
-        antag_deceased = True
-
     antag_low = antag_name.lower()
-    if not antag_deceased and antag_low and antag_low not in ("none", "unknown", "n/a"):
-        custom_demise_re = re.compile(
-            rf"\b(?:(?:defeated|killed|slain|recycled|eliminated|neutralized|destroyed)\s+{re.escape(antag_low)}|"
-            rf"{re.escape(antag_low)}(?:'s|\s+is|\s+was|\s+has\s+been)\s+(?:demise|deceased|dead|defeated|recycled|killed|slain|neutralized))\b",
-            re.IGNORECASE,
-        )
-        if custom_demise_re.search(combined_corpus):
-            antag_deceased = True
+    matched_antag_person: Optional[Dict[str, Any]] = None
+    for p in list(people_rows or []):
+        if not isinstance(p, dict):
+            continue
+        p_name = str(p.get("name") or "").strip().lower()
+        p_role = str(p.get("role") or "").strip().lower()
+        if p_name and (
+            p_name == antag_low
+            or "antagonist" in p_role
+            or (antag_low == "the rival" and "rival" in p_name)
+        ):
+            matched_antag_person = p
+            break
 
-    if not antag_deceased:
-        for p in list(people_rows or []):
-            if not isinstance(p, dict):
-                continue
-            p_name = str(p.get("name") or "").strip().lower()
-            p_role = str(p.get("role") or "").strip().lower()
-            p_disp = str(p.get("disposition") or "").strip().lower()
-            p_act = str(p.get("current_activity") or "").strip().lower()
-            p_desc = str(p.get("description") or "").strip().lower()
-            if p_name and (
-                p_name == antag_low
-                or "rival" in p_name
-                or "antagonist" in p_role
-            ):
-                p_blob = f"{p_role} {p_disp} {p_act} {p_desc}"
-                if any(
-                    tok in p_blob
-                    for tok in ("deceased", "dead", "recycled", "defeated", "corpse", "slain", "eliminated", "neutralized")
-                ):
-                    antag_deceased = True
-                    break
-
-    # 2. Detect Global Biological / Photosynthetic Transformation of the Station / Organism
-    photosynthetic_transformation = bool(_PHOTOSYNTHETIC_TRANSFORMATION_RE.search(combined_corpus))
-
-    updated_antag_status = "DECEASED" if antag_deceased else cur_antag_status
-    updated_hostilities = False if antag_deceased else cur_hostilities
-    updated_focus = 0 if antag_deceased else cur_focus
-    updated_busy = (
-        "Deceased / Recycled — Threat Terminated"
-        if antag_deceased
-        else cur_busy
+    eff_status_seed = str(explicit_antagonist_status).strip() if explicit_antagonist_status else cur_antag_status
+    neut_info = classify_antagonist_neutralization_state(
+        status_text=eff_status_seed,
+        person_row=matched_antag_person,
+        corpus_text=combined_corpus,
+        antagonist_name=antag_name,
     )
+    antag_deceased = bool(neut_info["is_permanently_eliminated"] or _ANTAGONIST_DEMISE_RE.search(combined_corpus))
+    antag_incapacitated = bool((not antag_deceased) and (neut_info["is_incapacitated"] or _ANTAGONIST_INCAPACITATED_CORPUS_RE.search(combined_corpus)))
+    antag_neutralized = bool(antag_deceased or antag_incapacitated)
+
+    epoch_detect = detect_evolved_world_epoch_state(
+        world_setting=explicit_world_setting_update or cur_setting,
+        world_state=ws_map,
+        existing_epochs=existing_epochs,
+        existing_milestones=existing_milestones,
+        locations=locations,
+        recent_turns=recent_turns,
+        latest_turn_text=latest_turn_text,
+    )
+    photosynthetic_transformation = bool(epoch_detect["is_photosynthetic"] or _PHOTOSYNTHETIC_TRANSFORMATION_RE.search(combined_corpus))
+    verdant_or_harmonized_epoch = bool(epoch_detect["is_evolved_verdant_or_harmonized"] or photosynthetic_transformation)
+
+    if antag_deceased:
+        updated_antag_status = "DECEASED"
+        updated_busy = "Deceased / Eliminated — Threat Terminated"
+    elif antag_incapacitated:
+        updated_antag_status = neut_info["canonical_status"] if neut_info["is_incapacitated"] else "INCAPACITATED"
+        updated_busy = f"Incapacitated / Contained ({updated_antag_status}) — Hostilities Halted"
+    else:
+        updated_antag_status = eff_status_seed or cur_antag_status
+        updated_busy = cur_busy
+
+    updated_hostilities = False if antag_neutralized else cur_hostilities
+    updated_focus = 0 if antag_neutralized else cur_focus
 
     updated_world_setting = cur_setting
     epoch_title = ""
@@ -21940,43 +25811,77 @@ def evaluate_world_state_epoch_and_briefing_promotion(
         updated_world_setting = str(explicit_world_setting_update).strip()
         epoch_title = "World State Epoch Transition"
     elif photosynthetic_transformation:
-        epoch_title = "Post-Rival Photosynthetic Biological Utopia"
+        epoch_title = "Post-Crisis Photosynthetic Ecological Epoch"
         cleaned_base = _STALE_PREDATORY_CLAUSE_RE.sub("", cur_setting).strip()
+        antag_clause = (
+            f"primary antagonist {antag_name} is DECEASED"
+            if antag_deceased
+            else (
+                f"primary antagonist {antag_name} is {updated_antag_status} (non-hostile)"
+                if antag_incapacitated
+                else "active predatory hazards have been superseded"
+            )
+        )
         utopia_summary = (
-            "Post-Rival Photosynthetic Biological Utopia: The Rival has been defeated and recycled "
-            "(antagonist_status: DECEASED), and the protagonist has directed a station-wide biological "
-            "transformation that genetically modified The Organism from a predatory hazard into a peaceful, "
-            "photosynthetic, life-sustaining ecosystem across the station."
+            f"Post-Crisis Photosynthetic Ecological Epoch: {antag_clause}, and a biological transformation has "
+            "converted former predatory hazards into a peaceful, photosynthetic, verdant life-sustaining ecosystem."
         )
         if "photosynthetic" not in cur_setting.lower() or _STALE_PREDATORY_CLAUSE_RE.search(cur_setting):
             if cleaned_base and cleaned_base.lower() not in utopia_summary.lower() and len(cleaned_base) < 600:
                 updated_world_setting = f"{utopia_summary} (Historical Origin Context: {cleaned_base})"
             else:
                 updated_world_setting = utopia_summary
-    elif antag_deceased and (
+    elif verdant_or_harmonized_epoch and (
         _STALE_PREDATORY_CLAUSE_RE.search(cur_setting)
-        or " post-rival" not in cur_setting.lower()
-        and "deceased" not in cur_setting.lower()
+        or ("verdant" not in cur_setting.lower() and "harmonized" not in cur_setting.lower())
     ):
-        epoch_title = f"Post-{antag_name} Era (Antagonist Deceased)"
+        epoch_title = "Verdant Harmonized World-State Epoch"
+        cleaned_base = _STALE_PREDATORY_CLAUSE_RE.sub("", cur_setting).strip()
+        antag_clause = (
+            f" Primary antagonist {antag_name} is {updated_antag_status} and cannot project hostilities."
+            if antag_neutralized
+            else ""
+        )
+        verdant_summary = (
+            "Verdant Harmonized World-State Epoch: The environment has transitioned away from its former state of horror "
+            f"into a thriving verdant green ecosystem.{antag_clause}"
+        )
+        updated_world_setting = (
+            f"{verdant_summary} (Historical Origin Context: {cleaned_base})"
+            if (cleaned_base and len(cleaned_base) < 600)
+            else verdant_summary
+        )
+    elif antag_neutralized and (
+        _STALE_PREDATORY_CLAUSE_RE.search(cur_setting)
+        or (antag_deceased and "deceased" not in cur_setting.lower())
+        or (antag_incapacitated and "incapacitated" not in cur_setting.lower() and updated_antag_status.lower() not in cur_setting.lower())
+    ):
+        state_word = "Deceased" if antag_deceased else f"Incapacitated ({updated_antag_status})"
+        epoch_title = f"Post-{antag_name} Neutralization ({state_word})"
         cleaned_base = _STALE_PREDATORY_CLAUSE_RE.sub("", cur_setting).strip()
         post_antag_clause = (
-            f"Post-{antag_name} Era: Primary antagonist {antag_name} has been defeated/deceased "
-            "(antagonist_status: DECEASED) and is no longer an active threat."
+            f"Antagonist Neutralized ({state_word}): Primary antagonist {antag_name} is `{updated_antag_status}` "
+            "and is incapable of orchestrating active hostilities or horror regressions."
         )
         updated_world_setting = f"{post_antag_clause} {cleaned_base}".strip() if cleaned_base else post_antag_clause
 
     world_setting_changed = updated_world_setting != cur_setting
     antagonist_status_changed = (
         updated_antag_status.upper() != cur_antag_status.upper()
-        or (antag_deceased and cur_hostilities)
+        or (antag_neutralized and (cur_hostilities or cur_focus > 0))
     )
-    epoch_triggered = bool(world_setting_changed or antagonist_status_changed or photosynthetic_transformation or antag_deceased)
+    epoch_triggered = bool(
+        world_setting_changed
+        or antagonist_status_changed
+        or photosynthetic_transformation
+        or verdant_or_harmonized_epoch
+        or antag_neutralized
+    )
 
     new_milestones: List[Dict[str, Any]] = []
     if antag_deceased:
         desc_antag = (
-            f"Campaign Milestone: Primary antagonist '{antag_name}' is DECEASED / recycled "
+            f"Campaign Milestone: Primary antagonist '{antag_name}' is DECEASED "
             "(antagonist_status = 'DECEASED'). Strictly forbidden to narrate them as alive or as an active threat."
         )
         new_milestones.append({
@@ -21990,26 +25895,44 @@ def evaluate_world_state_epoch_and_briefing_promotion(
             "prohibition_directive": desc_antag,
             "milestone_description": desc_antag,
         })
-    if photosynthetic_transformation:
-        desc_photo = (
-            "Campaign Milestone: The protagonist directed a biological transformation of the station, "
-            "genetically modifying 'The Organism' from predatory to a Photosynthetic Biological Utopia. "
-            "Strictly forbidden to describe The Organism as predatory or consuming the inhabitants."
+    elif antag_incapacitated:
+        desc_incap = (
+            f"Campaign Milestone: Primary antagonist '{antag_name}' is INCAPACITATED / CONTAINED "
+            f"(antagonist_status = '{updated_antag_status}'). Strictly forbidden to narrate them conducting attacks, "
+            "station-wide horror reversions, or off-screen plots unless explicitly freed on-screen."
         )
         new_milestones.append({
-            "milestone_key": "epoch_station_photosynthetic_transformation",
+            "milestone_key": "epoch_antagonist_incapacitated",
             "milestone_category": "world_state_epoch",
             "scene_location": "Campaign-Wide",
             "location": "Campaign-Wide",
             "completed_turn": latest_turn_id,
             "turn_id": latest_turn_id,
-            "summary": desc_photo,
-            "prohibition_directive": desc_photo,
-            "milestone_description": desc_photo,
+            "summary": desc_incap,
+            "prohibition_directive": desc_incap,
+            "milestone_description": desc_incap,
+        })
+
+    if verdant_or_harmonized_epoch:
+        desc_verdant = (
+            "Campaign Milestone: World state has transitioned to a verdant green / harmonized ecosystem. "
+            "Strictly forbidden to revert environmental descriptions to their former state of horror unless "
+            "a new on-screen cataclysm explicitly destroys the ecosystem."
+        )
+        new_milestones.append({
+            "milestone_key": "epoch_station_photosynthetic_transformation" if photosynthetic_transformation else "epoch_world_verdant_transition",
+            "milestone_category": "world_state_epoch",
+            "scene_location": "Campaign-Wide",
+            "location": "Campaign-Wide",
+            "completed_turn": latest_turn_id,
+            "turn_id": latest_turn_id,
+            "summary": desc_verdant,
+            "prohibition_directive": desc_verdant,
+            "milestone_description": desc_verdant,
         })
 
     new_epoch_record: Optional[Dict[str, Any]] = None
-    if epoch_title and (world_setting_changed or antagonist_status_changed or photosynthetic_transformation):
+    if epoch_title and (world_setting_changed or antagonist_status_changed or photosynthetic_transformation or verdant_or_harmonized_epoch):
         new_epoch_record = {
             "title": epoch_title,
             "event_range": f"Through Turn #{latest_turn_id}" if latest_turn_id > 0 else "Current Epoch",
@@ -22018,22 +25941,32 @@ def evaluate_world_state_epoch_and_briefing_promotion(
 
     briefing_epoch_directive = ""
     if epoch_triggered:
+        antag_banner = (
+            "THREAT TERMINATED — DO NOT NARRATE AS ALIVE OR HOSTILE"
+            if antag_deceased
+            else (
+                "INCAPACITATED / CONTAINED — HOSTILITIES HALTED; DO NOT NARRATE ACTIVE PLOTS OR HORROR REVERSIONS"
+                if antag_incapacitated
+                else "Active"
+            )
+        )
         briefing_epoch_directive = (
             "=== [WORLD_STATE_EPOCH_LOCK — AUTHORITATIVE CAMPAIGN REALITY] ===\n"
             f"- **Current Evolved World Setting**: {updated_world_setting}\n"
-            f"- **Primary Antagonist Status (`{antag_name}`)**: `{updated_antag_status}` "
-            f"({'THREAT TERMINATED — DO NOT NARRATE AS ALIVE OR HOSTILE' if antag_deceased else 'Active'})\n"
-            "- **STRICT ANTI-REGRESSION BRIEFING & NARRATIVE MANDATE**: All startup briefings, recaps, and turn narratives "
-            "MUST reflect this current post-milestone World State Epoch. NEVER revert to obsolete pre-milestone descriptions "
-            "(such as portraying a deceased/recycled Rival as an active threat or describing a photosynthetically transformed "
-            "Organism as still rapidly consuming the station's inhabitants)."
+            f"- **Primary Antagonist Status (`{antag_name}`)**: `{updated_antag_status}` ({antag_banner})\n"
+            "- **STRICT ANTI-REGRESSION BRIEFING & NARRATIVE MANDATE**: All startup briefings, recaps, environmental descriptions, "
+            "and turn narratives MUST reflect this current World State Epoch. NEVER revert the environment to its former state of horror "
+            "or treat a deceased/incapacitated antagonist as actively projecting threat or corrupting the world."
         )
 
     return {
         "campaign_id": cid,
         "epoch_triggered": epoch_triggered,
         "antagonist_deceased": antag_deceased,
+        "antagonist_incapacitated": antag_incapacitated,
+        "antagonist_neutralized": antag_neutralized,
         "photosynthetic_transformation": photosynthetic_transformation,
+        "verdant_or_harmonized_epoch": verdant_or_harmonized_epoch,
         "world_setting_changed": world_setting_changed,
         "antagonist_status_changed": antagonist_status_changed,
         "previous_world_setting": cur_setting,
@@ -23912,13 +27845,14 @@ def evaluate_stochastic_timed_condition_recovery(
     rem_hours = max(0.0, float(cond.get("remaining_hours") if cond.get("remaining_hours") is not None else 0.5))
     p_base = max(0.01, min(0.80, float(cond.get("base_recovery_prob") if cond.get("base_recovery_prob") is not None else (0.05 if is_coma else 0.30))))
 
-    # 1. Medical care contribution (0.0 .. 0.35)
+    # 1. Medical care & best equipment contribution (0.0 .. 0.45)
     med_quality = float(cat.get("medical_care_quality") or 0.0)  # 0..100 scale or 0..1
     if med_quality > 1.0:
         med_quality = min(1.0, med_quality / 100.0)
     if bool(cat.get("good_medical_care")) and med_quality <= 0.0:
         med_quality = 0.75
-    p_med = round(min(0.35, med_quality * 0.35), 4)
+    has_best_equip = bool(cat.get("best_medical_equipment"))
+    p_med = round(min(0.45, med_quality * 0.35 + (0.10 if has_best_equip else 0.0)), 4)
 
     # 2. Adrenaline / stimulant contribution (0.0 .. 0.25)
     adren_lvl = float(cat.get("adrenaline_level") or 0.0)  # 0..100 scale or 0..1
@@ -23935,23 +27869,33 @@ def evaluate_stochastic_timed_condition_recovery(
         mem_w2 = 0.64  # w = 0.80 -> w^2 = 0.64
     p_mem = round(min(0.30, max(0.0, min(1.0, mem_w2)) * 0.30), 4)
 
-    p_total = round(max(0.02, min(0.95, p_base + p_med + p_adren + p_mem)), 4)
+    # 4. Comedy routine & bedside morale therapy contribution (0.0 .. 0.25)
+    has_comedy_morale = bool(cat.get("comedy_or_morale_routine"))
+    p_morale = 0.25 if has_comedy_morale else 0.0
+
+    p_total = round(max(0.02, min(0.95, p_base + p_med + p_adren + p_mem + p_morale)), 4)
     roll = float(rng_roll) if rng_roll is not None else random.random()
 
     active_catalyst_labels: List[str] = []
     if p_med > 0:
-        active_catalyst_labels.append(f"Medical Care (+{p_med * 100:.0f}%)")
+        active_catalyst_labels.append(f"Medical Care{' + Best Equip' if has_best_equip else ''} (+{p_med * 100:.0f}%)")
     if p_adren > 0:
         active_catalyst_labels.append(f"Adrenaline (+{p_adren * 100:.0f}%)")
     if p_mem > 0:
         active_catalyst_labels.append(f"Strong Memory w² (+{p_mem * 100:.0f}%)")
+    if p_morale > 0:
+        active_catalyst_labels.append(f"Comedy & Morale Therapy (+{p_morale * 100:.0f}%)")
 
     outcome_type = "PERSISTS"
     new_stage = cur_stage
     new_turns = rem_turns
     is_cleared = False
 
-    if roll < (p_total * 0.55) or (rem_turns <= 1 and roll < p_total and (not is_coma or cur_stage == "Recovering")):
+    # Multi-modal synergy breakthrough: Elite combat medic + (Best equipment OR Comedy routine)
+    # guarantees at least a partial/critical recovery step so companions do not remain stuck in shock/concussion.
+    multi_modal_synergy = bool(p_med >= 0.25 and (has_comedy_morale or has_best_equip))
+
+    if roll < (p_total * 0.55) or (multi_modal_synergy and not is_coma) or (rem_turns <= 1 and roll < p_total and (not is_coma or cur_stage == "Recovering")):
         if is_coma and cur_stage == "Acute" and rem_turns > 2:
             outcome_type = "CRITICAL_BREAKTHROUGH_TO_RECOVERING"
             new_stage = "Recovering"
@@ -23961,10 +27905,10 @@ def evaluate_stochastic_timed_condition_recovery(
             new_stage = "Cleared"
             new_turns = 0
             is_cleared = True
-    elif roll < p_total:
+    elif roll < p_total or multi_modal_synergy:
         outcome_type = "PARTIAL_BREAKTHROUGH_TIMER_REDUCED"
         new_stage = "Recovering"
-        reduction = max(2, rem_turns // 2) if (p_med + p_adren + p_mem) >= 0.25 else 2
+        reduction = max(2, rem_turns // 2) if (p_med + p_adren + p_mem + p_morale) >= 0.25 else 2
         new_turns = max(0, rem_turns - reduction)
         if new_turns == 0 and not is_coma:
             new_stage = "Cleared"
@@ -24004,6 +27948,7 @@ def evaluate_stochastic_timed_condition_recovery(
         "p_med": p_med,
         "p_adrenaline": p_adren,
         "p_memory_w2": p_mem,
+        "p_morale": p_morale,
         "p_total": p_total,
         "roll": round(roll, 4),
         "active_catalysts": active_catalyst_labels,
@@ -24463,9 +28408,43 @@ TACTICAL_ACTION_VERB_MAP: Dict[str, str] = {
     "parry": "melee_parry",
     "block": "melee_parry",
     "deflect": "melee_parry",
+    "intercept": "melee_parry",
+    "jam": "melee_disable",
+    "wedge": "melee_disable",
+    "pin": "melee_disable",
+    "disarm": "melee_disable",
+    "tackle": "melee_disable",
+    "grapple": "melee_disable",
+    "grab": "melee_disable",
+    "seize": "melee_disable",
+    "shove": "melee_strike",
+    "push": "melee_strike",
+    "trip": "melee_strike",
     "kick": "melee_strike",
     "strike": "melee_strike",
     "slash": "melee_strike",
+    "stab": "melee_strike",
+    "thrust": "melee_strike",
+    "cleave": "melee_strike",
+    "smash": "melee_strike",
+    "bash": "melee_strike",
+    "leap": "evasion_dodge",
+    "vault": "evasion_dodge",
+    "sprint": "evasion_dodge",
+    "retreat": "evasion_dodge",
+    "fall back": "evasion_dodge",
+    "seal": "environmental_control",
+    "lock": "environmental_control",
+    "barricade": "environmental_control",
+    "drop": "tactical_item_use",
+    "throw": "tactical_item_use",
+    "hurl": "tactical_item_use",
+    "activate": "tactical_item_use",
+    "trigger": "tactical_item_use",
+    "detonate": "tactical_item_use",
+    "draw": "weapon_ready",
+    "ready": "weapon_ready",
+    "aim": "ranged_fire",
     "counterspell": "arcane_counter",
     "dispel": "arcane_counter",
     "ward": "arcane_counter",
@@ -25533,9 +29512,14 @@ def parse_natural_language_tactical_orders(
             flags=re.IGNORECASE,
         ).strip()
         m_sent_lead_cond = re.match(
-            r"^(?:when(?:ever)?|if|as\s+soon\s+as|upon|in\s+case(?:\s+of)?)\s+([^,]+),\s*(.+)$",
+            r"^(?:when(?:ever)?|if|as\s+soon\s+as|upon|in\s+case(?:\s+of)?)\s+(.+?)(?:,\s*(?:then\s+)?|\s*(?:->|=>)\s*|\s+then\s+)(.+)$",
             sentence_without_addr,
             flags=re.IGNORECASE,
+        )
+        m_sent_arrow_cond = (
+            None
+            if m_sent_lead_cond
+            else re.match(r"^([^,;->=]+?)\s*(?:->|=>)\s*(.+)$", sentence_without_addr)
         )
         if m_sent_lead_cond and not _clause_has_tactical_reaction_verb(m_sent_lead_cond.group(1)):
             lead_trig_prefix = m_sent_lead_cond.group(1).strip(" ,")
@@ -25543,14 +29527,23 @@ def parse_natural_language_tactical_orders(
             tail_clauses = [
                 c.strip(" .!?;\"'")
                 for c in re.split(
-                    r"(?:\band\s+(?=(?:shoot|fire|duck|dodge|kick|protect|shield|defend|guard|take\s+cover|brace|parry|counterspell|check\s+(?:our\s+|my\s+)?breathing|be\s+prepared|expect))|"
-                    r",\s*(?=(?:shoot|fire|duck|dodge|kick|protect|shield|defend|guard|take\s+cover|brace|parry|counterspell|check\s+(?:our\s+|my\s+)?breathing)))",
+                    r"(?:\band\s+(?=(?:shoot|fire|duck|dodge|kick|jam|wedge|strike|slash|stab|parry|block|grab|tackle|shove|trip|seal|lock|drop|throw|protect|shield|defend|guard|take\s+cover|brace|counterspell|check\s+(?:our\s+|my\s+)?breathing|be\s+prepared|expect))|"
+                    r",\s*(?=(?:shoot|fire|duck|dodge|kick|jam|wedge|strike|slash|stab|parry|block|grab|tackle|shove|trip|seal|lock|drop|throw|protect|shield|defend|guard|take\s+cover|brace|counterspell|check\s+(?:our\s+|my\s+)?breathing)))",
                     action_tail,
                     flags=re.IGNORECASE,
                 )
                 if c and c.strip(" .!?;\"'")
             ]
             clauses = [f"whenever {lead_trig_prefix}, {tc}" for tc in tail_clauses]
+        elif m_sent_arrow_cond and _clause_has_tactical_reaction_verb(m_sent_arrow_cond.group(2)):
+            lead_trig_prefix = re.sub(
+                r"^(?:when(?:ever)?|if|as\s+soon\s+as|upon|in\s+case(?:\s+of)?)\s+",
+                "",
+                m_sent_arrow_cond.group(1).strip(" ,"),
+                flags=re.IGNORECASE,
+            )
+            action_tail = m_sent_arrow_cond.group(2).strip(" ,.!?;\"'")
+            clauses = [f"whenever {lead_trig_prefix}, {action_tail}"]
         else:
             # Split multi-clause tactical instructions within the same sentence
             clauses = [
@@ -25637,9 +29630,14 @@ def parse_natural_language_tactical_orders(
             targ_part = ""
 
             m_lead_when = re.match(
-                r"^(?:when(?:ever)?|if|as\s+soon\s+as|upon|in\s+case(?:\s+of)?)\s+([^,]+),\s*(.+)$",
+                r"^(?:when(?:ever)?|if|as\s+soon\s+as|upon|in\s+case(?:\s+of)?)\s+(.+?)(?:,\s*(?:then\s+)?|\s*(?:->|=>)\s*|\s+then\s+)(.+)$",
                 cleaned_clause,
                 re.IGNORECASE,
+            )
+            m_arrow_pair = (
+                None
+                if m_lead_when
+                else re.match(r"^([^,;->=]+?)\s*(?:->|=>)\s*(.+)$", cleaned_clause)
             )
             m_when = re.search(
                 r"^(.*?)\b(?:when(?:ever)?|if|as\s+soon\s+as|upon|in\s+case(?:\s+of)?)\s+(.+)$",
@@ -25652,7 +29650,7 @@ def parse_natural_language_tactical_orders(
                 re.IGNORECASE,
             )
             m_direct = re.search(
-                r"\b(dodge|duck|evade|parry|block|counterspell|shoot(?:\s+at)?|fire(?:\s+at)?|kick|take\s+cover(?:\s+from)?|brace(?:\s+for)?)\s+(?:the\s+)?([^,.;!?]+)",
+                r"\b(dodge|duck|evade|parry|block|jam|wedge|strike|slash|stab|grab|tackle|shove|trip|seal|lock|counterspell|shoot(?:\s+at)?|fire(?:\s+at)?|kick|take\s+cover(?:\s+from)?|brace(?:\s+for)?)\s+(?:the\s+)?([^,.;!?]+)",
                 cleaned_clause,
                 re.IGNORECASE,
             )
@@ -25660,6 +29658,14 @@ def parse_natural_language_tactical_orders(
             if m_lead_when and _clause_has_tactical_reaction_verb(m_lead_when.group(2)):
                 trig_part = m_lead_when.group(1).strip(" ,")
                 act_part = m_lead_when.group(2).strip(" ,")
+            elif m_arrow_pair and _clause_has_tactical_reaction_verb(m_arrow_pair.group(2)):
+                trig_part = re.sub(
+                    r"^(?:when(?:ever)?|if|as\s+soon\s+as|upon|in\s+case(?:\s+of)?)\s+",
+                    "",
+                    m_arrow_pair.group(1).strip(" ,"),
+                    flags=re.IGNORECASE,
+                )
+                act_part = m_arrow_pair.group(2).strip(" ,")
             elif m_when and m_when.group(1).strip(" ,") and _clause_has_tactical_reaction_verb(m_when.group(1)):
                 act_part = m_when.group(1).strip(" ,")
                 trig_part = m_when.group(2).strip(" ,")
@@ -27528,9 +31534,12 @@ class AudioSceneDirector:
         self.voice_map[clean_name] = dict(profile_entry)
 
         if persist_to_db:
-            self.db.set_person_voice(canonical_name, resolved_gender, chosen_voice, dsp_mode="none")
-            if clean_name != canonical_name:
-                self.db.set_person_voice(clean_name, resolved_gender, chosen_voice, dsp_mode="none")
+            try:
+                self.db.set_person_voice(canonical_name, resolved_gender, chosen_voice, dsp_mode="none")
+                if clean_name != canonical_name:
+                    self.db.set_person_voice(clean_name, resolved_gender, chosen_voice, dsp_mode="none")
+            except Exception:
+                pass
 
         log_model_task(
             f"  [Voice Cast] Auto-assigned {resolved_gender} voice '{chosen_voice}' -> '{canonical_name}'"
@@ -27881,11 +31890,9 @@ class AudioSceneDirector:
         # Always sanitize any leaked JSON blocks before parsing tags or speaking
         sanitized_narrative = strip_leaked_json(raw_narrative)
         if not sanitized_narrative.strip() and (raw_narrative or "").strip():
-            sanitized_narrative = re.sub(
-                r"\[(?:SCENE_VISUAL|STATE_DELTA|HUD_SYNC):\s*[^\]]+\]\s*",
-                "",
+            sanitized_narrative = _strip_balanced_tag_blocks(
                 str(raw_narrative),
-                flags=re.IGNORECASE,
+                ("SCENE_VISUAL", "STATE_DELTA", "HUD_SYNC"),
             ).strip()
 
         visual_match = re.search(
@@ -27910,7 +31917,10 @@ class AudioSceneDirector:
             log_model_task(f"  [*] Generating [{visual_mode}] scene visual...")
             compiled_image_bytes = self.engine.generate_scene_image(visual_mode, visual_prompt)
 
-        narrative_no_vis = re.sub(r"\[(?:SCENE_VISUAL|STATE_DELTA|HUD_SYNC):\s*[^\]]+\]\s*", "", sanitized_narrative, flags=re.IGNORECASE)
+        narrative_no_vis = _strip_balanced_tag_blocks(
+            sanitized_narrative,
+            ("SCENE_VISUAL", "STATE_DELTA", "HUD_SYNC"),
+        )
         # Session #26: Normalize any inline `[VOICE: Speaker | Gender: Dialogue]` tags where the LLM put dialogue inside the bracket
         narrative_no_vis = re.sub(
             r"\[VOICE:\s*([^\]|:]+(?:\s*\|\s*(?:Female|Male|Non-Binary|Unknown|mechanical_clipped_monotone))?)\s*:\s*([^\]]+)\]",
@@ -28124,17 +32134,1385 @@ class AudioSceneDirector:
 # 6. DATABASE MANAGER (MARIADB + 5 ARCHITECTURAL SCALING UPGRADES)
 # =====================================================================
 
+INITIAL_MULTIVERSE_TRAVELER_COUNT: int = 1
+MAX_MULTIVERSE_TRAVELERS: int = 50
+BASE_RANDOM_TRAVELER_ENCOUNTER_PROB: float = 0.001  # Avg 1 per 1,000 turns by pure chance
+BASE_WILD_HUNT_ENCOUNTER_PROB: float = 0.0001       # Avg 1 per 10,000 turns on Brutal/Hardcore
+MAX_PRE_DECISION_SNAPSHOTS_PER_CAMPAIGN: int = 30
+MAX_POSITION_DEBUG_LOGS_PER_CAMPAIGN: int = 500
+
+
+def encode_compressed_snapshot_json(raw_json: str) -> str:
+    """Compresses `state_snapshots.state_json` transparently via `bz2` + base64 (`BZ2:<payload>`)."""
+    raw_s = str(raw_json or "{}")
+    compressed = bz2.compress(raw_s.encode("utf-8"), compresslevel=9)
+    return "BZ2:" + base64.b64encode(compressed).decode("ascii")
+
+
+def decode_compressed_snapshot_json(stored_payload: str) -> str:
+    """Transparently decompresses `BZ2:`-prefixed snapshot JSON while preserving legacy plain JSON rows."""
+    s = str(stored_payload or "")
+    if s.startswith("BZ2:"):
+        raw_bytes = bz2.decompress(base64.b64decode(s[4:].encode("ascii")))
+        return raw_bytes.decode("utf-8")
+    return s
+
+
+SLY_DEVIL_VARIED_DESIRES: Tuple[str, ...] = (
+    "the player character's most storied or legendary artifact, handed over willingly with both hands",
+    "a binding promise of the player character's first-born child (or next heir)",
+    "a single, unhurried, genuine kiss on the cheek at a public crossroads",
+    "three mismatched left boots stolen from local magistrates before midnight",
+    "a signed receipt relinquishing ownership of the memory of the player character's proudest victory",
+    "to convince the player character to publicly toast a completely imaginary monarch in a crowded room",
+    "a lock of hair traded for a brass key that supposedly opens 'the second-best door in town'",
+    "for the player character to bury a perfectly good meal at a three-way intersection while whistling backwards",
+    "an oath never to utter a specific everyday colour word for the next seven days",
+    "the player character's favorite weapon or tool, swapped for an unassuming tarnished ring",
+)
+
+DIOGENES_BARREL_SUBSTANCES: Tuple[Dict[str, str], ...] = (
+    {
+        "substance_name": "brined salt pork",
+        "content_category": "food",
+        "emergence_behavior": "chewing loudly on a dripping slab of salt pork with zero shame while wiping grease on his beard",
+        "biohazard_level": "Mild_Grease",
+        "effects_and_risks": "Greasy brine droplets spattered across nearby boots.",
+    },
+    {
+        "substance_name": "pickled herring and fermented fish",
+        "content_category": "food",
+        "emergence_behavior": "unapologetically biting the head off a pickled herring straight from the shattered staves",
+        "biohazard_level": "Odorous/Social_Penalty",
+        "effects_and_risks": "Pungent pickled fish brine clinging to hems and cuffs.",
+    },
+    {
+        "substance_name": "tangled kelp and briny seaweed",
+        "content_category": "food",
+        "emergence_behavior": "slurping ribbons of salted seaweed like noodles while glaring at onlookers",
+        "biohazard_level": "Mild_Brine",
+        "effects_and_risks": "Damp seawater and strands of kelp.",
+    },
+    {
+        "substance_name": "preserved limes",
+        "content_category": "food",
+        "emergence_behavior": "biting straight through a whole sour lime, rind and all, without flinching",
+        "biohazard_level": "Mild_Sticky",
+        "effects_and_risks": "Tart citrus juice misting the immediate floor.",
+    },
+    {
+        "substance_name": "heavy black crude oil",
+        "content_category": "unpleasant_liquid",
+        "emergence_behavior": "violently shaking viscous black crude oil off his arms and hair, splashing slick tar across everything in reach",
+        "biohazard_level": "Flammable/Chemical_Slick",
+        "effects_and_risks": "Slick, odorous crude oil spatter; flammable near open sparks and difficult to scrub clean.",
+    },
+    {
+        "substance_name": "fuming industrial sulfuric acid",
+        "content_category": "unpleasant_liquid",
+        "emergence_behavior": "cursing and flinging hissing droplets of caustic acid off his singed rags, splashing acrid spray across nearby surfaces",
+        "biohazard_level": "Corrosive/Chemical_Hazard",
+        "effects_and_risks": "Acrid, stinging sulfuric acid droplets etching cloth and leather unless rinsed.",
+    },
+    {
+        "substance_name": "rancid bilge-tallow and tannery slops",
+        "content_category": "unpleasant_liquid",
+        "emergence_behavior": "wringing foul tannery slops from his tunic and slinging the reeking liquid indiscriminately in every direction",
+        "biohazard_level": "Biohazard/Severe_Odor",
+        "effects_and_risks": "Nauseating tannery slop spatter imposing severe social revulsion until washed.",
+    },
+    {
+        "substance_name": "quicklime and bone-ash powder",
+        "content_category": "powder",
+        "emergence_behavior": "slapping his chest and shaking out his hair, sending choking white clouds of dust billowing across the entire room",
+        "biohazard_level": "Respiratory_Irritant_Dust",
+        "effects_and_risks": "Chalky quicklime and ash dust coating outer clothing and stinging eyes.",
+    },
+    {
+        "substance_name": "coarse black gunpowder and pulverized charcoal",
+        "content_category": "powder",
+        "emergence_behavior": "coughing dark soot and beating his sleeves so thick black clouds of powder dust envelop everyone nearby",
+        "biohazard_level": "Combustible_Powder",
+        "effects_and_risks": "Sooty black powder residue clinging to sleeves and boots; hazardous around open flame.",
+    },
+    {
+        "substance_name": "milled flour and weevil-dust",
+        "content_category": "powder",
+        "emergence_behavior": "sneezing explosively and shaking off ghostly white clouds of flour dust over everything",
+        "biohazard_level": "Odorous/Social_Penalty",
+        "effects_and_risks": "Thick white flour dust caking garments.",
+    },
+)
+
+
+MULTIVERSE_TRAVELER_ARCHETYPE_CATALOG: List[Dict[str, Any]] = [
+    {
+        "archetype_key": "confused_bum",
+        "archetype": "Confused Reincarnating Vagabond (Zero Power, Amnesiac Across Worlds)",
+        "power_tier": "none",
+        "omniscience_level": "none",
+        "remembers_player_across_worlds": False,
+        "can_appear_unbidden_in_screenplay": False,
+        "names": [
+            ("Barnaby Crum", "Male"),
+            ("Mottle O'Shaughnessy", "Male"),
+            ("Tansy Kettle", "Female"),
+            ("Orlo Patchcoat", "Male"),
+            ("Hobble Finch", "Male"),
+        ],
+        "epithets": ["of the Wrong Ferry", "the Perpetually Misplaced", "of the Soup Line", "Under the Overpass"],
+        "tells": [
+            "clutches a dented tin cup and squints around in mild confusion as if waking up on the wrong bench",
+            "pats threadbare pockets looking for transit tokens that do not exist in this world",
+            "mutters polite apologies to lampposts while trying to figure out what town this is",
+        ],
+        "seek_hints": [
+            "Check charity soup lines, rain-sheltered benches, or dead-end alleys near transit depots at dusk",
+            "Ask beggars near the poorest bridge or dockside shelter about a harmless drifter who never knows what year it is",
+        ],
+        "motivation": (
+            "Completely powerless, ordinary, and bewildered. Connected across worlds by an inexplicable metaphysical fluke, "
+            "NOT by memory: NEVER remembers or recognizes the player or past worlds, and possesses zero supernatural abilities."
+        ),
+        "memory_hook": "",
+    },
+    {
+        "archetype_key": "disguised_genie",
+        "archetype": "Disguised Omniscient Djinn of the Precious Trade",
+        "power_tier": "cosmic",
+        "omniscience_level": "full_db_omniscient",
+        "remembers_player_across_worlds": True,
+        "can_appear_unbidden_in_screenplay": True,
+        "names": [
+            ("Qamar al-bahr", "Female"),
+            ("Sulayman of the Brass Seal", "Male"),
+            ("Zahra Azoth", "Female"),
+            ("Tariq Nine-Fires", "Male"),
+        ],
+        "epithets": ["the Unbound", "of the Smokeless Flame", "Behind Humble Cloth", "the Fair Weigher"],
+        "tells": [
+            "a faint scent of desert ozone and smokeless cedar ember lingering beneath an ordinary local merchant's shawl",
+            "pupils like polished brass scales that reflect no candlelight until their true nature is spoken aloud",
+            "an unassuming oil-lamp ring or tarnished brass thimble worn on a thumb",
+        ],
+        "seek_hints": [
+            "Seek out dusty curio stalls, lamp-menders, or quiet pawnshops where brass vessels are weighed at twilight",
+            "Offer fair water or honest hospitality to a weary tinker polishing tarnished brassware in a quiet bazaar",
+        ],
+        "motivation": (
+            "Walks mortals' streets in humble local disguise until scrutinized or revealed. Possesses full omniscience "
+            "across the entire database to weigh what the player or player character cherishes most deeply, then offers "
+            "a difficult, costly trade in exchange for ONE wish granted cleanly and completely free of intentional unexpected side effects."
+        ),
+        "memory_hook": "Perceives every life, attachment, and sacrifice across the database with solemn, honorable clarity.",
+    },
+    {
+        "archetype_key": "sly_devil",
+        "archetype": "Sly Bargain-Devil in Local Guise",
+        "power_tier": "planar_entity",
+        "omniscience_level": "cross_world_memory",
+        "remembers_player_across_worlds": True,
+        "can_appear_unbidden_in_screenplay": True,
+        "names": [
+            ("Malphas Cross", "Male"),
+            ("Vesperine Velvet", "Female"),
+            ("Gristlegrim Tubbs", "Male"),
+            ("Belladonna Quill", "Female"),
+            ("Barnaby Pitchfork-None", "Male"),
+        ],
+        "epithets": ["the Uninvited", "of the Crooked Clause", "in Local Boots", "the Pleasant Stranger"],
+        "tells": [
+            "boots that leave dry footprints on wet cobbles and a shadow that lags half a heartbeat behind",
+            "a fleeting whiff of struck match-heads masked by cheap local cologne or tavern ale",
+            "never quite blinking both eyes at the exact same instant when proposing a favor",
+        ],
+        "seek_hints": [
+            "Lingers uninvited at crossroads, debt-collectors' tables, or wherever desperate bargains are whispered",
+            "Listen for a stranger eagerly offering 'a tiny, harmless swap' in taverns after midnight",
+        ],
+        "motivation": (
+            "Appears unbidden disguised as an ordinary local—never volunteering that it is a devil—speaking either with "
+            "silken eloquence or as a loud, oafish boor. Persistently tries to talk the player character into handing over "
+            "a specific item or performing a specific act (rational or utterly nonsensical). When fulfilled, grants ONE wish "
+            "that ALWAYS carries difficulty-scaled downsides (often concealed at first); if the player already knows a Disguised Genie "
+            "who has granted at least one wish, the Sly Devil may even impersonate that Genie!"
+        ),
+        "memory_hook": "Keeps a mental tally of mortal appetites, loopholes, and prior wishes across worlds.",
+    },
+    {
+        "archetype_key": "diogenes_cynic",
+        "archetype": "Barrel-Dwelling Interdimensional Cynic (Diogenes Archetype)",
+        "power_tier": "mortal_trickster",
+        "omniscience_level": "local_streetwise",
+        "remembers_player_across_worlds": True,
+        "can_appear_unbidden_in_screenplay": False,
+        "names": [
+            ("Diogenes", "Male"),
+            ("Krates Barrel-Born", "Male"),
+            ("Hipparchia of the Cask", "Female"),
+            ("Menippus the Hound", "Male"),
+        ],
+        "epithets": ["of the Splintered Cask", "the Unwashed Cynic", "of Whatever Barrel Burst", "the Daylight Lantern"],
+        "tells": [
+            "carrying an unlit cracked lantern in broad daylight while dripping with whatever the last barrel held",
+            "laughing derisively at titles, wealth, armor, and heroics while scratching behind his ear",
+            "eying nearby empty casks, drums, and barrels as prime real estate for an immediate exit",
+        ],
+        "seek_hints": [
+            "Smash, kick over, or blow up storage barrels, casks, or cargo drums in warehouses, docks, or cellars",
+            "Rumors claim a jeering barefoot philosopher bursts out whenever a sealed cask or barrel is violently ruptured",
+        ],
+        "motivation": (
+            "Bursts out of randomly exploding barrels or any barrel destroyed by the player, enemies, disasters, or hazards, "
+            "drenched in its contents (eating it if food, kicking up dust clouds if powder, or splashing everything if unpleasant liquid). "
+            "Respects NO ONE—especially not the player character—heckles pretension mercilessly, and exits whenever he pleases "
+            "by climbing into any barrel and vanishing from the world."
+        ),
+        "memory_hook": "Remembers the player across worlds solely as another pompous biped blocking his sunlight.",
+    },
+    {
+        "archetype_key": "wild_hunt",
+        "archetype": "The Interdimensional Wild Hunt (Executioners of Cross-World Transgressors)",
+        "power_tier": "arch_omen",
+        "omniscience_level": "cross_world_memory",
+        "remembers_player_across_worlds": True,
+        "can_appear_unbidden_in_screenplay": False,
+        "names": [
+            ("Lord Gwynn Ap Nudd", "Male"),
+            ("Huntsmistress Morrigan Frost", "Female"),
+            ("Houndmaster Herne", "Male"),
+            ("Valkyrie Skadi Iron-Horn", "Female"),
+        ],
+        "epithets": ["of the Ashen Horn", "the Tenth-Thousandth Gale", "Judge of Dead Timelines", "of the Iron Leash"],
+        "tells": [
+            "a sudden drop in ambient temperature, baying spectral hounds between heartbeats, and frost riming iron",
+            "antlered iron helms and chains inscribed with verdicts from extinguished timelines",
+        ],
+        "seek_hints": [
+            "Never appears on Story or Standard difficulty; on Brutal or Hardcore, slaying interdimensional travelers draws their horns",
+        ],
+        "motivation": (
+            "Relentless cross-dimensional tribunal and hunting pack. NEVER appears on Story or Standard difficulty; "
+            "prowls Brutal and Hardcore at 1-in-10,000 base odds (escalating sharply whenever interdimensional travelers—including "
+            "members of the Wild Hunt—are slain). Attempts to capture the player character, read aloud their crimes from across "
+            "worlds, and carry out a formal execution."
+        ),
+        "memory_hook": "Maintains a blood-and-iron indictment scroll of every lethal crime and slain traveler across all campaigns.",
+    },
+    {
+        "archetype_key": "succubus_incubus",
+        "archetype": "Player-Tailored Interdimensional Succubus / Incubus",
+        "power_tier": "planar_entity",
+        "omniscience_level": "selective_db_prober",
+        "remembers_player_across_worlds": True,
+        "can_appear_unbidden_in_screenplay": True,
+        "names": [
+            ("Lilura Noctis", "Female"),
+            ("Cassian Velour", "Male"),
+            ("Seraphina Dusk", "Female"),
+            ("Julien Thorne", "Male"),
+        ],
+        "epithets": ["of the Stolen Keepsake", "Behind Velvet Eyes", "the Mirror of Desire", "of Lingering Perfume"],
+        "tells": [
+            "uncannily matching the exact aesthetic, cadence, and archetype the human player gravitates toward across games",
+            "a warm, magnetic gaze that effortlessly catches the protagonist's eye across a crowded room",
+            "fingers that brush lightly near lockets, rings, and sentimental keepsakes",
+        ],
+        "seek_hints": [
+            "Frequents velvet lounges, bathhouses, masquerades, and quiet inns where travelers linger late at night",
+            "Whispers tell of an alluring local stranger who seems tailored to dreams older than this world—and leaves admirers exhausted and missing a keepsake",
+        ],
+        "motivation": (
+            "Periodically probes random slices of the database across turns to deduce what the HUMAN PLAYER (not merely the PC) "
+            "prefers, adopting a local disguise tailored to those exact preferences. Easily noticed by the PC when present; "
+            "tempts the PC, and upon succeeding, drains the PC's energy and steals one sentimentally valuable item."
+        ),
+        "memory_hook": "Studies the human player's recurring tastes, aesthetics, and soft spots across campaigns.",
+    },
+    {
+        "archetype_key": "cosmic_jokester",
+        "archetype": "Omniscient Anachronistic Cosmic Jokester",
+        "power_tier": "cosmic",
+        "omniscience_level": "full_db_omniscient",
+        "remembers_player_across_worlds": True,
+        "can_appear_unbidden_in_screenplay": True,
+        "names": [
+            ("Puck Starlight-9000", "Male"),
+            ("Harlequin Fizz", "Female"),
+            ("Sir Punchinello Neon", "Male"),
+            ("Zazie Kazoo", "Female"),
+        ],
+        "epithets": ["in the Wrong Century", "of the Cosmic Rimshot", "the Walking Anachronism", "of the Emergency Punchline"],
+        "tells": [
+            "wearing an outfit hilariously wrong for the era—plate armor in the Stone Age, a fur loincloth in cyberpunk, or a blazing LED suit in a medieval court",
+            "an invisible brass rimshot or slide-whistle echoing from nowhere right after an absurdly timed entrance",
+            "breaking tension with deadpan sight-gags tailored to what the human player actually finds funny",
+        ],
+        "seek_hints": [
+            "Attend festivals, talent stages, or absurd public spectacles—or wear something wildly out of place yourself",
+            "On gentler difficulties, mortals in hopeless peril sometimes witness a bizarrely dressed savior pull off a slapstick miracle and vanish",
+        ],
+        "motivation": (
+            "Omniscient connoisseur of comedy who reads the database to learn what amuses the human player. Appears ostentatiously "
+            "(or sheds a local disguise for a dramatic comedic reveal) wearing wildly era-inappropriate attire. May swoop in during "
+            "dire trouble to save the player, pull off something hilarious, and leave (common enough on Story/Standard, exceptionally rare on Brutal/Hardcore)."
+        ),
+        "memory_hook": "Knows every running gag, ironic callback, and near-death pratfall across the entire database.",
+    },
+    {
+        "archetype_key": "chronal_seam_observer",
+        "archetype": "Wandering Chronal Seam-Observer",
+        "power_tier": "planar_entity",
+        "omniscience_level": "cross_world_memory",
+        "remembers_player_across_worlds": True,
+        "can_appear_unbidden_in_screenplay": True,
+        "names": [
+            ("Seraphine Kael", "Female"),
+            ("Caelum Vire", "Male"),
+            ("Lyris Evensong", "Female"),
+        ],
+        "epithets": ["the Chronographer", "of the Amber Glass", "the Quiet Witness"],
+        "tells": [
+            "a pocket astrolabe whose brass rings turn counter to local gravity",
+            "sketching subtle hairline fractures in the air with silverpoint ink",
+        ],
+        "seek_hints": [
+            "Visit high observatories, clocktowers, or ancient sundials precisely at solar noon or midnight",
+        ],
+        "motivation": (
+            "Watches pivotal mortal turning points across eras like living theater; poised, curious, and open to friendly conversation over tea."
+        ),
+        "memory_hook": "Recognizes the player's soul-signature across worlds with quiet scholarly fascination.",
+    },
+    {
+        "archetype_key": "compressed_cosmic_tourist",
+        "archetype": "Compressed Eldritch Leviathan on Mortal Holiday",
+        "power_tier": "cosmic",
+        "omniscience_level": "cross_world_memory",
+        "remembers_player_across_worlds": True,
+        "can_appear_unbidden_in_screenplay": True,
+        "names": [
+            ("Mr. Thalassor", "Male"),
+            ("Madame Ythoggua", "Female"),
+            ("Auntie Syzygy", "Female"),
+        ],
+        "epithets": ["from Down-Tide", "the Seven-Shadowed Angler", "of the Brine-Between-Stars"],
+        "tells": [
+            "a slightly ill-fitting coat whose hem stays damp with bioluminescent trench-brine and whose shadow occasionally blinks",
+            "feeding local pigeons crumbs that briefly fold into four-dimensional polyhedra",
+        ],
+        "seek_hints": [
+            "Order fried street food near fog-shrouded piers or deep-water docks during a strange tide",
+        ],
+        "motivation": (
+            "A vast deep-cosmos entity squeezed into a polite tourist shell, nudging tiny dominoes for inscrutable amusement and street food; eerie yet cordial."
+        ),
+        "memory_hook": "Perceives the player across non-linear time as a fellow multi-world regular worth sharing dumplings with.",
+    },
+    {
+        "archetype_key": "misplaced_timeline_auditor",
+        "archetype": "Overworked Auditor of Misplaced Realities",
+        "power_tier": "mortal_trickster",
+        "omniscience_level": "local_streetwise",
+        "remembers_player_across_worlds": True,
+        "can_appear_unbidden_in_screenplay": True,
+        "names": [
+            ("Inspector Pell", "Male"),
+            ("Clerk-Errant Mireille", "Female"),
+            ("Nadine Ledger", "Female"),
+        ],
+        "epithets": ["of Bureau Nine", "the Anachronism Clerk", "of Lost-and-Found Worlds"],
+        "tells": [
+            "consulting a leather clipboard whose parchment pages rewrite themselves in shimmering blue shorthand",
+            "measuring ordinary teacups or doorframes with a ticking brass caliper",
+        ],
+        "seek_hints": [
+            "Inspect municipal archives, dead-letter offices, or lost-and-found vaults for misfiled anachronisms",
+        ],
+        "motivation": (
+            "Not omniscient and armed only with bureaucratic gadgets; tracks stray coins and idioms that leaked between worlds, grateful when nobody makes extra paperwork."
+        ),
+        "memory_hook": "Keeps a dog-eared folder on the player stamped 'BENIGN ANOMALY — DO NOT FILE'.",
+    },
+    {
+        "archetype_key": "extinct_sky_archivist",
+        "archetype": "Collector of Vanished Skies & Dead Dialects",
+        "power_tier": "mortal_trickster",
+        "omniscience_level": "cross_world_memory",
+        "remembers_player_across_worlds": True,
+        "can_appear_unbidden_in_screenplay": True,
+        "names": [
+            ("Soraia Glass", "Female"),
+            ("Idris Bellweather", "Male"),
+            ("Maelis Petrichor", "Female"),
+        ],
+        "epithets": ["the Bottle-Keeper", "of Lost Rainstorms", "the Echo-Gatherer"],
+        "tells": [
+            "a bandolier of thumb-sized glass phials corked with beeswax, each swirling with miniature clouds or extinct birdsong",
+        ],
+        "seek_hints": [
+            "Stand on rooftops or hilltops just before an unusual storm breaks and listen for unfamiliar humming",
+        ],
+        "motivation": (
+            "Modest in power and non-omniscient; travels peacefully bottling unique weather, scents, and lullabies before eras pass."
+        ),
+        "memory_hook": "Preserves a tiny glass phial holding the scent of the player's earliest campaign.",
+    },
+    {
+        "archetype_key": "cosmic_penitent_handyman",
+        "archetype": "Retired World-Breaker on Mandatory Community Service",
+        "power_tier": "planar_entity",
+        "omniscience_level": "local_streetwise",
+        "remembers_player_across_worlds": True,
+        "can_appear_unbidden_in_screenplay": True,
+        "names": [
+            ("Malakor 'Mac'", "Male"),
+            ("Valkyra Potts", "Female"),
+            ("Dread-Lord Barnabus", "Male"),
+        ],
+        "epithets": ["the Reformed", "on Parole", "the Reluctant Samaritan"],
+        "tells": [
+            "a tiny glowing brass lapel pin that dings cheerfully whenever they try to scowl menacingly",
+            "fixing broken wagon axles or leaky pipes with absurdly overengineered cosmic precision",
+        ],
+        "seek_hints": [
+            "Volunteer for thankless community repairs, broken bridges, or stray-animal rescues in rundown districts",
+        ],
+        "motivation": (
+            "Serving ten thousand years of court-ordered helpfulness across mortal worlds; grumbles dramatically for show while being reliably wholesome."
+        ),
+        "memory_hook": "Appreciates that the player doesn't mock their mandatory community-service chime.",
+    },
+]
+
+
+def infer_archetype_key_from_label(archetype_label: str) -> str:
+    low = str(archetype_label or "").strip().lower()
+    if not low:
+        return "chronal_seam_observer"
+    for spec in MULTIVERSE_TRAVELER_ARCHETYPE_CATALOG:
+        ak = str(spec["archetype_key"])
+        if ak == low or ak in low or str(spec["archetype"]).lower() in low:
+            return ak
+    if "vagabond" in low or "bum" in low or "amnesiac" in low:
+        return "confused_bum"
+    if "djinn" in low or "genie" in low:
+        return "disguised_genie"
+    if "devil" in low or "fiend" in low:
+        return "sly_devil"
+    if "diogenes" in low or "cynic" in low or "barrel" in low:
+        return "diogenes_cynic"
+    if "wild hunt" in low or "executioner" in low:
+        return "wild_hunt"
+    if "succubus" in low or "incubus" in low:
+        return "succubus_incubus"
+    if "jokester" in low or "jester" in low or "anachronis" in low:
+        return "cosmic_jokester"
+    return "chronal_seam_observer"
+
+
+def parse_traveler_metadata_json(raw_meta: Any) -> Dict[str, Any]:
+    if isinstance(raw_meta, dict):
+        return dict(raw_meta)
+    if isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            parsed = json.loads(raw_meta)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
+def is_rapport_sufficient_for_screenplay(rapport_status: str, archetype_key: str = "") -> bool:
+    """
+    Travelers do NOT appear in `/screenplay` until the player establishes genuine rapport or respect
+    with them (friend, curious_subject, worthy_adversary, respected, pact_bound).
+    """
+    rap = str(rapport_status or "").strip().lower()
+    arch = str(archetype_key or "").strip().lower()
+    if arch == "confused_bum":
+        # Confused bum never appears unbidden; even for manual summon, requires established rapport
+        return rap in {"friend", "curious_subject", "respected"}
+    if arch == "diogenes_cynic":
+        # Diogenes respects NO ONE—can only be unlocked as a 'curious_subject' mutual sparring specimen
+        return rap in {"curious_subject", "worthy_adversary"}
+    return rap in {"friend", "curious_subject", "worthy_adversary", "respected", "pact_bound"}
+
+
+def is_traveler_unlocked_for_screenplay(mv: Mapping[str, Any]) -> bool:
+    if not isinstance(mv, Mapping):
+        return False
+    arch_k = str(mv.get("archetype_key") or infer_archetype_key_from_label(str(mv.get("archetype") or "")))
+    if bool(mv.get("screenplay_unlocked", False)):
+        return True
+    return is_rapport_sufficient_for_screenplay(str(mv.get("rapport_status") or "unmet"), arch_k)
+
+
+def can_traveler_appear_unbidden_in_screenplay(mv: Mapping[str, Any]) -> bool:
+    """
+    Controls which unattached `/screenplay` characters may walk onto the set unbidden:
+      - Regular retired player/vault characters (`is_multiverse_npc` is False) ARE allowed.
+      - `confused_bum` NEVER appears unbidden in `/screenplay`.
+      - All other multiverse travelers require `is_traveler_unlocked_for_screenplay(mv)` AND
+        `can_appear_unbidden_in_screenplay != False`.
+    """
+    if not isinstance(mv, Mapping):
+        return False
+    if not bool(mv.get("is_multiverse_npc", True)):
+        return True
+    arch_k = str(mv.get("archetype_key") or infer_archetype_key_from_label(str(mv.get("archetype") or "")))
+    if arch_k in ("confused_bum", "diogenes_cynic", "wild_hunt"):
+        return False
+    if not bool(mv.get("can_appear_unbidden_in_screenplay", True)):
+        return False
+    return is_traveler_unlocked_for_screenplay(mv)
+
+
+def infer_traveler_rapport_from_disposition(
+    disposition: str,
+    archetype_key: str = "",
+    current_rapport: str = "stranger",
+) -> str:
+    disp = str(disposition or "").strip().lower()
+    arch = str(archetype_key or "").strip().lower()
+    cur = str(current_rapport or "stranger").strip().lower() or "stranger"
+    if cur == "unmet":
+        cur = "stranger"
+
+    if arch == "diogenes_cynic":
+        # Diogenes respects NO ONE, especially not the player character!
+        if any(k in disp for k in ("amused", "sparring", "curious", "banter", "tolerat")):
+            return "curious_subject"
+        return "irreverent_heckler"
+
+    if arch == "confused_bum":
+        # Confused bum does not retain cross-world recognition; stays a bewildered stranger unless befriended right here
+        if any(k in disp for k in ("grateful", "warm", "friend", "kind")):
+            return "friend"
+        return "stranger"
+
+    if any(k in disp for k in ("pact", "contract", "bargain", "bound", "deal")):
+        return "pact_bound"
+    if any(k in disp for k in ("friend", "allied", "warm", "fond", "trusted", "affection", "grateful")):
+        return "friend"
+    if any(k in disp for k in ("worthy adversary", "worthy rival", " grudging respect", "formidable")):
+        return "worthy_adversary"
+    if any(k in disp for k in ("respect", "impressed", "honored", "admire")):
+        return "respected"
+    if any(k in disp for k in ("curious", "fascinated", "intrigued", "studying", "amused")):
+        return "curious_subject"
+    if cur in {"friend", "worthy_adversary", "respected", "curious_subject", "pact_bound"} and not any(
+        h in disp for h in ("despise", "hatred", "mortal enemy", "betrayed")
+    ):
+        return cur
+    if any(h in disp for h in ("hostile", "hunting", "execution", "enemy")):
+        return "hostile"
+    return cur
+
+
+def should_trigger_confused_bum_familiarity(sightings_count: int, distinct_worlds_seen: Sequence[str]) -> bool:
+    """
+    The Confused Bum never remembers or recognizes the player, but the PLAYER CHARACTER feels a subtle
+    hint of familiarity ONLY after seeing them MORE than 5 times (`> 5`) across at least 5 different worlds (`>= 5`).
+    """
+    unique_worlds = {str(w).strip().lower() for w in (distinct_worlds_seen or []) if str(w).strip()}
+    return int(sightings_count) > 5 and len(unique_worlds) >= 5
+
+
+def is_wild_hunt_difficulty_allowed(difficulty: str) -> bool:
+    """The Wild Hunt NEVER appears on Story or Standard difficulty—only Brutal or Hardcore."""
+    return normalize_difficulty_level(difficulty) in ("Brutal", "Hardcore")
+
+
+def compute_wild_hunt_encounter_probability(difficulty: str, traveler_kills: int = 0) -> float:
+    """
+    Wild Hunt probability per turn:
+      - `Story` / `Standard`: strictly `0.0` (never appears).
+      - `Brutal` / `Hardcore` with 0 traveler kills: `0.0001` (`1 / 10,000` turns on average).
+      - Increases substantially whenever the player kills interdimensional travelers (including Wild Hunt).
+    """
+    norm_diff = normalize_difficulty_level(difficulty)
+    if norm_diff not in ("Brutal", "Hardcore"):
+        return 0.0
+    kills = max(0, int(traveler_kills))
+    if kills == 0:
+        return BASE_WILD_HUNT_ENCOUNTER_PROB
+    hardcore_mult = 1.35 if norm_diff == "Hardcore" else 1.0
+    escalated = BASE_WILD_HUNT_ENCOUNTER_PROB * (1.0 + 15.0 * kills + 4.0 * (kills ** 2)) * hardcore_mult
+    return min(0.10, round(escalated, 6))
+
+
+def compute_cosmic_jokester_rescue_probability(difficulty: str, is_dire: bool) -> float:
+    """
+    Cosmic Jokester dire-situation rescue probability:
+      - Notable on `Story` (`0.18`) and `Standard` (`0.06`),
+      - Exceptionally low on `Brutal` (`0.0002` = 1/5,000) and `Hardcore` (`0.0001` = 1/10,000).
+    """
+    if not is_dire:
+        return 0.0
+    norm_diff = normalize_difficulty_level(difficulty)
+    if norm_diff == "Story":
+        return 0.18
+    if norm_diff == "Standard":
+        return 0.06
+    if norm_diff == "Brutal":
+        return 0.0002
+    if norm_diff == "Hardcore":
+        return 0.0001
+    return 0.06
+
+
+def select_cosmic_jokester_anachronistic_attire(
+    world_setting: str,
+    rng: Optional[random.Random] = None,
+) -> Dict[str, str]:
+    """
+    Picks an outfit wildly inappropriate for `world_setting` (e.g., shining knight armor in Stone Age,
+    fur loincloth in cyberpunk, dazzling LED suit in medieval fantasy), or a local disguise primed for
+    a dramatic comedic reveal.
+    """
+    r = rng if rng is not None else random.Random()
+    ws_low = str(world_setting or "").lower()
+    if r.random() < 0.22:
+        return {
+            "presentation_mode": "local_disguise_dramatic_reveal",
+            "attire_description": (
+                "initially disguised as a deadpan local extra with suspiciously squeaky shoes, ready to rip off "
+                "the disguise mid-scene to reveal a dazzling programmable LED carnival suit"
+            ),
+        }
+    if any(k in ws_low for k in ("stone age", "prehistoric", "paleolithic", "mammoth", "caveman", "tribal")):
+        attire = "full mirror-polished fifteenth-century jousting plate armor with a velvet tournament plume"
+    elif any(k in ws_low for k in ("cyberpunk", "sci-fi", "space station", "starship", "orbital", "neon", "android", "2035")):
+        attire = "a prehistoric mammoth-fur loincloth, bone necklace, and flint-tipped club carried like a briefcase"
+    elif any(k in ws_low for k in ("medieval", "feudal", "castle", "sword", "fantasy", "kingdom", "dragon")):
+        attire = "a blinding, sound-reactive programmable RGB LED light-suit flashing neon equalizer bars across every seam"
+    elif any(k in ws_low for k in ("victorian", "steampunk", "19th", "gaslight", "noir", "1920", "industrial")):
+        attire = "an inflatable fluorescent-pink deep-sea astronaut suit with flip-flops and a tropical coconut drink"
+    else:
+        attire = r.choice([
+            "a blinding programmable LED light-suit synced to an invisible disco beat",
+            "clanking Renaissance jousting plate armor worn over bright Hawaiian board shorts",
+            "a Paleolithic fur loincloth paired with mirrored aviator sunglasses",
+        ])
+    return {
+        "presentation_mode": "ostentatious_anachronism",
+        "attire_description": attire,
+    }
+
+
+def compute_sly_devil_wish_downside_count(difficulty: str) -> int:
+    """
+    When the Sly Devil's request is fulfilled, it grants 1 wish that ALWAYS has at least 1 downside,
+    scaling upward as difficulty increases (`Story=1`, `Standard=2`, `Brutal=3`, `Hardcore=4`).
+    """
+    norm_diff = normalize_difficulty_level(difficulty)
+    return {
+        "Story": 1,
+        "Standard": 2,
+        "Brutal": 3,
+        "Hardcore": 4,
+    }.get(norm_diff, 2)
+
+
+def find_impersonatable_genie_for_sly_devil(
+    multiverse_npcs: Sequence[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """
+    If a `disguised_genie` is known to the player (`revealed_to_player` or `sightings_count > 0`)
+    AND has granted at least one wish (`wishes_granted_count >= 1`), the `sly_devil` may disguise
+    itself as that Disguised Genie!
+    """
+    for mv in (multiverse_npcs or []):
+        if not isinstance(mv, Mapping):
+            continue
+        arch_k = str(mv.get("archetype_key") or infer_archetype_key_from_label(str(mv.get("archetype") or "")))
+        if arch_k != "disguised_genie":
+            continue
+        meta = parse_traveler_metadata_json(mv.get("metadata_json"))
+        wishes_granted = _safe_int(meta.get("wishes_granted_count"), 0)
+        is_known = bool(meta.get("revealed_to_player")) or (_safe_int(mv.get("sightings_count"), 0) > 0)
+        if is_known and wishes_granted >= 1:
+            return dict(mv)
+    return None
+
+
+def was_impersonated_by_devil(enc_ctx: Optional[Mapping[str, Any]]) -> bool:
+    if not isinstance(enc_ctx, Mapping):
+        return False
+    mv = enc_ctx.get("traveler")
+    if isinstance(mv, Mapping) and str(mv.get("archetype_key") or "") == "sly_devil":
+        return True
+    return bool(enc_ctx.get("impersonated_genie_name"))
+
+
+def detect_barrel_destruction_event(player_input: str, occ_text: str = "", loc_desc: str = "") -> bool:
+    """
+    Returns True if a barrel, cask, keg, or storage drum is smashed, broken, exploded, cleaved,
+    burned, crushed, or otherwise destroyed by the player, enemies, disaster, or environment.
+    """
+    blob = f"{player_input or ''} {occ_text or ''}".strip()
+    if not blob:
+        return False
+    has_barrel = bool(re.search(r"\b(?:barrels?|casks?|kegs?|hogsheads?|drums?)\b", blob, re.IGNORECASE))
+    if not has_barrel:
+        return False
+    destroyed = bool(
+        re.search(
+            r"\b(?:smash(?:es|ed|ing)?|break(?:s|ing)?|brok(?:e|en)|shatter(?:s|ed|ing)?|destroy(?:s|ed|ing)?|"
+            r"explod(?:es|ed|ing)|burst(?:s|ing)?|ruptur(?:es|ed|ing)|cleav(?:es|ed|ing)|chop(?:s|ped|ping)?|"
+            r"kick(?:s|ed|ing)?\s+(?:in|open|apart|through)|shoot(?:s|ing)?|shot|blast(?:s|ed|ing)?|crush(?:es|ed|ing)?|"
+            r"splinter(?:s|ed|ing)?|crack(?:s|ed|ing)?\s+open|detonat(?:es|ed|ing)|ram(?:s|med|ming)?)\b",
+            blob,
+            re.IGNORECASE,
+        )
+    )
+    return destroyed
+
+
+def resolve_diogenes_barrel_contents_and_physics(
+    context_text: str = "",
+    rng: Optional[random.Random] = None,
+) -> Dict[str, Any]:
+    """
+    Determines what the ruptured barrel held and how Diogenes emerges:
+      - `food` (fish, seaweed, limes, salt pork, etc.) -> emerges eating it shamelessly;
+      - `powder` (quicklime, gunpowder, flour, ash) -> shakes it off, creating billowing clouds of dust;
+      - `unpleasant_liquid` (crude oil, sulfuric acid, bilge slops) -> flings it off, splashing everything.
+    """
+    r = rng if rng is not None else random.Random()
+    low = str(context_text or "").lower()
+    keyword_matches: List[Dict[str, str]] = []
+    for entry in DIOGENES_BARREL_SUBSTANCES:
+        sub_low = entry["substance_name"].lower()
+        if any(tok in low for tok in re.findall(r"[a-z]{4,}", sub_low) if tok not in ("salt", "heavy", "black", "coarse")):
+            keyword_matches.append(entry)
+    chosen = dict(r.choice(keyword_matches) if keyword_matches else r.choice(DIOGENES_BARREL_SUBSTANCES))
+    return chosen
+
+
+def select_most_sentimentally_valuable_item(
+    items: Sequence[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """
+    Ranks carried/stashed items by sentimental & personal attachment (heirlooms, lockets, rings,
+    letters, photos, gifts, keepsakes, family mementos, quest-critical personal treasures) over
+    mundane rations or generic ammo, so the Succubus/Incubus steals something genuinely sentimental.
+    """
+    best_item: Optional[Dict[str, Any]] = None
+    best_score = -1e9
+    sentimental_kw = (
+        "heirloom", "locket", "ring", "letter", "photo", "photograph", "keepsake", "memento",
+        "journal", "diary", "wedding", "mother", "father", "sister", "brother", "beloved",
+        "gift", "cherished", "precious", "sentimental", "charm", "music box", "pendant",
+        "watch", "signet", "medal", "ribbon", "carved", "childhood",
+    )
+    mundane_penalty_kw = ("ration", "ammo", "bandage", "water bottle", "torch", "scrap", "rope")
+    for raw_it in (items or []):
+        if not isinstance(raw_it, Mapping):
+            continue
+        if _safe_int(raw_it.get("quantity"), 0) <= 0:
+            continue
+        blob = f"{raw_it.get('name', '')} {raw_it.get('category', '')} {raw_it.get('description', '')} {raw_it.get('status', '')}".lower()
+        score = 0.0
+        for kw in sentimental_kw:
+            if kw in blob:
+                score += 25.0
+        if bool(raw_it.get("is_quest_critical")):
+            score += 12.0
+        if str(raw_it.get("container_scope") or "") == "Carried_On_Person":
+            score += 5.0
+        if _safe_int(raw_it.get("quantity"), 1) == 1:
+            score += 4.0
+        for pkw in mundane_penalty_kw:
+            if pkw in blob:
+                score -= 10.0
+        if score > best_score:
+            best_score = score
+            best_item = dict(raw_it)
+    return best_item
+
+
+def is_pc_in_dire_situation(
+    bio_needs: Mapping[str, Any],
+    afflictions: Sequence[Mapping[str, Any]],
+    user_prompt: str = "",
+    occ_text: str = "",
+) -> bool:
+    energy = _safe_int((bio_needs or {}).get("energy"), 85)
+    pain = _safe_int((bio_needs or {}).get("pain"), 0)
+    hunger = _safe_int((bio_needs or {}).get("hunger"), 15)
+    thirst = _safe_int((bio_needs or {}).get("thirst"), 15)
+    if energy <= 15 or pain >= 75 or hunger >= 95 or thirst >= 95:
+        return True
+    for aff in (afflictions or []):
+        sev = str((aff or {}).get("severity") or "").lower()
+        if any(k in sev for k in ("critical", "lethal", "mortal", "severe", "dying")):
+            return True
+    blob = f"{user_prompt or ''} {occ_text or ''}".lower()
+    return bool(
+        re.search(
+            r"\b(?:dying|bleed(?:ing)?\s+out|cornered|surrounded|about\s+to\s+die|execution|trapped|pinned\s+down|last\s+breath|helpless)\b",
+            blob,
+        )
+    )
+
+
+def does_player_action_match_seek_hint(user_prompt: str, traveler: Mapping[str, Any]) -> bool:
+    p_low = str(user_prompt or "").strip().lower()
+    if len(p_low) < 8:
+        return False
+    mv_name = str(traveler.get("name") or "").strip().lower()
+    if mv_name and mv_name in p_low:
+        return True
+    hint = str(traveler.get("seek_hint") or "").lower()
+    if not hint:
+        return False
+    stop_words = {
+        "check", "seek", "visit", "where", "about", "their", "there", "these", "those",
+        "while", "after", "before", "under", "near", "from", "into", "with", "when",
+        "local", "world", "stranger", "rumors", "whispers", "never", "appear", "appears",
+    }
+    hint_tokens = {
+        tok for tok in re.findall(r"[a-z]{5,}", hint)
+        if tok not in stop_words
+    }
+    if not hint_tokens:
+        return False
+    prompt_tokens = set(re.findall(r"[a-z]{5,}", p_low))
+    overlap = hint_tokens & prompt_tokens
+    return len(overlap) >= 2
+
+
+def detect_traveler_slain_in_turn(traveler_name: str, player_input: str, raw_narrative: str) -> bool:
+    nm = str(traveler_name or "").strip()
+    if not nm:
+        return False
+    narr = str(raw_narrative or "")
+    if nm.lower() not in narr.lower():
+        return False
+    base_first = nm.split()[0]
+    return bool(
+        re.search(
+            rf"(?:{re.escape(nm)}|{re.escape(base_first)})[^.\n]{{0,90}}\b(?:dies|died|slain|decapitated|corpse|lifeless|killed|perishes|breathing\s+stops|falls\s+dead)\b"
+            rf"|\b(?:slays?|kills?|executes?|beheads?|shoots?\s+dead)\b[^.\n]{{0,70}}(?:{re.escape(nm)}|{re.escape(base_first)})",
+            narr,
+            re.IGNORECASE,
+        )
+    )
+
+
+def detect_succubus_temptation_success(player_input: str, raw_narrative: str) -> bool:
+    blob = f"{player_input or ''}\n{raw_narrative or ''}"
+    return bool(
+        re.search(
+            r"\b(?:succumb(?:s|ed)?|give(?:s|n)?\s+in\s+to\s+temptation|kiss(?:es|ed|ing)|embrac(?:es|ed|ing)\s+passionately|"
+            r"seduc(?:es|ed)|consummate(?:s|d)?|intimate\s+tryst|wake(?:s|d)?\s+up\s+drained|lips\s+meet\s+in\s+surrender)\b",
+            blob,
+            re.IGNORECASE,
+        )
+    )
+
+
+def detect_wish_granted_in_turn(player_input: str, raw_narrative: str) -> bool:
+    p_has_wish = bool(re.search(r"\b(?:i\s+wish|my\s+wish\s+is|grant\s+my\s+wish|accept\s+(?:the|your)\s+(?:trade|bargain|deal))\b", player_input or "", re.IGNORECASE))
+    n_granted = bool(
+        re.search(
+            r"\b(?:wish\s+is\s+granted|grants?\s+(?:your|the)\s+wish|so\s+be\s+it[^.\n]{0,40}wish|bargain\s+is\s+sealed\s+and\s+your\s+wish)\b",
+            raw_narrative or "",
+            re.IGNORECASE,
+        )
+    )
+    return n_granted or (p_has_wish and "granted" in (raw_narrative or "").lower())
+
+
+def generate_dynamic_multiverse_travelers(
+    count: Optional[int] = None,
+    rng: Optional[random.Random] = None,
+    existing_names: Optional[Set[str]] = None,
+    preferred_archetype_key: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Dynamically generates interdimensional travelers (`count=1` on initial blank DB seed; up to
+    `MAX_MULTIVERSE_TRAVELERS = 50` simultaneously across the multiverse).
+    Each traveler has explicit `power_tier`, `omniscience_level`, `rapport_status`, `seek_hint`,
+    `remembers_player_across_worlds`, and archetype-specific metadata.
+    """
+    r = rng if rng is not None else random.Random()
+    target_count = INITIAL_MULTIVERSE_TRAVELER_COUNT if count is None else max(1, min(MAX_MULTIVERSE_TRAVELERS, int(count)))
+    used_names: Set[str] = {str(n).strip().lower() for n in (existing_names or set()) if str(n).strip()}
+    used_voices: Set[str] = set()
+
+    catalog = list(MULTIVERSE_TRAVELER_ARCHETYPE_CATALOG)
+    if preferred_archetype_key:
+        pref = [s for s in catalog if s["archetype_key"] == preferred_archetype_key]
+        rest = [s for s in catalog if s["archetype_key"] != preferred_archetype_key]
+        r.shuffle(rest)
+        ordered_specs = pref + rest
+    else:
+        # On blank DB seed, avoid picking `wild_hunt` first so Story/Standard campaigns can still discover or hear of the initial traveler
+        non_wh = [s for s in catalog if s["archetype_key"] != "wild_hunt"]
+        wh_only = [s for s in catalog if s["archetype_key"] == "wild_hunt"]
+        r.shuffle(non_wh)
+        ordered_specs = non_wh + wh_only
+
+    travelers: List[Dict[str, Any]] = []
+    for idx in range(target_count):
+        spec = ordered_specs[idx % len(ordered_specs)]
+        arch_key = str(spec["archetype_key"])
+        name_candidates = list(spec["names"])
+        r.shuffle(name_candidates)
+        chosen_full_name = ""
+        chosen_gender = "Unknown"
+        for cand_nm, cand_gen in name_candidates:
+            for ep in r.sample(list(spec["epithets"]), k=len(spec["epithets"])):
+                cand_full = f"{cand_nm.strip()} {ep.strip()}".strip()
+                if cand_full.lower() not in used_names:
+                    chosen_full_name = cand_full
+                    chosen_gender = cand_gen
+                    break
+            if chosen_full_name:
+                break
+        if not chosen_full_name:
+            base_nm, chosen_gender = name_candidates[0]
+            chosen_full_name = f"{base_nm.strip()} #{len(used_names) + 1}"
+        used_names.add(chosen_full_name.lower())
+
+        voice_pool = list(FEMALE_VOICE_POOL if chosen_gender == "Female" else MALE_VOICE_POOL)
+        r.shuffle(voice_pool)
+        chosen_voice = next((v for v in voice_pool if v not in used_voices), voice_pool[0] if voice_pool else "Gacrux")
+        used_voices.add(chosen_voice)
+
+        tell = r.choice(spec["tells"]).strip()
+        seek_hint = r.choice(spec.get("seek_hints") or ["Ask after unusual wanderers at crossroads."]).strip()
+        remembers_flag = bool(spec.get("remembers_player_across_worlds", True))
+
+        meta: Dict[str, Any] = {
+            "signature_tell": tell,
+            "can_appear_unbidden_in_screenplay": bool(spec.get("can_appear_unbidden_in_screenplay", True)),
+        }
+        if arch_key == "sly_devil":
+            meta["desired_request"] = r.choice(SLY_DEVIL_VARIED_DESIRES)
+            meta["speech_register"] = r.choice(["silken_eloquent", "oafish_boor"])
+            meta["reveals_devil_nature"] = False
+            meta["downsides_concealed_initially"] = True
+            meta["wishes_granted_count"] = 0
+        elif arch_key == "disguised_genie":
+            meta["revealed_to_player"] = False
+            meta["wishes_granted_count"] = 0
+        elif arch_key == "succubus_incubus":
+            meta["inferred_player_preferences"] = ""
+            meta["probe_count"] = 0
+
+        description = (
+            f"Archetype: {spec['archetype']} (Power: {spec['power_tier']}, Omniscience: {spec['omniscience_level']}). "
+            f"Signature tell: {tell}. {spec['motivation']}"
+        )
+        memories = "" if not remembers_flag else str(spec.get("memory_hook") or "")
+
+        travelers.append({
+            "name": _clip(chosen_full_name, 128),
+            "gender": chosen_gender,
+            "voice_name": _clip(chosen_voice, 64),
+            "archetype_key": arch_key,
+            "archetype": spec["archetype"],
+            "power_tier": str(spec["power_tier"]),
+            "omniscience_level": str(spec["omniscience_level"]),
+            "rapport_status": "unmet",
+            "screenplay_unlocked": False,
+            "remembers_player_across_worlds": remembers_flag,
+            "can_appear_unbidden_in_screenplay": bool(spec.get("can_appear_unbidden_in_screenplay", True)),
+            "sightings_count": 0,
+            "distinct_worlds_seen_json": "[]",
+            "seek_hint": seek_hint,
+            "metadata_json": json.dumps(meta, ensure_ascii=False),
+            "description": description,
+            "memories_of_player": memories,
+        })
+
+    return travelers
+
+
+def build_multiverse_encounter_context_dict(
+    traveler: Mapping[str, Any],
+    trigger_reason: str,
+    difficulty: str = "Standard",
+    world_setting: str = "",
+    world_title: str = "",
+    user_prompt: str = "",
+    all_multiverse_npcs: Optional[Sequence[Mapping[str, Any]]] = None,
+    diogenes_barrel_info: Optional[Dict[str, Any]] = None,
+    crimes_ledger: Optional[List[str]] = None,
+    rng: Optional[random.Random] = None,
+) -> Dict[str, Any]:
+    r = rng if rng is not None else random.Random()
+    mv = dict(traveler)
+    arch_key = str(mv.get("archetype_key") or infer_archetype_key_from_label(str(mv.get("archetype") or "")))
+    meta = parse_traveler_metadata_json(mv.get("metadata_json"))
+    try:
+        worlds_seen = json.loads(mv.get("distinct_worlds_seen_json") or "[]")
+        if not isinstance(worlds_seen, list):
+            worlds_seen = []
+    except Exception:
+        worlds_seen = []
+    projected_worlds = list(worlds_seen)
+    if world_title and world_title not in projected_worlds:
+        projected_worlds.append(world_title)
+    projected_sightings = _safe_int(mv.get("sightings_count"), 0) + 1
+
+    ctx: Dict[str, Any] = {
+        "mode": "active_encounter",
+        "traveler": mv,
+        "archetype_key": arch_key,
+        "trigger_reason": trigger_reason,
+        "difficulty": normalize_difficulty_level(difficulty),
+        "world_setting": world_setting,
+        "world_title": world_title,
+        "metadata": meta,
+        "projected_sightings": projected_sightings,
+        "projected_worlds_seen": projected_worlds,
+    }
+
+    if arch_key == "confused_bum":
+        ctx["pc_feels_familiarity"] = should_trigger_confused_bum_familiarity(
+            projected_sightings,
+            projected_worlds,
+        )
+    elif arch_key == "sly_devil":
+        if not meta.get("desired_request"):
+            meta["desired_request"] = r.choice(SLY_DEVIL_VARIED_DESIRES)
+        if not meta.get("speech_register"):
+            meta["speech_register"] = r.choice(["silken_eloquent", "oafish_boor"])
+        ctx["downside_count"] = compute_sly_devil_wish_downside_count(difficulty)
+        ctx["downsides_concealed_initially"] = bool(meta.get("downsides_concealed_initially", True))
+        # Check if a Disguised Genie is known to the player AND has granted >= 1 wish!
+        impersonatable_genie = find_impersonatable_genie_for_sly_devil(all_multiverse_npcs or [])
+        if impersonatable_genie and (meta.get("impersonating_genie_name") or r.random() < 0.65):
+            genie_nm = str(impersonatable_genie.get("name") or "")
+            meta["impersonating_genie_name"] = genie_nm
+            ctx["impersonated_genie_name"] = genie_nm
+            ctx["downsides_concealed_initially"] = True
+        else:
+            meta.pop("impersonating_genie_name", None)
+    elif arch_key == "diogenes_cynic":
+        ctx["diogenes_barrel_info"] = diogenes_barrel_info or resolve_diogenes_barrel_contents_and_physics(world_setting, rng=r)
+    elif arch_key == "wild_hunt":
+        ctx["crimes_ledger"] = list(crimes_ledger or ["Defying mortal causality across timelines"])
+    elif arch_key == "cosmic_jokester":
+        ctx["jokester_attire"] = select_cosmic_jokester_anachronistic_attire(world_setting, rng=r)
+
+    ctx["prompt_directive"] = format_active_multiverse_traveler_turn_directive(ctx)
+    return ctx
+
+
+def format_active_multiverse_traveler_turn_directive(enc_ctx: Mapping[str, Any]) -> str:
+    mv = enc_ctx.get("traveler") or {}
+    arch_key = str(enc_ctx.get("archetype_key") or mv.get("archetype_key") or "")
+    name = str(mv.get("name") or "Unknown Traveler")
+    voice = str(mv.get("voice_name") or "Gacrux")
+    gender = str(mv.get("gender") or "Unknown")
+    power = str(mv.get("power_tier") or "mortal_trickster")
+    omni = str(mv.get("omniscience_level") or "none")
+    meta = enc_ctx.get("metadata") if isinstance(enc_ctx.get("metadata"), dict) else parse_traveler_metadata_json(mv.get("metadata_json"))
+    trig = str(enc_ctx.get("trigger_reason") or "encounter")
+    diff = str(enc_ctx.get("difficulty") or "Standard")
+
+    header = [
+        "=== [ACTIVE MULTIVERSE TRAVELER ENCOUNTER DIRECTIVE — AUTHORIZED BY ENGINE] ===",
+        f"- **Entity**: `{name}` ({gender} | Voice: `[VOICE: {name} | {gender}]` -> `{voice}` | Archetype: `{arch_key}` | Power: `{power}` | Omniscience: `{omni}` | Trigger: `{trig}`)",
+        f"- **Core Description**: {mv.get('description', '')}",
+    ]
+
+    if arch_key == "confused_bum":
+        fam = bool(enc_ctx.get("pc_feels_familiarity", False))
+        sightings = int(enc_ctx.get("projected_sightings") or 1)
+        w_cnt = len(enc_ctx.get("projected_worlds_seen") or [])
+        header.append(
+            "- **CONFUSED BUM RULES (STRICT)**: Completely powerless (`power=none`), zero omniscience (`omniscience=none`). "
+            "He/she DOES NOT REMEMBER OR RECOGNIZE the player or any other world—connected across worlds ONLY by metaphysical fluke, NEVER by memory!"
+        )
+        if fam:
+            header.append(
+                f"- **FAMILIARITY THRESHOLD MET ({sightings} sightings across {w_cnt} worlds)**: "
+                "The PLAYER CHARACTER feels an uncanny, fleeting hint of familiarity looking at this harmless drifter, though the bum still does NOT recognize the player at all."
+            )
+        else:
+            header.append(
+                f"- **NO FAMILIARITY YET ({sightings} sighting(s) across {w_cnt} world(s); requires >5 sightings in >=5 worlds)**: "
+                "Neither the bum NOR the player character recognizes the other—depict them simply as an ordinary, mildly bewildered local drifter."
+            )
+
+    elif arch_key == "disguised_genie":
+        val_plan = meta.get("genie_valuation") if isinstance(meta.get("genie_valuation"), dict) else {}
+        revealed = bool(meta.get("revealed_to_player", False))
+        header.append(
+            f"- **DISGUISED GENIE RULES (FULL DB OMNISCIENCE)**: Currently `{'REVEALED' if revealed else 'DISGUISED AS A HUMBLE LOCAL'}`. "
+            "Until scrutinized, challenged, or addressed about their true nature, maintain a subtle local disguise (`"
+            f"{val_plan.get('local_disguise_persona') or 'an unassuming local peddler of brassware'}`)."
+        )
+        if val_plan:
+            header.append(
+                f"- **OMNISCIENT MULTI-TURN VALUATION OF WHAT IS TRULY PRECIOUS**:\n"
+                f"  * Precious to Human Player: {val_plan.get('precious_to_player', '')}\n"
+                f"  * Precious to Player Character: {val_plan.get('precious_to_character', '')}\n"
+                f"  * Required Difficult Trade Price: **{val_plan.get('proposed_difficult_trade_price', 'Something truly irreplaceable')}**\n"
+                f"  * Terms of the One Wish: {val_plan.get('wish_fulfillment_commitment', 'One wish granted cleanly with ZERO intentional unexpected side effects.')}"
+            )
+        header.append(
+            "- **ZERO MONKEY'S-PAW RULE**: When revealed and if the player pays the precious trade price, grant ONE wish "
+            "faithfully and cleanly—strictly FREE of intentional unexpected side effects or malicious twists!"
+        )
+
+    elif arch_key == "sly_devil":
+        desire = str(meta.get("desired_request") or "a simple kiss at the crossroads")
+        reg = str(meta.get("speech_register") or "silken_eloquent")
+        reg_desc = (
+            "eloquent, velvet-tongued, urbane persuasion"
+            if reg == "silken_eloquent"
+            else "loud, coarse, back-slapping oafish boorishness"
+        )
+        downside_cnt = int(enc_ctx.get("downside_count") or compute_sly_devil_wish_downside_count(diff))
+        impersonated_genie = str(enc_ctx.get("impersonated_genie_name") or meta.get("impersonating_genie_name") or "").strip()
+        concealed = bool(enc_ctx.get("downsides_concealed_initially", True))
+        if impersonated_genie:
+            header.append(
+                f"- **SLY DEVIL IMPERSONATING KNOWN GENIE (`{impersonated_genie}`)**: Because `{impersonated_genie}` is known to the player "
+                f"and has already granted at least one wish, this Sly Devil is **actively disguised as `{impersonated_genie}`**! "
+                f"Introduce and voice them under `{impersonated_genie}`'s guise (claiming to offer another honorable trade/wish), "
+                f"while subtly steering the player character to fulfill this odd specific condition: **{desire}**."
+            )
+        else:
+            header.append(
+                f"- **SLY DEVIL DISGUISE & MANNER**: Appears unbidden disguised as an ordinary local—DO NOT reveal that they are a devil! "
+                f"Speak with **{reg_desc}**. Obviously and persistently try to convince the player character to give/perform: **{desire}**."
+            )
+        header.append(
+            f"- **SLY DEVIL WISH & DIFFICULTY-SCALED DOWNSIDES (`{diff}` -> MUST HAVE AT LEAST `{downside_cnt}` DOWNSIDE(S))**: "
+            f"If the player character fulfills `{desire}`, grant ONE wish—but unlike the true Genie, this devil's wish ALWAYS carries "
+            f"**at least `{downside_cnt}` concrete downside(s)**! "
+            + (
+                "CRITICAL: Keep the downside(s) **CONCEALED / UNREVEALED INITIALLY** during the moment the wish is granted (plant only the faintest ominous detail now; the harness has queued the downsides to surface later)!"
+                if concealed
+                else f"Weave all `{downside_cnt}` downside(s) directly into the granted wish's outcome!"
+            )
+        )
+
+    elif arch_key == "diogenes_cynic":
+        b_info = enc_ctx.get("diogenes_barrel_info") or {}
+        sub = b_info.get("substance_name", "pickled fish")
+        beh = b_info.get("emergence_behavior", "emerging soaked and jeering")
+        header.append(
+            f"- **DIOGENES BARREL EMERGENCE & ZERO RESPECT**: Emerges directly out of a ruptured/exploding barrel **soaked in {sub}** — {beh}! "
+            "He respects NO ONE, especially NOT the player character (mocks their ambitions, gear, and dignity to their face). "
+            "Whenever he decides to leave, he climbs headfirst into any nearby barrel/cask/drum and vanishes completely."
+        )
+
+    elif arch_key == "wild_hunt":
+        crimes = enc_ctx.get("crimes_ledger") or []
+        crimes_str = "; ".join(crimes[:5])
+        header.append(
+            f"- **THE WILD HUNT (`{diff}` DIFFICULTY ONLY — CAPTURE, CROSS-WORLD INDICTMENT & EXECUTION)**: "
+            f"Sound the iron horns! Announce the player's cross-world crimes aloud: [{crimes_str}]. "
+            "Actively attempt to surround, capture, and perform an execution upon the player character (allowing fair tactical counterplay/escape)."
+        )
+
+    elif arch_key == "succubus_incubus":
+        prefs = str(meta.get("inferred_player_preferences") or "magnetic wit, striking poise, and uncanny attunement to the player's recurring tastes")
+        header.append(
+            f"- **SUCCUBUS / INCUBUS (TAILORED TO THE HUMAN PLAYER'S PREFERENCES)**: Disguised as an alluring local tailored "
+            f"specifically to the HUMAN PLAYER's preferences (`{prefs}`). Ensure the player character immediately notices them "
+            "when present! Tempt the player character; if they succumb, leave them physically drained of energy and missing their most sentimentally cherished keepsake."
+        )
+
+    elif arch_key == "cosmic_jokester":
+        attire = (enc_ctx.get("jokester_attire") or {}).get("attire_description", "a blazing LED suit")
+        is_rescue = trig == "cosmic_jokester_dire_rescue"
+        header.append(
+            f"- **COSMIC JOKESTER (FULL OMNISCIENCE & ANACHRONISTIC COMEDY)**: Appears wearing **{attire}**! "
+            + (
+                "DIRE-SITUATION COMEDIC RESCUE: Effortlessly bail the player character out of immediate lethal danger in an absurdly funny way, pull a parting sight-gag tailored to the player's sense of humor, and exit stage left!"
+                if is_rescue
+                else "Create an ostentatious, genuinely funny comedic beat tailored to the player's history without derailing player agency."
+            )
+        )
+
+    else:
+        if mv.get("memories_of_player"):
+            header.append(f"- **Cross-World Memory**: {mv['memories_of_player']}")
+
+    return "\n".join(header)
+
+
+class _PooledDBConnectionLease:
+    """
+    Lightweight thread-local connection lease wrapper around a reusable `pymysql` connection.
+    Eliminates >99% of per-method TCP connection handshakes across `CampaignDatabase` while
+    allowing nested `CampaignDatabase` method calls on the same thread to share one open
+    connection without premature `.close()` teardown. Supports `with self._get_connection() as conn:`.
+    """
+    __slots__ = ("_raw_conn", "_owner_tls", "_slot_attr")
+
+    def __init__(self, raw_conn: Any, owner_tls: threading.local, slot_attr: str):
+        self._raw_conn = raw_conn
+        self._owner_tls = owner_tls
+        self._slot_attr = slot_attr
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def cursor(self, *args, **kwargs):
+        return self._raw_conn.cursor(*args, **kwargs)
+
+    def commit(self):
+        return self._raw_conn.commit()
+
+    def rollback(self):
+        return self._raw_conn.rollback()
+
+    def ping(self, *args, **kwargs):
+        if hasattr(self._raw_conn, "ping"):
+            # PyMySQL >= 1.1.2 / 1.2.0 deprecates the `reconnect` argument on Connection.ping().
+            return self._raw_conn.ping()
+        return None
+
+    def close(self):
+        depth_attr = f"{self._slot_attr}_depth"
+        cur_depth = getattr(self._owner_tls, depth_attr, 0)
+        if cur_depth > 0:
+            setattr(self._owner_tls, depth_attr, cur_depth - 1)
+
+    def force_close_underlying(self):
+        setattr(self._owner_tls, self._slot_attr, None)
+        setattr(self._owner_tls, f"{self._slot_attr}_depth", 0)
+        try:
+            self._raw_conn.close()
+        except Exception:
+            pass
+
+    def __getattr__(self, item: str):
+        return getattr(self._raw_conn, item)
+
+
 class CampaignDatabase:
     def __init__(self, config: dict, config_path: Optional[str] = None):
         self.config = config
         self.config_path = os.path.expanduser(config_path or CONFIG_FILE_PATH)
+        self._conn_tls = threading.local()
+        self._all_thread_conns_lock = threading.Lock()
+        self._all_thread_conns: List[Any] = []
+        self._state_mutation_seq: int = 0
+        self._cached_export_full_state: Optional[Tuple[int, int, float, Dict[str, Any]]] = None
+        self._pos_debug_insert_counter: int = 0
         self._init_database()
 
-    def _get_connection(self, use_db: bool = True):
+    def _bump_state_mutation_seq(self) -> None:
+        self._state_mutation_seq = int(getattr(self, "_state_mutation_seq", 0)) + 1
+        self._cached_export_full_state = None
+
+    def _open_raw_connection(self, use_db: bool = True):
         cfg = self.config.copy()
         if not use_db:
             cfg.pop("database", None)
         return pymysql.connect(**cfg, cursorclass=DictCursor)
+
+    def _get_connection(self, use_db: bool = True):
+        if not use_db:
+            return self._open_raw_connection(use_db=False)
+        slot_attr = "db_conn"
+        depth_attr = "db_conn_depth"
+        raw_conn = getattr(self._conn_tls, slot_attr, None)
+        cur_depth = getattr(self._conn_tls, depth_attr, 0)
+        if raw_conn is not None and cur_depth == 0:
+            stale_conn = None
+            try:
+                if hasattr(raw_conn, "open") and not raw_conn.open:
+                    stale_conn = raw_conn
+                    raw_conn = None
+                elif hasattr(raw_conn, "ping"):
+                    raw_conn.ping()
+                    if hasattr(raw_conn, "open") and not raw_conn.open:
+                        stale_conn = raw_conn
+                        raw_conn = None
+            except Exception:
+                stale_conn = raw_conn
+                raw_conn = None
+            if stale_conn is not None:
+                try:
+                    stale_conn.close()
+                except Exception:
+                    pass
+                with self._all_thread_conns_lock:
+                    self._all_thread_conns = [c for c in self._all_thread_conns if c is not stale_conn]
+                setattr(self._conn_tls, slot_attr, None)
+        if raw_conn is None:
+            raw_conn = self._open_raw_connection(use_db=True)
+            setattr(self._conn_tls, slot_attr, raw_conn)
+            setattr(self._conn_tls, depth_attr, 0)
+            with self._all_thread_conns_lock:
+                self._all_thread_conns.append(raw_conn)
+        setattr(self._conn_tls, depth_attr, getattr(self._conn_tls, depth_attr, 0) + 1)
+        return _PooledDBConnectionLease(raw_conn, self._conn_tls, slot_attr)
+
+    def close_all_connections(self):
+        with self._all_thread_conns_lock:
+            conns = list(self._all_thread_conns)
+            self._all_thread_conns.clear()
+        setattr(self._conn_tls, "db_conn", None)
+        setattr(self._conn_tls, "db_conn_depth", 0)
+        for c in conns:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _migrate_campaign_scoped_unique_keys(cur: Any) -> None:
+        """
+        Idempotently migrates legacy global single-column `UNIQUE` constraints on `locations(name)`,
+        `people(name)`, `items(name)`, `events(title)`, and `world_state(state_key)` to campaign-scoped
+        composite keys `(campaign_id, <col>)` so multi-campaign databases never suffer cross-campaign
+        `ON DUPLICATE KEY` overwrites.
+        """
+        scoped_specs = (
+            ("locations", "name", "uq_camp_loc_name"),
+            ("people", "name", "uq_camp_person_name"),
+            ("items", "name", "uq_camp_item_name"),
+            ("events", "title", "uq_camp_event_title"),
+        )
+        for tbl, col_nm, target_idx in scoped_specs:
+            try:
+                cur.execute(f"SHOW INDEX FROM `{tbl}`;")
+                idx_rows = list(cur.fetchall() or [])
+                by_key: Dict[str, List[str]] = {}
+                non_unique_map: Dict[str, int] = {}
+                for ir in idx_rows:
+                    kn = str(ir.get("Key_name") or "")
+                    cn = str(ir.get("Column_name") or "")
+                    if not kn:
+                        continue
+                    by_key.setdefault(kn, []).append(cn)
+                    non_unique_map[kn] = _safe_int(ir.get("Non_unique"), 1)
+                for kn, cols in by_key.items():
+                    if kn != "PRIMARY" and non_unique_map.get(kn, 1) == 0 and cols == [col_nm]:
+                        cur.execute(f"ALTER TABLE `{tbl}` DROP INDEX `{kn}`;")
+                if target_idx not in by_key:
+                    cur.execute(f"ALTER TABLE `{tbl}` ADD UNIQUE KEY `{target_idx}` (`campaign_id`, `{col_nm}`);")
+            except Exception:
+                pass
+
+        # Migrate `world_state` PRIMARY KEY from `(state_key)` to `(campaign_id, state_key)`
+        try:
+            cur.execute("SHOW INDEX FROM `world_state` WHERE Key_name = 'PRIMARY';")
+            pk_cols = [str(r.get("Column_name") or "") for r in (cur.fetchall() or [])]
+            if pk_cols == ["state_key"]:
+                cur.execute("ALTER TABLE `world_state` DROP PRIMARY KEY, ADD PRIMARY KEY (`campaign_id`, `state_key`);")
+        except Exception:
+            pass
 
     def _init_database(self):
         db_name = self.config["database"]
@@ -28308,7 +33686,17 @@ class CampaignDatabase:
                         name VARCHAR(128) NOT NULL UNIQUE,
                         gender VARCHAR(64) DEFAULT 'Female',
                         voice_name VARCHAR(64) DEFAULT 'Gacrux',
+                        archetype_key VARCHAR(64) DEFAULT 'chronal_seam_observer',
                         archetype TEXT,
+                        power_tier VARCHAR(64) DEFAULT 'planar_entity',
+                        omniscience_level VARCHAR(64) DEFAULT 'cross_world_memory',
+                        rapport_status VARCHAR(64) DEFAULT 'unmet',
+                        screenplay_unlocked BOOLEAN DEFAULT FALSE,
+                        remembers_player_across_worlds BOOLEAN DEFAULT TRUE,
+                        sightings_count INT DEFAULT 0,
+                        distinct_worlds_seen_json LONGTEXT,
+                        seek_hint TEXT,
+                        metadata_json LONGTEXT,
                         description TEXT,
                         memories_of_player TEXT,
                         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
@@ -28409,12 +33797,13 @@ class CampaignDatabase:
                     CREATE TABLE IF NOT EXISTS locations (
                         location_id INT AUTO_INCREMENT PRIMARY KEY,
                         campaign_id INT DEFAULT 0,
-                        name VARCHAR(128) NOT NULL UNIQUE,
+                        name VARCHAR(128) NOT NULL,
                         region TEXT,
                         status TEXT,
                         description TEXT,
                         is_locked BOOLEAN DEFAULT FALSE,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                        UNIQUE KEY uq_camp_loc_name (campaign_id, name)
                     );
                 """)
 
@@ -28422,7 +33811,7 @@ class CampaignDatabase:
                     CREATE TABLE IF NOT EXISTS people (
                         person_id INT AUTO_INCREMENT PRIMARY KEY,
                         campaign_id INT DEFAULT 0,
-                        name VARCHAR(128) NOT NULL UNIQUE,
+                        name VARCHAR(128) NOT NULL,
                         gender VARCHAR(64) DEFAULT 'Unknown',
                         voice_name VARCHAR(64) DEFAULT NULL,
                         role TEXT,
@@ -28441,7 +33830,8 @@ class CampaignDatabase:
                         skills_and_quirks TEXT,
                         npc_needs_json TEXT,
                         last_acted_turn INT DEFAULT 0,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                        UNIQUE KEY uq_camp_person_name (campaign_id, name)
                     );
                 """)
 
@@ -28485,7 +33875,7 @@ class CampaignDatabase:
                     CREATE TABLE IF NOT EXISTS items (
                         item_id INT AUTO_INCREMENT PRIMARY KEY,
                         campaign_id INT DEFAULT 0,
-                        name VARCHAR(128) NOT NULL UNIQUE,
+                        name VARCHAR(128) NOT NULL,
                         category TEXT,
                         quantity INT DEFAULT 1,
                         container_scope VARCHAR(64) DEFAULT 'Carried_On_Person',
@@ -28496,7 +33886,8 @@ class CampaignDatabase:
                         filter_capacity DOUBLE DEFAULT 1.0,
                         zero_qty_turns INT DEFAULT 0,
                         is_archived BOOLEAN DEFAULT FALSE,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                        UNIQUE KEY uq_camp_item_name (campaign_id, name)
                     );
                 """)
 
@@ -28504,21 +33895,23 @@ class CampaignDatabase:
                     CREATE TABLE IF NOT EXISTS events (
                         event_id INT AUTO_INCREMENT PRIMARY KEY,
                         campaign_id INT DEFAULT 0,
-                        title VARCHAR(191) NOT NULL UNIQUE,
+                        title VARCHAR(191) NOT NULL,
                         location TEXT,
                         summary TEXT,
                         is_locked BOOLEAN DEFAULT FALSE,
                         is_archived BOOLEAN DEFAULT FALSE,
-                        recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        UNIQUE KEY uq_camp_event_title (campaign_id, title)
                     );
                 """)
 
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS world_state (
-                        state_key VARCHAR(128) PRIMARY KEY,
-                        campaign_id INT DEFAULT 0,
+                        campaign_id INT NOT NULL DEFAULT 0,
+                        state_key VARCHAR(128) NOT NULL,
                         state_value LONGTEXT NOT NULL,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                        PRIMARY KEY (campaign_id, state_key)
                     );
                 """)
 
@@ -28528,7 +33921,8 @@ class CampaignDatabase:
                         campaign_id INT DEFAULT 0,
                         label VARCHAR(128) NOT NULL,
                         state_json LONGTEXT NOT NULL,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        INDEX idx_camp_snap_label (campaign_id, label, snapshot_id)
                     );
                 """)
 
@@ -28561,7 +33955,8 @@ class CampaignDatabase:
                         campaign_id INT DEFAULT 0,
                         user_input TEXT NOT NULL,
                         narrative_output LONGTEXT NOT NULL,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        INDEX idx_camp_turn_id (campaign_id, turn_id)
                     );
                 """)
 
@@ -28624,6 +34019,7 @@ class CampaignDatabase:
                 # Backward-compatible schema migrations for existing tables
                 for tbl in ("locations", "people", "items", "events", "world_state", "state_snapshots", "turn_history"):
                     cur.execute(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS campaign_id INT DEFAULT 0;")
+                self._migrate_campaign_scoped_unique_keys(cur)
 
                 cur.execute("ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS character_gender VARCHAR(64) DEFAULT 'Unknown';")
                 cur.execute("ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS antagonist_gender VARCHAR(64) DEFAULT 'Unknown';")
@@ -28681,6 +34077,16 @@ class CampaignDatabase:
                 cur.execute("ALTER TABLE character_skills ADD COLUMN IF NOT EXISTS last_used_hours DOUBLE DEFAULT 0.0;")
                 cur.execute("ALTER TABLE multiverse_npcs ADD COLUMN IF NOT EXISTS gender VARCHAR(64) DEFAULT 'Female';")
                 cur.execute("ALTER TABLE multiverse_npcs ADD COLUMN IF NOT EXISTS voice_name VARCHAR(64) DEFAULT 'Gacrux';")
+                cur.execute("ALTER TABLE multiverse_npcs ADD COLUMN IF NOT EXISTS archetype_key VARCHAR(64) DEFAULT 'chronal_seam_observer';")
+                cur.execute("ALTER TABLE multiverse_npcs ADD COLUMN IF NOT EXISTS power_tier VARCHAR(64) DEFAULT 'planar_entity';")
+                cur.execute("ALTER TABLE multiverse_npcs ADD COLUMN IF NOT EXISTS omniscience_level VARCHAR(64) DEFAULT 'cross_world_memory';")
+                cur.execute("ALTER TABLE multiverse_npcs ADD COLUMN IF NOT EXISTS rapport_status VARCHAR(64) DEFAULT 'unmet';")
+                cur.execute("ALTER TABLE multiverse_npcs ADD COLUMN IF NOT EXISTS screenplay_unlocked BOOLEAN DEFAULT FALSE;")
+                cur.execute("ALTER TABLE multiverse_npcs ADD COLUMN IF NOT EXISTS remembers_player_across_worlds BOOLEAN DEFAULT TRUE;")
+                cur.execute("ALTER TABLE multiverse_npcs ADD COLUMN IF NOT EXISTS sightings_count INT DEFAULT 0;")
+                cur.execute("ALTER TABLE multiverse_npcs ADD COLUMN IF NOT EXISTS distinct_worlds_seen_json LONGTEXT;")
+                cur.execute("ALTER TABLE multiverse_npcs ADD COLUMN IF NOT EXISTS seek_hint TEXT;")
+                cur.execute("ALTER TABLE multiverse_npcs ADD COLUMN IF NOT EXISTS metadata_json LONGTEXT;")
 
                 # Upgrade 2, 4 & 5 migrations for existing databases
                 cur.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS is_archived BOOLEAN DEFAULT FALSE;")
@@ -28783,17 +34189,33 @@ class CampaignDatabase:
 
                 cur.execute("SELECT COUNT(*) AS cnt FROM multiverse_npcs;")
                 if cur.fetchone()["cnt"] == 0:
-                    cur.execute("""
-                        INSERT INTO multiverse_npcs (name, gender, voice_name, archetype, description, memories_of_player)
-                        VALUES (
-                            'Vespera the Chronographer',
-                            'Female',
-                            'Gacrux',
-                            'Wandering Multiverse Observer',
-                            'A sharp-eyed female traveler with mismatched amber-and-violet irises who appears in different guises across eras and worlds.',
-                            'Recognizes the player behind every new face and incarnation; curious about why they choose each new life.'
-                        );
-                    """)
+                    for mv_seed in generate_dynamic_multiverse_travelers(count=INITIAL_MULTIVERSE_TRAVELER_COUNT):
+                        cur.execute("""
+                            INSERT INTO multiverse_npcs (
+                                name, gender, voice_name, archetype_key, archetype, power_tier,
+                                omniscience_level, rapport_status, screenplay_unlocked,
+                                remembers_player_across_worlds, sightings_count, distinct_worlds_seen_json,
+                                seek_hint, metadata_json, description, memories_of_player
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                        """, (
+                            mv_seed["name"],
+                            mv_seed["gender"],
+                            mv_seed["voice_name"],
+                            mv_seed["archetype_key"],
+                            mv_seed["archetype"],
+                            mv_seed["power_tier"],
+                            mv_seed["omniscience_level"],
+                            mv_seed["rapport_status"],
+                            int(bool(mv_seed.get("screenplay_unlocked", False))),
+                            int(bool(mv_seed.get("remembers_player_across_worlds", True))),
+                            0,
+                            "[]",
+                            mv_seed.get("seek_hint", ""),
+                            mv_seed.get("metadata_json", "{}"),
+                            mv_seed["description"],
+                            mv_seed["memories_of_player"],
+                        ))
                 # Scrub any persisted NULL or NaN values in numeric columns
                 cur.execute("UPDATE world_clock SET total_elapsed_hours = 0.0 WHERE total_elapsed_hours IS NULL OR NOT (total_elapsed_hours >= 0.0 OR total_elapsed_hours <= 0.0);")
                 cur.execute("UPDATE world_clock SET last_major_sweep_hours = 0.0 WHERE last_major_sweep_hours IS NULL OR NOT (last_major_sweep_hours >= 0.0 OR last_major_sweep_hours <= 0.0);")
@@ -29511,7 +34933,7 @@ class CampaignDatabase:
                 except Exception:
                     pass
 
-                # Session #37 Position-Tracking & Position-Changing Debug Logs Table
+                # Session #37 & #46 Position-Tracking & Position-Changing Debug Logs Table (with app_version)
                 try:
                     cur.execute("""
                         CREATE TABLE IF NOT EXISTS position_debug_logs (
@@ -29520,6 +34942,7 @@ class CampaignDatabase:
                             campaign_id INT NOT NULL DEFAULT 0,
                             turn_number INT NOT NULL DEFAULT 0,
                             timestamp_utc VARCHAR(64) NOT NULL DEFAULT '',
+                            app_version VARCHAR(128) NOT NULL DEFAULT '',
                             function_name VARCHAR(128) NOT NULL DEFAULT '',
                             operation_type VARCHAR(64) NOT NULL DEFAULT 'TRACK_POSITION',
                             entity_name VARCHAR(128) NOT NULL DEFAULT 'Protagonist',
@@ -29536,6 +34959,43 @@ class CampaignDatabase:
                             INDEX idx_pos_dbg_camp_seq (campaign_id, log_id)
                         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
                     """)
+                    cur.execute("ALTER TABLE position_debug_logs ADD COLUMN IF NOT EXISTS app_version VARCHAR(128) NOT NULL DEFAULT '';")
+                except Exception:
+                    pass
+
+                # Session #40 Anatomical Body-Part Health, Damage-Type Treatment & Vital-Organ Mortality Table
+                try:
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS character_body_parts (
+                            part_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                            campaign_id INT NOT NULL DEFAULT 1,
+                            character_name VARCHAR(128) NOT NULL,
+                            part_key VARCHAR(64) NOT NULL,
+                            display_name VARCHAR(128) NOT NULL DEFAULT '',
+                            category VARCHAR(64) NOT NULL DEFAULT 'limb',
+                            health_pct DOUBLE NOT NULL DEFAULT 100.0,
+                            damage_type VARCHAR(64) NOT NULL DEFAULT 'none',
+                            severity_tier VARCHAR(32) NOT NULL DEFAULT 'Healthy',
+                            is_vital_for_life TINYINT(1) NOT NULL DEFAULT 0,
+                            vital_survival_turns INT NOT NULL DEFAULT 0,
+                            mortality_turns_remaining INT DEFAULT NULL,
+                            is_stabilized TINYINT(1) NOT NULL DEFAULT 1,
+                            active_treatment TEXT,
+                            treatment_effectiveness DOUBLE NOT NULL DEFAULT 0.0,
+                            recovery_rate_per_hour DOUBLE NOT NULL DEFAULT 0.0,
+                            recovery_floor_pct DOUBLE NOT NULL DEFAULT 0.0,
+                            functional_impairment TEXT,
+                            last_treated_turn INT NOT NULL DEFAULT 0,
+                            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                            UNIQUE KEY uq_camp_char_bodypart (campaign_id, character_name, part_key),
+                            INDEX idx_cbp_camp_char (campaign_id, character_name)
+                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+                    """)
+                    cur.execute("ALTER TABLE people ADD COLUMN IF NOT EXISTS body_parts_health_json LONGTEXT;")
+                    cur.execute("ALTER TABLE people ADD COLUMN IF NOT EXISTS anatomical_impairments_summary TEXT;")
+                    cur.execute("ALTER TABLE biological_lifecycles ADD COLUMN IF NOT EXISTS anatomical_recovery_state VARCHAR(64) DEFAULT 'Healthy';")
+                    cur.execute("ALTER TABLE biological_lifecycles ADD COLUMN IF NOT EXISTS active_medical_treatment TEXT;")
+                    cur.execute("ALTER TABLE biological_lifecycles ADD COLUMN IF NOT EXISTS recovery_progress_pct DOUBLE DEFAULT 100.0;")
                 except Exception:
                     pass
             conn.commit()
@@ -29546,33 +35006,77 @@ class CampaignDatabase:
         try:
             global _ACTIVE_POSITION_DEBUG_DB_REF
             _ACTIVE_POSITION_DEBUG_DB_REF = self
-            cfg_dbg = load_json_config().get("debug_logging", False)
+            cfg_dbg = load_or_create_json_config().get("debug_logging", False)
             db_dbg = self.get_setting("debug_logging", "on" if cfg_dbg else "off")
             set_debug_logging_enabled(str(db_dbg).strip().lower() in ("on", "true", "1", "yes", "enabled"))
         except Exception:
             pass
 
-        # Session #25: Evaluate `/analysis` outputs across campaigns to retire expired one-time fixes
-        # and prune stale one-time override keys from `world_state`, then run general data-driven epoch
-        # and transient event cleanup without hardcoded campaign_id overrides or multi-turn historical backfills.
+        # Evaluate `/analysis` outputs across campaigns to retire expired one-time fixes
+        # and prune stale one-time override keys from `world_state`, heal corrupted non-spatial prose locations,
+        # hard-reset corrupted `movement_vector_lock_target`, synchronize companions, and initialize anatomical health profiles.
         try:
             for ep_cid in (all_cids_epoch or [self.get_active_campaign_id()]):
                 self.retire_expired_one_time_fixes_from_analysis(campaign_id=ep_cid)
                 self.reconcile_campaign_briefing_and_world_state_epochs(campaign_id=ep_cid)
-                cur_ep_loc = self.get_world_state_value("current_location", "", campaign_id=ep_cid)
-                if cur_ep_loc and not is_placeholder_location(cur_ep_loc):
-                    self.set_protagonist_location_authoritative(cur_ep_loc, campaign_id=ep_cid, caller="_init_database.epoch_sync")
+                ws_ep_map = self.get_world_state_map(ep_cid)
+                mv_target_ep = str(ws_ep_map.get("movement_vector_lock_target") or "").strip()
+                if mv_target_ep and is_corrupted_or_non_spatial_location(mv_target_ep):
+                    self.upsert_payload(
+                        CampaignStatePayload(
+                            world_state=[
+                                WorldStateKV(state_key="movement_vector_lock_target", state_value=""),
+                                WorldStateKV(state_key="movement_vector_lock_origin", state_value=""),
+                                WorldStateKV(state_key="movement_vector_lock_until_turn", state_value="0"),
+                            ]
+                        ),
+                        auto_snapshot=False,
+                        campaign_id=ep_cid,
+                    )
+                cur_ep_loc = str(ws_ep_map.get("current_location") or "").strip()
+                if cur_ep_loc:
+                    if is_corrupted_or_non_spatial_location(cur_ep_loc) or ICU_CANONICAL_SYNONYM_REGEX.search(cur_ep_loc):
+                        ep_locs = self.get_locations(ep_cid)
+                        prior_anchor_ep = resolve_prior_valid_spatial_anchor(
+                            recent_turns=self.get_recent_turns(limit=8, campaign_id=ep_cid),
+                            locations=ep_locs,
+                            world_state=ws_ep_map,
+                            default_fallback="Starting Area",
+                        )
+                        cur_ep_loc = heal_corrupted_spatial_location(
+                            cur_ep_loc,
+                            fallback_location=prior_anchor_ep,
+                            world_state=ws_ep_map,
+                            known_locations=ep_locs,
+                        )
+                        self.set_protagonist_location_authoritative(
+                            cur_ep_loc,
+                            campaign_id=ep_cid,
+                            sync_companions=True,
+                            movement_intent_verified=True,
+                            caller="_init_database.spatial_prose_heal",
+                        )
+                    elif not is_placeholder_location(cur_ep_loc):
+                        self.set_protagonist_location_authoritative(
+                            cur_ep_loc,
+                            campaign_id=ep_cid,
+                            caller="_init_database.epoch_sync",
+                        )
                 self.consume_and_prune_transient_state_change_events(
                     campaign_id=ep_cid,
                     arrived_location=cur_ep_loc,
                 )
+                try:
+                    self.ensure_character_body_parts_initialized(campaign_id=ep_cid)
+                except Exception:
+                    pass
         except Exception:
             pass
 
     def _persist_position_debug_log_row(self, entry: Dict[str, Any]) -> None:
         """
-        Session #37: Persists a position debug log entry to the `position_debug_logs` MariaDB table
-        and prunes rows older than the most recent `POSITION_DEBUG_LOG_RING_MAX_ENTRIES` per campaign.
+        Session #37 & #46: Persists a position debug log entry (including `app_version`) to the
+        `position_debug_logs` MariaDB table.
         """
         if not isinstance(entry, dict):
             return
@@ -29582,39 +35086,88 @@ class CampaignDatabase:
                 cid = self.get_active_campaign_id()
             except Exception:
                 cid = 0
+        app_ver = _clip(str(entry.get("app_version") or get_application_version_fingerprint()), 128)
+        meta_payload = dict(entry.get("metadata") or {})
+        meta_payload.setdefault("app_version", app_ver)
         conn = self._get_connection(use_db=True)
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO position_debug_logs (
-                        seq_id, campaign_id, turn_number, timestamp_utc,
-                        function_name, operation_type, entity_name, entity_type,
-                        from_location, to_location, position_changed, reason,
-                        caller, one_time_fix_id, one_time_fix_session,
-                        debug_logging_enabled, metadata_json
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
-                    """,
-                    (
-                        int(entry.get("seq_id") or 0),
-                        cid,
-                        int(entry.get("turn_number") or 0),
-                        _clip(str(entry.get("timestamp_utc") or ""), 64),
-                        _clip(str(entry.get("function_name") or ""), 128),
-                        _clip(str(entry.get("operation_type") or "TRACK_POSITION"), 64),
-                        _clip(str(entry.get("entity_name") or "Protagonist"), 128),
-                        _clip(str(entry.get("entity_type") or "Protagonist"), 64),
-                        _clip(str(entry.get("from_location") or ""), 255),
-                        _clip(str(entry.get("to_location") or ""), 255),
-                        1 if entry.get("position_changed") else 0,
-                        str(entry.get("reason") or ""),
-                        _clip(str(entry.get("caller") or ""), 128),
-                        _clip(str(entry.get("one_time_fix_id") or ""), 128),
-                        _clip(str(entry.get("one_time_fix_session") or ""), 64),
-                        1 if entry.get("debug_logging_enabled") else 0,
-                        json.dumps(entry.get("metadata") or {}, ensure_ascii=False, default=str),
-                    ),
-                )
+                try:
+                    cur.execute(
+                        """
+                        INSERT INTO position_debug_logs (
+                            seq_id, campaign_id, turn_number, timestamp_utc, app_version,
+                            function_name, operation_type, entity_name, entity_type,
+                            from_location, to_location, position_changed, reason,
+                            caller, one_time_fix_id, one_time_fix_session,
+                            debug_logging_enabled, metadata_json
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                        """,
+                        (
+                            int(entry.get("seq_id") or 0),
+                            cid,
+                            int(entry.get("turn_number") or 0),
+                            _clip(str(entry.get("timestamp_utc") or ""), 64),
+                            app_ver,
+                            _clip(str(entry.get("function_name") or ""), 128),
+                            _clip(str(entry.get("operation_type") or "TRACK_POSITION"), 64),
+                            _clip(str(entry.get("entity_name") or "Protagonist"), 128),
+                            _clip(str(entry.get("entity_type") or "Protagonist"), 64),
+                            _clip(str(entry.get("from_location") or ""), 255),
+                            _clip(str(entry.get("to_location") or ""), 255),
+                            1 if entry.get("position_changed") else 0,
+                            str(entry.get("reason") or ""),
+                            _clip(str(entry.get("caller") or ""), 128),
+                            _clip(str(entry.get("one_time_fix_id") or ""), 128),
+                            _clip(str(entry.get("one_time_fix_session") or ""), 64),
+                            1 if entry.get("debug_logging_enabled") else 0,
+                            json.dumps(meta_payload, ensure_ascii=False, default=str),
+                        ),
+                    )
+                except Exception:
+                    cur.execute(
+                        """
+                        INSERT INTO position_debug_logs (
+                            seq_id, campaign_id, turn_number, timestamp_utc,
+                            function_name, operation_type, entity_name, entity_type,
+                            from_location, to_location, position_changed, reason,
+                            caller, one_time_fix_id, one_time_fix_session,
+                            debug_logging_enabled, metadata_json
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                        """,
+                        (
+                            int(entry.get("seq_id") or 0),
+                            cid,
+                            int(entry.get("turn_number") or 0),
+                            _clip(str(entry.get("timestamp_utc") or ""), 64),
+                            _clip(str(entry.get("function_name") or ""), 128),
+                            _clip(str(entry.get("operation_type") or "TRACK_POSITION"), 64),
+                            _clip(str(entry.get("entity_name") or "Protagonist"), 128),
+                            _clip(str(entry.get("entity_type") or "Protagonist"), 64),
+                            _clip(str(entry.get("from_location") or ""), 255),
+                            _clip(str(entry.get("to_location") or ""), 255),
+                            1 if entry.get("position_changed") else 0,
+                            str(entry.get("reason") or ""),
+                            _clip(str(entry.get("caller") or ""), 128),
+                            _clip(str(entry.get("one_time_fix_id") or ""), 128),
+                            _clip(str(entry.get("one_time_fix_session") or ""), 64),
+                            1 if entry.get("debug_logging_enabled") else 0,
+                            json.dumps(meta_payload, ensure_ascii=False, default=str),
+                        ),
+                    )
+                self._pos_debug_insert_counter = int(getattr(self, "_pos_debug_insert_counter", 0)) + 1
+                if self._pos_debug_insert_counter % 25 == 0:
+                    cur.execute(
+                        "SELECT log_id FROM position_debug_logs WHERE campaign_id = %s "
+                        "ORDER BY log_id DESC LIMIT 1 OFFSET %s;",
+                        (cid, MAX_POSITION_DEBUG_LOGS_PER_CAMPAIGN),
+                    )
+                    cutoff_r = cur.fetchone()
+                    if cutoff_r and cutoff_r.get("log_id") is not None:
+                        cur.execute(
+                            "DELETE FROM position_debug_logs WHERE campaign_id = %s AND log_id <= %s;",
+                            (cid, int(cutoff_r["log_id"])),
+                        )
             conn.commit()
         except Exception:
             pass
@@ -29626,35 +35179,64 @@ class CampaignDatabase:
         campaign_id: Optional[int] = None,
         limit: int = 250,
         only_changes: bool = False,
+        current_version_only: bool = False,
+        current_app_version: Optional[str] = None,
+        deduplicate: bool = True,
     ) -> List[Dict[str, Any]]:
         """
-        Session #37: Returns merged position debug logs from both the in-memory ring buffer
-        (`POSITION_DEBUG_LOG_RING`) and the `position_debug_logs` MariaDB table so `/analysis`
-        always packages a complete chronological audit trail.
+        Session #37 & #46: Returns merged position debug logs from both the in-memory ring buffer
+        (`POSITION_DEBUG_LOG_RING`) and the `position_debug_logs` MariaDB table, optionally scoped
+        to `current_app_version` (`current_version_only=True`) and deduplicated (`deduplicate=True`)
+        so `/analysis` never accumulates redundant or outdated multi-version log spam.
         """
         cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        eff_ver = str(current_app_version or get_application_version_fingerprint()).strip()
         mem_rows = get_position_debug_logs(
             campaign_id=cid,
             limit=limit,
             only_changes=only_changes,
             include_db=False,
+            current_version_only=current_version_only,
+            current_app_version=eff_ver,
+            deduplicate=False,
         )
         db_rows: List[Dict[str, Any]] = []
         conn = self._get_connection(use_db=True)
         try:
             with conn.cursor() as cur:
-                sql = (
-                    "SELECT log_id, seq_id, campaign_id, turn_number, timestamp_utc, "
-                    "function_name, operation_type, entity_name, entity_type, "
-                    "from_location, to_location, position_changed, reason, caller, "
-                    "one_time_fix_id, one_time_fix_session, debug_logging_enabled, metadata_json "
-                    "FROM position_debug_logs WHERE campaign_id IN (0, %s) "
-                )
-                if only_changes:
-                    sql += "AND position_changed = 1 "
-                sql += "ORDER BY log_id DESC LIMIT %s;"
-                cur.execute(sql, (cid, max(1, int(limit))))
-                for r in reversed(list(cur.fetchall() or [])):
+                try:
+                    sql = (
+                        "SELECT log_id, seq_id, campaign_id, turn_number, timestamp_utc, app_version, "
+                        "function_name, operation_type, entity_name, entity_type, "
+                        "from_location, to_location, position_changed, reason, caller, "
+                        "one_time_fix_id, one_time_fix_session, debug_logging_enabled, metadata_json "
+                        "FROM position_debug_logs WHERE campaign_id IN (0, %s) "
+                    )
+                    params_list: List[Any] = [cid]
+                    if current_version_only and eff_ver:
+                        sql += "AND app_version = %s "
+                        params_list.append(eff_ver)
+                    if only_changes:
+                        sql += "AND position_changed = 1 "
+                    sql += "ORDER BY log_id DESC LIMIT %s;"
+                    params_list.append(max(1, int(limit) * 2))
+                    cur.execute(sql, tuple(params_list))
+                    fetched_rows = list(cur.fetchall() or [])
+                except Exception:
+                    sql = (
+                        "SELECT log_id, seq_id, campaign_id, turn_number, timestamp_utc, "
+                        "function_name, operation_type, entity_name, entity_type, "
+                        "from_location, to_location, position_changed, reason, caller, "
+                        "one_time_fix_id, one_time_fix_session, debug_logging_enabled, metadata_json "
+                        "FROM position_debug_logs WHERE campaign_id IN (0, %s) "
+                    )
+                    if only_changes:
+                        sql += "AND position_changed = 1 "
+                    sql += "ORDER BY log_id DESC LIMIT %s;"
+                    cur.execute(sql, (cid, max(1, int(limit) * 2)))
+                    fetched_rows = list(cur.fetchall() or [])
+
+                for r in reversed(fetched_rows):
                     meta_obj: Dict[str, Any] = {}
                     raw_m = r.get("metadata_json")
                     if raw_m:
@@ -29662,6 +35244,9 @@ class CampaignDatabase:
                             meta_obj = json.loads(raw_m) if isinstance(raw_m, str) else dict(raw_m)
                         except Exception:
                             meta_obj = {}
+                    row_ver = str(r.get("app_version") or meta_obj.get("app_version") or "").strip()
+                    if current_version_only and eff_ver and row_ver != eff_ver:
+                        continue
                     op_s = str(r.get("operation_type") or "")
                     from_l = str(r.get("from_location") or "")
                     to_l = str(r.get("to_location") or "")
@@ -29672,6 +35257,7 @@ class CampaignDatabase:
                     db_rows.append({
                         "seq_id": int(r.get("seq_id") or r.get("log_id") or 0),
                         "timestamp_utc": str(r.get("timestamp_utc") or ""),
+                        "app_version": row_ver,
                         "function_name": str(r.get("function_name") or ""),
                         "operation_type": op_s,
                         "action_type": op_s,
@@ -29704,11 +35290,12 @@ class CampaignDatabase:
             conn.close()
 
         merged: List[Dict[str, Any]] = []
-        seen_sigs: Set[Tuple[str, str, str, str, str]] = set()
+        seen_sigs: Set[Tuple[str, str, str, str, str, str]] = set()
         for row in (db_rows + mem_rows):
             sig = (
                 str(row.get("timestamp_utc") or "")[:19],
                 str(row.get("function_name") or ""),
+                str(row.get("entity_name") or ""),
                 str(row.get("from_location") or row.get("pre_location") or ""),
                 str(row.get("to_location") or row.get("post_location") or ""),
                 str(row.get("reason") or row.get("trigger_reason") or "")[:80],
@@ -29717,6 +35304,8 @@ class CampaignDatabase:
                 continue
             seen_sigs.add(sig)
             merged.append(row)
+        if deduplicate:
+            merged = deduplicate_position_debug_logs(merged)
         if limit and limit > 0 and len(merged) > limit:
             merged = merged[-limit:]
         return merged
@@ -29773,7 +35362,9 @@ class CampaignDatabase:
                     notes_rows = []
                 try:
                     cur.execute(
-                        "SELECT item_key, item_type, status, addressed_in_version FROM addressed_analysis_items WHERE campaign_id IN (0, %s);",
+                        "SELECT COALESCE(NULLIF(invariant_slug, ''), NULLIF(concept_cluster_key, ''), item_hash) AS item_key, "
+                        "'addressed_invariant' AS item_type, 'ADDRESSED' AS status, app_version AS addressed_in_version, item_text "
+                        "FROM addressed_analysis_items WHERE campaign_id IN (0, %s);",
                         (cid,),
                     )
                     addr_rows = list(cur.fetchall() or [])
@@ -29794,18 +35385,19 @@ class CampaignDatabase:
         finally:
             conn.close()
 
+        cur_app_ver_fp = get_application_version_fingerprint()
         active_q = ""
         outdated_cnt = 0
         for nr in notes_rows:
             n_ver = str(nr.get("app_version") or "").strip()
-            is_out = bool(nr.get("is_outdated")) or (n_ver and n_ver != CURRENT_APPLICATION_VERSION)
+            is_out = bool(nr.get("is_outdated")) or (n_ver and n_ver != cur_app_ver_fp)
             if is_out:
                 outdated_cnt += 1
             elif not active_q:
                 active_q = str(nr.get("query_text") or "").strip()
 
         eval_res = evaluate_one_time_fix_lifetimes_from_analysis(
-            current_app_version=CURRENT_APPLICATION_VERSION,
+            current_app_version=cur_app_ver_fp,
             world_clock_hours=clock_hours,
             active_query_text=active_q,
             outdated_turns_count=outdated_cnt,
@@ -30075,11 +35667,11 @@ class CampaignDatabase:
                 people_rows = cur.fetchall() or []
                 cur.execute("SELECT * FROM character_identity_aliases WHERE campaign_id = %s ORDER BY alias_id ASC;", (cid,))
                 alias_rows = cur.fetchall() or []
-                cur.execute("SELECT current_date, time_24h FROM world_clock WHERE campaign_id = %s LIMIT 1;", (cid,))
+                cur.execute("SELECT campaign_date, time_24h FROM world_clock WHERE campaign_id = %s LIMIT 1;", (cid,))
                 wc = cur.fetchone() or {}
         finally:
             conn.close()
-        dt_stamp = f"{wc.get('current_date', '')} {wc.get('time_24h', '')}".strip()
+        dt_stamp = f"{wc.get('campaign_date') or wc.get('current_date', '')} {wc.get('time_24h', '')}".strip()
         res = resolve_character_identity_match(
             raw_name=raw_name,
             existing_people=people_rows,
@@ -31468,7 +37060,12 @@ class CampaignDatabase:
         finally:
             conn.close()
 
-    def update_world_clock(self, clock_upd: WorldClockUpdate, campaign_id: Optional[int] = None) -> Tuple[Dict[str, Any], bool, int]:
+    def update_world_clock(
+        self,
+        clock_upd: WorldClockUpdate,
+        campaign_id: Optional[int] = None,
+        is_initial_seed: bool = False,
+    ) -> Tuple[Dict[str, Any], bool, int]:
         """
         Updates the Global World Clock and determines whether an off-screen time-tick sweep
         (>= 1.0 hour elapsed) and/or daily supply counter decrement (overnight / 24h boundary)
@@ -31482,7 +37079,7 @@ class CampaignDatabase:
 
         # If we are inside an active player turn, clamp any LLM-proposed clock jump to the player's action time window
         active_p_input = getattr(self, "_active_player_turn_input", None)
-        if active_p_input is not None and not getattr(self, "_bypass_player_clock_clamp", False):
+        if active_p_input is not None and not getattr(self, "_bypass_player_clock_clamp", False) and not is_initial_seed:
             clamped_info = clamp_world_clock_update_to_player_action(
                 prev_clock=current,
                 proposed_hours=_safe_float(clock_upd.hours_advanced_this_turn, 0.0),
@@ -31530,7 +37127,9 @@ class CampaignDatabase:
         crossed_midnight_days = 0
         # Bidirectional sync between time_24h and hours_delta / total_elapsed_hours
         # Guard against small backward time_24h jitter (e.g. 08:05 -> 08:00) wrapping into +23.92 hours!
-        if new_mins is not None and new_mins != prev_mins and hours_delta <= 0.0 and cand_total <= prev_total:
+        if is_initial_seed and hours_delta <= 0.0 and cand_total <= 0.01:
+            hours_delta = 0.0
+        elif new_mins is not None and new_mins != prev_mins and hours_delta <= 0.0 and cand_total <= prev_total:
             if new_mins < prev_mins and not clock_upd.overnight_or_major_time_skip and not (prev_mins >= 21 * 60 and new_mins <= 4 * 60):
                 # Backward minute jitter without midnight crossing -> keep prev_mins + 3 mins
                 new_mins = (prev_mins + 3) % 1440
@@ -31554,7 +37153,9 @@ class CampaignDatabase:
                 crossed_midnight_days = tot_m // 1440
                 current["time_24h"] = format_minutes_to_24h(tot_m % 1440)
 
-        if cand_total >= prev_total and (cand_total - prev_total) >= (hours_delta - 0.05):
+        if is_initial_seed and hours_delta <= 0.0 and cand_total <= 0.01:
+            new_total = 0.0
+        elif cand_total >= prev_total and (cand_total - prev_total) >= (hours_delta - 0.05):
             # Guard against LLM mistaking total_elapsed_hours for cosmic/historical year hours (e.g. 20000 AD * 8760h)
             if hours_delta > 0.0 and (cand_total - prev_total) > max(hours_delta * 2.0, hours_delta + 24.0):
                 new_total = prev_total + hours_delta
@@ -31582,11 +37183,16 @@ class CampaignDatabase:
         prev_month = max(1, min(100, _safe_int(current.get("month_num"), 1)))
         prev_day = max(1, min(1000, _safe_int(current.get("day_num"), 1)))
 
-        if clock_upd.day_of_week and (days_rolled > 0 or clock_upd.overnight_or_major_time_skip or hours_delta >= 4.0):
+        allow_date_replace = bool(is_initial_seed or days_rolled > 0 or clock_upd.overnight_or_major_time_skip or hours_delta >= 4.0)
+        if clock_upd.day_of_week and allow_date_replace:
             current["day_of_week"] = _clip(clock_upd.day_of_week, 64)
         clean_upd_date: Optional[str] = None
-        if clock_upd.current_date and (days_rolled > 0 or clock_upd.overnight_or_major_time_skip or hours_delta >= 4.0):
-            clean_upd_date = sanitize_date_string_years(clock_upd.current_date, reference_year=prev_year)
+        if clock_upd.current_date and allow_date_replace:
+            seed_raw_yr = extract_year_from_date_str(clock_upd.current_date) if is_initial_seed else None
+            clean_upd_date = sanitize_date_string_years(
+                clock_upd.current_date,
+                reference_year=(seed_raw_yr if seed_raw_yr is not None else prev_year),
+            )
             current["current_date"] = _clip(clean_upd_date, 128)
 
         if getattr(clock_upd, "calendar_type", None):
@@ -31596,10 +37202,60 @@ class CampaignDatabase:
         cal_cfg = current.get("calendar_config_json") or ""
 
         date_yr = extract_year_from_date_str(clean_upd_date) if clean_upd_date else None
-        camp_for_yr = self.get_active_campaign_meta() or {}
+        camp_for_yr = self.get_active_campaign_meta(cid) or {}
         ref_yr_bounds, valid_creation_yrs_bounds = extract_canonical_year_from_campaign_meta(camp_for_yr)
+        if ref_yr_bounds is None:
+            try:
+                conn_yr = self._get_connection(use_db=True)
+                try:
+                    with conn_yr.cursor() as cur_yr:
+                        cur_yr.execute(
+                            "SELECT state_value FROM world_state WHERE campaign_id = %s AND state_key = 'canonical_start_year' LIMIT 1;",
+                            (cid,),
+                        )
+                        yr_row = cur_yr.fetchone()
+                        if yr_row and yr_row.get("state_value"):
+                            parsed_saved_yr = _safe_int(yr_row.get("state_value"), None)
+                            if parsed_saved_yr is not None:
+                                ref_yr_bounds = parsed_saved_yr
+                                valid_creation_yrs_bounds = [parsed_saved_yr]
+                finally:
+                    conn_yr.close()
+            except Exception:
+                pass
+
         explicit_year = getattr(clock_upd, "year_num", None) is not None
-        if explicit_year:
+        if is_initial_seed and ref_yr_bounds is None and (explicit_year or date_yr is not None):
+            seeded_yr = (
+                normalize_reasonable_year(
+                    getattr(clock_upd, "year_num", None),
+                    reference_year=(date_yr or 2026),
+                    default=(date_yr or 2026),
+                )
+                if explicit_year
+                else int(date_yr)
+            )
+            if date_yr is not None and explicit_year and abs(seeded_yr - date_yr) > 5:
+                seeded_yr = int(date_yr)
+            ref_yr_bounds = seeded_yr
+            valid_creation_yrs_bounds = [seeded_yr]
+            current["year_num"] = seeded_yr
+            prev_year = seeded_yr
+            try:
+                conn_sy = self._get_connection(use_db=True)
+                try:
+                    with conn_sy.cursor() as cur_sy:
+                        cur_sy.execute(
+                            "INSERT INTO world_state (campaign_id, state_key, state_value) VALUES (%s, 'canonical_start_year', %s) "
+                            "ON DUPLICATE KEY UPDATE state_value = VALUES(state_value);",
+                            (cid, str(seeded_yr)),
+                        )
+                    conn_sy.commit()
+                finally:
+                    conn_sy.close()
+            except Exception:
+                pass
+        elif explicit_year:
             cand_yr = normalize_reasonable_year(
                 getattr(clock_upd, "year_num", None),
                 reference_year=(date_yr or ref_yr_bounds or prev_year),
@@ -31746,12 +37402,22 @@ class CampaignDatabase:
                     else:
                         raise
             conn.commit()
+            self._bump_state_mutation_seq()
         finally:
             conn.close()
 
-        self.last_months_rolled_over = int(months_rolled_over)
-        if months_rolled_over > 0:
-            self.accrue_monthly_financial_accounts(months_rolled_over, date_label=current["current_date"], campaign_id=cid)
+        scaled_dpm = max(1, _safe_int((camp_for_yr or {}).get("scaled_days_per_month"), 30))
+        prop_months_rolled = 0
+        if scaled_dpm < 30 and current["total_elapsed_hours"] > prev_total:
+            prop_months_rolled = max(
+                0,
+                int(current["total_elapsed_hours"] // (scaled_dpm * 24.0))
+                - int(prev_total // (scaled_dpm * 24.0)),
+            )
+        eff_months_rolled = max(int(months_rolled_over), int(prop_months_rolled))
+        self.last_months_rolled_over = eff_months_rolled
+        if eff_months_rolled > 0:
+            self.accrue_monthly_financial_accounts(eff_months_rolled, date_label=current["current_date"], campaign_id=cid)
 
         return current, trigger_sweep, max(0, days_rolled)
 
@@ -31957,7 +37623,7 @@ class CampaignDatabase:
                 if not camp_row:
                     return {"epoch_triggered": False, "briefing_epoch_directive": ""}
                 cur.execute(
-                    "SELECT turn_id, user_input, narrative_output, timestamp FROM turn_history "
+                    "SELECT turn_id, user_input, narrative_output, created_at AS timestamp FROM turn_history "
                     "WHERE campaign_id = %s ORDER BY turn_id DESC LIMIT 40;",
                     (cid,),
                 )
@@ -31968,6 +37634,10 @@ class CampaignDatabase:
                 existing_epochs = list(cur.fetchall() or [])
                 cur.execute("SELECT * FROM scene_milestones WHERE campaign_id = %s AND is_exhausted = 1;", (cid,))
                 existing_milestones = list(cur.fetchall() or [])
+                cur.execute("SELECT state_key, state_value FROM world_state WHERE campaign_id = %s;", (cid,))
+                ws_rows = list(cur.fetchall() or [])
+                cur.execute("SELECT location_id, name, region, status, description FROM locations WHERE campaign_id = %s;", (cid,))
+                loc_rows = list(cur.fetchall() or [])
                 try:
                     cur.execute(
                         "SELECT note_id, campaign_id, app_version, is_outdated, query_text, harness_introspection, consistency_findings "
@@ -31989,6 +37659,8 @@ class CampaignDatabase:
                     latest_turn_text=latest_turn_text,
                     explicit_world_setting_update=explicit_world_setting_update,
                     explicit_antagonist_status=explicit_antagonist_status,
+                    world_state=ws_rows,
+                    locations=loc_rows,
                 )
 
                 if res.get("world_setting_changed") or res.get("antagonist_status_changed"):
@@ -32011,18 +37683,17 @@ class CampaignDatabase:
                             cid,
                         ),
                     )
-                    # If antagonist is now DECEASED, also mark their row in `people` so no subsystem resurrects them
-                    if str(res.get("updated_antagonist_status") or "").upper() == "DECEASED":
-                        antag_nm = str(camp_row.get("antagonist_name") or "The Rival").strip()
+                    antag_nm = str(camp_row.get("antagonist_name") or "").strip()
+                    if res.get("antagonist_deceased"):
                         for prow in people_rows:
                             p_nm = str(prow.get("name") or "").strip()
                             p_rl = str(prow.get("role") or "").lower()
-                            if (antag_nm and p_nm.lower() == antag_nm.lower()) or "rival" in p_nm.lower() or "antagonist" in p_rl:
+                            if (antag_nm and p_nm.lower() == antag_nm.lower()) or "antagonist" in p_rl:
                                 cur.execute(
                                     """
                                     UPDATE people
-                                    SET disposition = 'Deceased / Recycled (World State Epoch)',
-                                        current_activity = 'Deceased and biologically recycled into the station ecosystem',
+                                    SET disposition = 'Deceased (World State Epoch)',
+                                        current_activity = 'Deceased — threat permanently terminated',
                                         current_ongoing_action = '',
                                         busy_until_hours = 0.0,
                                         sim_tier = 'Hibernating',
@@ -32031,6 +37702,24 @@ class CampaignDatabase:
                                     WHERE person_id = %s;
                                     """,
                                     (prow["person_id"],),
+                                )
+                    elif res.get("antagonist_incapacitated"):
+                        incap_lbl = _clip(str(res.get("updated_antagonist_status") or "INCAPACITATED"), 48)
+                        for prow in people_rows:
+                            p_nm = str(prow.get("name") or "").strip()
+                            p_rl = str(prow.get("role") or "").lower()
+                            if (antag_nm and p_nm.lower() == antag_nm.lower()) or "antagonist" in p_rl:
+                                cur.execute(
+                                    """
+                                    UPDATE people
+                                    SET current_ongoing_action = '',
+                                        busy_until_hours = 0.0,
+                                        sim_tier = 'Hibernating',
+                                        is_hibernating = 1,
+                                        hibernation_reason = %s
+                                    WHERE person_id = %s;
+                                    """,
+                                    (_clip(f"Antagonist {incap_lbl} (Hostilities Halted)", 191), prow["person_id"]),
                                 )
 
                 new_ep = res.get("new_epoch_record")
@@ -33156,8 +38845,8 @@ class CampaignDatabase:
         cfg = self.load_settings()
         return int(cfg.get("active_campaign_id", 0))
 
-    def get_active_campaign_meta(self) -> Optional[Dict[str, Any]]:
-        cid = self.get_active_campaign_id()
+    def get_active_campaign_meta(self, campaign_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        cid = int(campaign_id) if campaign_id is not None else self.get_active_campaign_id()
         conn = self._get_connection(use_db=True)
         try:
             with conn.cursor() as cur:
@@ -33195,7 +38884,7 @@ class CampaignDatabase:
                         antagonist_description, use_dedicated_antagonist_model,
                         is_replayable, is_rewindable, pc_remembers_player_rewind,
                         antagonist_focus, antagonist_priority, antagonist_status, status
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'Active');
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'Active');
                 """, (
                     _clip(meta["title"], 191),
                     meta["world_setting"],
@@ -33393,10 +39082,15 @@ class CampaignDatabase:
                     ON DUPLICATE KEY UPDATE persona_role = VALUES(persona_role);
                 """, (cid, _clip(meta["character_name"], 128), meta["character_concept"]))
 
-                self.update_setting("active_campaign_id", str(cid))
             conn.commit()
+            self._bump_state_mutation_seq()
+            self.update_setting("active_campaign_id", str(cid))
             if bool(meta.get("is_replayable")):
                 self.register_replayable_character(meta, campaign_id=cid)
+            try:
+                self.maybe_spawn_additional_multiverse_traveler(spawn_prob=0.65)
+            except Exception:
+                pass
             return cid
         finally:
             conn.close()
@@ -33425,6 +39119,23 @@ class CampaignDatabase:
                 bld = _safe_int(row.get("bladder"), raw_bath) if row.get("bladder") is not None else raw_bath
                 sld = _safe_int(row.get("solids"), max(5, raw_bath // 2)) if row.get("solids") is not None else max(5, raw_bath // 2)
                 comb_bath = max(bld, sld, raw_bath)
+                raw_willpower = _safe_int(row.get("willpower"), 75)
+                raw_sleep_debt = _safe_int(row.get("sleep_debt"), 10) if row.get("sleep_debt") is not None else 10
+                raw_energy = _safe_int(row.get("energy"), 85) if row.get("energy") is not None else 85
+                # Session #44 Self-Healing Guard for Ambiguous `[-] energy: N` Clobber:
+                # If `energy` was erroneously set to `1..12` while `sleep_debt < 70` and `willpower >= 50`,
+                # restore `energy` to its physiological baseline (`max(85, 100 - sleep_debt // 3)`, e.g. 95) and persist.
+                if 1 <= raw_energy <= 12 and raw_sleep_debt < 70 and raw_willpower >= 50:
+                    healed_energy = max(85, min(99, 100 - (raw_sleep_debt // 3)))
+                    raw_energy = healed_energy
+                    try:
+                        cur.execute(
+                            "UPDATE biological_needs SET energy = %s WHERE campaign_id = %s;",
+                            (healed_energy, cid),
+                        )
+                        conn.commit()
+                    except Exception:
+                        pass
                 return {
                     "hunger": _safe_int(row.get("hunger"), 15),
                     "thirst": _safe_int(row.get("thirst"), 15),
@@ -33436,9 +39147,9 @@ class CampaignDatabase:
                     "libido": _safe_int(row.get("libido"), 20) if self.is_libido_enabled() else 0,
                     "filth": row.get("filth", 5) if row.get("filth") is not None else 5,
                     "hygiene_word": (str(row.get("hygiene_word") or "").strip() or "Clean"),
-                    "willpower": _safe_int(row.get("willpower"), 75),
-                    "energy": row.get("energy", 85) if row.get("energy") is not None else 85,
-                    "sleep_debt": row.get("sleep_debt", 10) if row.get("sleep_debt") is not None else 10,
+                    "willpower": raw_willpower,
+                    "energy": raw_energy,
+                    "sleep_debt": raw_sleep_debt,
                     "pain": row.get("pain", 0) if row.get("pain") is not None else 0,
                     "adrenaline": row.get("adrenaline", 0) if row.get("adrenaline") is not None else 0,
                     "calories_kcal": row.get("calories_kcal", 2100) if row.get("calories_kcal") is not None else 2100,
@@ -33466,7 +39177,21 @@ class CampaignDatabase:
         for field_name in ("willpower", "energy", "adrenaline"):
             val = getattr(updates, field_name, None)
             if val is not None:
-                current[field_name] = max(0, min(100, _safe_int(val, _safe_int(current.get(field_name), 0))))
+                prev_val = _safe_int(current.get(field_name), 0)
+                int_val = _safe_int(val, prev_val)
+                # Session #44 Unambiguous Relative-Delta Safeguard:
+                # If the State-Sync LLM passed a small positive number (1..12) for `energy` or `willpower`
+                # when the reserve meter was healthy (>= 60) and this is not a forced manual override,
+                # treat it as a relative subtraction (`prev_val - int_val`) rather than collapsing energy to 1..12!
+                if (
+                    field_name in ("energy", "willpower")
+                    and not force_manual_override
+                    and 1 <= int_val <= 12
+                    and prev_val >= 60
+                ):
+                    current[field_name] = max(1, min(100, prev_val - int_val))
+                else:
+                    current[field_name] = max(0, min(100, int_val))
 
         # Deficit needs CAN EXCEED 100 (bounded 0..500; >100 triggers involuntary attempts unless willpower is spent)
         over_100_capable = (
@@ -33512,25 +39237,26 @@ class CampaignDatabase:
             if hw_raw:
                 current["hygiene_word"] = _clip(hw_raw.split()[0], 64)
 
-        # Keep `surface_contaminants` synchronized whenever `filth` is low or reduced so old rows never rubberband next turn!
-        if current["filth"] < prev_filth or current["filth"] <= 5:
+        # Session #47: Only wipe or scale down `surface_contaminants` when bathing explicitly occurred
+        # or `filth` was genuinely reduced (`current["filth"] < prev_filth`), NEVER merely because `filth <= 5`!
+        if bathed or current["filth"] < prev_filth or (force_manual_override and current["filth"] == 0):
             conn_c = self._get_connection(use_db=True)
             try:
                 with conn_c.cursor() as cur_c:
-                    if current["filth"] <= 5:
+                    if bathed or current["filth"] == 0:
                         cur_c.execute(
-                            "DELETE FROM surface_contaminants WHERE campaign_id = %s AND target_type IN ('Body_Part', 'Clothing');",
+                            "DELETE FROM surface_contaminants WHERE campaign_id = %s AND target_type IN ('Body_Part', 'Clothing', 'Equipment');",
                             (cid,),
                         )
-                    elif prev_filth > 0:
+                    elif prev_filth > 0 and current["filth"] < prev_filth:
                         ratio = float(current["filth"]) / float(prev_filth)
                         cur_c.execute(
                             "UPDATE surface_contaminants SET coverage_level = FLOOR(coverage_level * %s) "
-                            "WHERE campaign_id = %s AND target_type IN ('Body_Part', 'Clothing');",
+                            "WHERE campaign_id = %s AND target_type IN ('Body_Part', 'Clothing', 'Equipment');",
                             (ratio, cid),
                         )
                         cur_c.execute(
-                            "DELETE FROM surface_contaminants WHERE campaign_id = %s AND coverage_level <= 5;",
+                            "DELETE FROM surface_contaminants WHERE campaign_id = %s AND coverage_level <= 3;",
                             (cid,),
                         )
                 conn_c.commit()
@@ -33597,6 +39323,7 @@ class CampaignDatabase:
                     cur.execute("ALTER TABLE biological_needs ADD COLUMN IF NOT EXISTS hygiene_word VARCHAR(64) DEFAULT 'Clean';")
                     cur.execute(sql_insert_bn, params_bn)
             conn.commit()
+            self._bump_state_mutation_seq()
         finally:
             conn.close()
 
@@ -33619,7 +39346,7 @@ class CampaignDatabase:
         cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
         cur_bio = self.get_bio_needs(cid) or {}
         camp_meta = self.get_active_campaign_meta(cid) or {}
-        pc_name = str(camp_meta.get("character_name") or "Mortimer Kramer").strip() or "Mortimer Kramer"
+        pc_name = str(camp_meta.get("character_name") or self.get_protagonist_name(cid) or "Protagonist").strip() or "Protagonist"
         libido_on = self.is_libido_enabled()
 
         ws_map: Dict[str, str] = {}
@@ -33756,7 +39483,9 @@ class CampaignDatabase:
                 )
                 locations_rows = list(cur.fetchall() or [])
                 cur.execute(
-                    "SELECT lifecycle_id, subject_name, lifecycle_type, current_stage, progress_pct, status, notes "
+                    "SELECT lifecycle_id, entity_name, entity_name AS subject_name, lifecycle_type, "
+                    "life_stage, life_stage AS current_stage, pregnancy_progress_pct, pregnancy_progress_pct AS progress_pct, "
+                    "IF(is_pregnant = 0 AND pregnancy_progress_pct >= 100.0, 'Completed', 'Active') AS status, is_pregnant, notes "
                     "FROM biological_lifecycles WHERE campaign_id = %s;",
                     (cid,),
                 )
@@ -33797,11 +39526,12 @@ class CampaignDatabase:
         conn_upd = self._get_connection(use_db=True)
         try:
             with conn_upd.cursor() as cur_u:
-                # 1. Persist repaired `people` rows (Elena)
+                # 1. Persist repaired `people` rows dynamically by extracted `entity_name`
                 if recon.get("people_repaired"):
+                    target_ent_low = str(recon.get("entity_name") or "").strip().lower()
                     for pr_u in recon.get("updated_people") or []:
                         p_nm = str(pr_u.get("name") or "").strip()
-                        if "elena" in p_nm.lower() or recon["entity_name"].lower() in p_nm.lower():
+                        if target_ent_low and target_ent_low in p_nm.lower():
                             cur_u.execute(
                                 """
                                 UPDATE people
@@ -33900,19 +39630,21 @@ class CampaignDatabase:
                 # 5. Persist repaired `biological_lifecycles` rows
                 if recon.get("lifecycles_repaired"):
                     for bl_u in recon.get("updated_lifecycles") or []:
-                        if str(bl_u.get("status") or "") == "Completed":
+                        if str(bl_u.get("status") or "") == "Completed" or not bool(bl_u.get("is_pregnant", True)):
+                            ent_nm_bl = _clip(str(bl_u.get("entity_name") or bl_u.get("subject_name") or ""), 128)
+                            stage_bl = _clip(str(bl_u.get("life_stage") or bl_u.get("current_stage") or "Extracted (Post-Emergence)"), 64)
                             cur_u.execute(
                                 """
                                 UPDATE biological_lifecycles
-                                SET status = 'Completed',
-                                    current_stage = %s,
-                                    progress_pct = 100.0
-                                WHERE campaign_id = %s AND subject_name = %s AND lifecycle_type = %s;
+                                SET life_stage = %s,
+                                    pregnancy_progress_pct = 100.0,
+                                    is_pregnant = 0
+                                WHERE campaign_id = %s AND entity_name = %s AND lifecycle_type = %s;
                                 """,
                                 (
-                                    _clip(str(bl_u.get("current_stage") or "Extracted (Post-Emergence)"), 128),
+                                    stage_bl,
                                     cid,
-                                    _clip(str(bl_u.get("subject_name") or ""), 128),
+                                    ent_nm_bl,
                                     _clip(str(bl_u.get("lifecycle_type") or ""), 64),
                                 ),
                             )
@@ -34007,8 +39739,14 @@ class CampaignDatabase:
                     (cid,)
                 )
                 rows = list(cur.fetchall() or [])
-                has_filter_sn = any(is_air_filter_situational_need(r) for r in rows)
-                if has_filter_sn:
+                if rows:
+                    cur.execute("SELECT state_key, state_value FROM world_state WHERE campaign_id = %s;", (cid,))
+                    ws_map_sn: Dict[str, str] = {
+                        str(r_w.get("state_key") or "").strip(): str(r_w.get("state_value") or "").strip()
+                        for r_w in (cur.fetchall() or [])
+                        if str(r_w.get("state_key") or "").strip()
+                    }
+                    cur_loc_sn = str(ws_map_sn.get("current_location") or "").strip()
                     cur.execute(
                         "SELECT name, category, quantity, container_scope, holder_or_location, status, "
                         "description, COALESCE(filter_capacity, 1.0) AS filter_capacity, is_archived "
@@ -34027,6 +39765,8 @@ class CampaignDatabase:
                         base_increment=0.0,
                         elapsed_hours=0.0,
                         extra_texts=ev_texts,
+                        world_state=ws_map_sn,
+                        current_location=cur_loc_sn,
                     )
                     eff_cap = float(res["filter_capacity"] or 1.0)
                     matched_item = res.get("equipped_filter_item")
@@ -34037,6 +39777,14 @@ class CampaignDatabase:
                             (eff_cap, cid, matched_item),
                         )
                     updated_any = False
+                    for purged_r in (res.get("purged_irrelevant_needs") or []):
+                        p_nm = extract_situational_need_name(purged_r)
+                        if p_nm:
+                            cur.execute(
+                                "DELETE FROM situational_needs WHERE campaign_id = %s AND need_name = %s;",
+                                (cid, p_nm),
+                            )
+                            updated_any = True
                     for upd_r in res["updated_needs"]:
                         if is_air_filter_situational_need(upd_r):
                             cur.execute(
@@ -34160,6 +39908,13 @@ class CampaignDatabase:
                     (cid,),
                 )
                 ev_texts = [str(er.get("summary") or "") for er in (cur.fetchall() or [])]
+                cur.execute("SELECT state_key, state_value FROM world_state WHERE campaign_id = %s;", (cid,))
+                ws_map_upd: Dict[str, str] = {
+                    str(r_w.get("state_key") or "").strip(): str(r_w.get("state_value") or "").strip()
+                    for r_w in (cur.fetchall() or [])
+                    if str(r_w.get("state_key") or "").strip()
+                }
+                cur_loc_upd = str(ws_map_upd.get("current_location") or "").strip()
 
                 res = update_situational_needs(
                     situational_needs=sn_rows,
@@ -34169,6 +39924,8 @@ class CampaignDatabase:
                     turn_text=combined_text,
                     equipment_devices=self.get_equipment_devices(cid),
                     extra_texts=ev_texts,
+                    world_state=ws_map_upd,
+                    current_location=cur_loc_upd,
                 )
                 eff_cap = float(res["filter_capacity"] or 1.0)
                 matched_nm = res.get("equipped_filter_item")
@@ -35419,7 +41176,10 @@ class CampaignDatabase:
         include_cleared: bool = False,
         active_only: Optional[bool] = None,
         campaign_id: Optional[int] = None,
+        include_resolved: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
+        if include_resolved is not None:
+            include_cleared = bool(include_resolved)
         if active_only is not None:
             include_cleared = not bool(active_only)
         cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
@@ -35602,17 +41362,20 @@ class CampaignDatabase:
         has_med_care = any(k in turn_blob for k in (
             "medical", "treat", "bandage", "stabilize", "surgery", "medkit", "triage",
             "first aid", "doctor", "medic", "compress", "antidote", "heal", "care for",
+            "glucose", "infusion", "drip", "regenerator", "bio-bed", "best equipment",
         ))
+        has_best_equip = bool(BEST_MEDICAL_EQUIPMENT_REGEX.search(turn_blob))
+        has_comedy_morale = bool(COMEDY_AND_MORALE_THERAPY_REGEX.search(turn_blob))
         has_adren = any(k in turn_blob for k in (
             "adrenaline", "epinephrine", "stimulant", "stim-pack", "defibrillat", "smelling salts", "shock",
         ))
         bn = self.get_bio_needs(cid) or {}
         adren_val = float(bn.get("adrenaline") or 0.0)
         skills = self.get_skills(cid) or []
-        med_prof = 35.0
+        med_prof = 85.0
         for sk in skills:
             if any(mk in str(sk.get("skill_name") or "").lower() for mk in ("med", "surg", "first aid", "heal", "triage", "bio")):
-                med_prof = max(med_prof, float(sk.get("proficiency") or 35.0))
+                med_prof = max(med_prof, float(sk.get("proficiency") or 85.0))
 
         mem_w2 = 0.0
         strong_mem = False
@@ -35627,8 +41390,10 @@ class CampaignDatabase:
             mem_w2 = 0.49
 
         catalysts = {
-            "good_medical_care": has_med_care,
-            "medical_care_quality": med_prof if has_med_care else 0.0,
+            "good_medical_care": has_med_care or has_best_equip,
+            "medical_care_quality": med_prof if (has_med_care or has_best_equip) else 0.0,
+            "best_medical_equipment": has_best_equip,
+            "comedy_or_morale_routine": has_comedy_morale,
             "adrenaline_administered": has_adren,
             "adrenaline_level": max(adren_val, 80.0 if has_adren else 0.0),
             "strong_memory_activated": strong_mem,
@@ -36694,7 +42459,19 @@ class CampaignDatabase:
         try:
             with conn.cursor() as cur:
                 for ev in events:
-                    precond_blob = f"{ev.preconditions or ''} {ev.affected_entities or ''}".lower()
+                    def _ev_str(v: Any, fallback: str = "") -> str:
+                        if isinstance(v, (list, tuple, set)):
+                            return ", ".join(str(x).strip() for x in v if str(x).strip()) or fallback
+                        if isinstance(v, dict):
+                            return json.dumps(v, ensure_ascii=False)
+                        s_v = str(v if v is not None else "").strip()
+                        return s_v or fallback
+
+                    aff_loc_s = _ev_str(getattr(ev, "affected_locations", None), "Global")
+                    aff_ent_s = _ev_str(getattr(ev, "affected_entities", None), "None")
+                    precond_s = _ev_str(getattr(ev, "preconditions", None), "None")
+                    desc_s = _ev_str(getattr(ev, "description_and_consequences", None), "")
+                    precond_blob = f"{precond_s} {aff_ent_s}".lower()
                     if antag_deceased and any(
                         k in precond_blob for k in ("rival active", "rival alive", "antagonist active", "hostile rival")
                     ):
@@ -36707,11 +42484,16 @@ class CampaignDatabase:
                             remaining_duration_hours, status
                         ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'Scheduled');
                     """, (
-                        cid, _clip(ev.event_name, 191), _clip(ev.duration_type, 64),
-                        _clip(scheduled_day, 128), _clip(ev.trigger_time_24h, 32),
-                        ev.affected_locations, ev.affected_entities,
-                        ev.preconditions, ev.description_and_consequences,
-                        max(0.0, float(ev.remaining_duration_hours or 0.0)),
+                        cid,
+                        _clip(_ev_str(getattr(ev, "event_name", None), "Ambient World Shift"), 191),
+                        _clip(_ev_str(getattr(ev, "duration_type", None), "One-Off"), 64),
+                        _clip(scheduled_day, 128),
+                        _clip(_ev_str(getattr(ev, "trigger_time_24h", None), "12:00"), 32),
+                        aff_loc_s,
+                        aff_ent_s,
+                        precond_s,
+                        desc_s,
+                        max(0.0, _safe_float(getattr(ev, "remaining_duration_hours", 0.0), 0.0)),
                     ))
                     inserted += 1
             conn.commit()
@@ -36903,6 +42685,10 @@ class CampaignDatabase:
         return False
 
     def record_subconscious_memory(self, tag: str, insight: str):
+        tag_clean = _clip(str(tag or "").strip(), 190)
+        insight_clean = str(insight or "").strip()
+        if not tag_clean or not insight_clean:
+            return
         cid = self.get_active_campaign_id()
         conn = self._get_connection(use_db=True)
         try:
@@ -36911,7 +42697,7 @@ class CampaignDatabase:
                     INSERT INTO subconscious_memories (origin_campaign_id, memory_tag, insight)
                     VALUES (%s, %s, %s)
                     ON DUPLICATE KEY UPDATE insight = VALUES(insight);
-                """, (cid, _clip(tag, 190), insight))
+                """, (cid, tag_clean, insight_clean))
             conn.commit()
         finally:
             conn.close()
@@ -36933,10 +42719,713 @@ class CampaignDatabase:
         conn = self._get_connection(use_db=True)
         try:
             with conn.cursor() as cur:
-                cur.execute("SELECT name, gender, voice_name, archetype, description, memories_of_player FROM multiverse_npcs;")
-                return cur.fetchall()
+                try:
+                    cur.execute(
+                        "SELECT mv_npc_id, name, gender, voice_name, archetype_key, archetype, "
+                        "power_tier, omniscience_level, rapport_status, screenplay_unlocked, "
+                        "remembers_player_across_worlds, sightings_count, distinct_worlds_seen_json, "
+                        "seek_hint, metadata_json, description, memories_of_player "
+                        "FROM multiverse_npcs ORDER BY mv_npc_id ASC;"
+                    )
+                    rows = list(cur.fetchall() or [])
+                except Exception:
+                    cur.execute("SELECT name, gender, voice_name, archetype, description, memories_of_player FROM multiverse_npcs;")
+                    rows = list(cur.fetchall() or [])
+                normalized: List[Dict[str, Any]] = []
+                for r in rows:
+                    if not isinstance(r, dict):
+                        continue
+                    item = dict(r)
+                    arch_k = str(item.get("archetype_key") or "").strip()
+                    if not arch_k:
+                        arch_k = infer_archetype_key_from_label(str(item.get("archetype") or ""))
+                        item["archetype_key"] = arch_k
+                    if not item.get("power_tier"):
+                        item["power_tier"] = "none" if arch_k == "confused_bum" else "planar_entity"
+                    if not item.get("omniscience_level"):
+                        item["omniscience_level"] = "none" if arch_k == "confused_bum" else "cross_world_memory"
+                    if not item.get("rapport_status"):
+                        item["rapport_status"] = "unmet"
+                    if arch_k == "confused_bum":
+                        item["remembers_player_across_worlds"] = False
+                        item["memories_of_player"] = ""
+                    else:
+                        item["remembers_player_across_worlds"] = bool(item.get("remembers_player_across_worlds", True))
+                    item["screenplay_unlocked"] = bool(item.get("screenplay_unlocked", False))
+                    item["sightings_count"] = _safe_int(item.get("sightings_count"), 0)
+                    normalized.append(item)
+                return normalized
         finally:
             conn.close()
+
+    def update_multiverse_traveler_metadata(self, traveler_name: str, metadata: Dict[str, Any]) -> None:
+        if not traveler_name:
+            return
+        conn = self._get_connection(use_db=True)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE multiverse_npcs SET metadata_json = %s WHERE LOWER(name) = LOWER(%s);",
+                    (json.dumps(metadata or {}, ensure_ascii=False, default=str), traveler_name.strip()),
+                )
+            conn.commit()
+            self._bump_state_mutation_seq()
+        finally:
+            conn.close()
+
+    def maybe_spawn_additional_multiverse_traveler(
+        self,
+        spawn_prob: float = 0.25,
+        preferred_archetype_key: Optional[str] = None,
+        rng: Optional[random.Random] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Organically spawns up to `MAX_MULTIVERSE_TRAVELERS` (50) unique interdimensional travelers
+        across the persistent database over time without duplicating existing names.
+        """
+        r = rng if rng is not None else random.Random()
+        existing = self.get_multiverse_npcs()
+        if len(existing) >= MAX_MULTIVERSE_TRAVELERS:
+            return None
+        if r.random() >= max(0.0, min(1.0, float(spawn_prob))):
+            return None
+        existing_names_low = {str(x.get("name") or "").strip().lower() for x in existing}
+        candidates = generate_dynamic_multiverse_travelers(
+            count=1,
+            rng=r,
+            existing_names=existing_names_low,
+            preferred_archetype_key=preferred_archetype_key,
+        )
+        if not candidates:
+            return None
+        mv_new = candidates[0]
+        conn = self._get_connection(use_db=True)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) AS cnt FROM multiverse_npcs;")
+                if _safe_int((cur.fetchone() or {}).get("cnt"), 0) >= MAX_MULTIVERSE_TRAVELERS:
+                    return None
+                cur.execute(
+                    """
+                    INSERT IGNORE INTO multiverse_npcs (
+                        name, gender, voice_name, archetype_key, archetype, power_tier,
+                        omniscience_level, rapport_status, screenplay_unlocked,
+                        remembers_player_across_worlds, sightings_count, distinct_worlds_seen_json,
+                        seek_hint, metadata_json, description, memories_of_player
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                    """,
+                    (
+                        mv_new["name"],
+                        mv_new["gender"],
+                        mv_new["voice_name"],
+                        mv_new["archetype_key"],
+                        mv_new["archetype"],
+                        mv_new["power_tier"],
+                        mv_new["omniscience_level"],
+                        mv_new["rapport_status"],
+                        int(bool(mv_new.get("screenplay_unlocked", False))),
+                        int(bool(mv_new.get("remembers_player_across_worlds", True))),
+                        0,
+                        "[]",
+                        mv_new.get("seek_hint", ""),
+                        mv_new.get("metadata_json", "{}"),
+                        mv_new["description"],
+                        mv_new["memories_of_player"],
+                    ),
+                )
+            conn.commit()
+            self._bump_state_mutation_seq()
+            return mv_new
+        finally:
+            conn.close()
+
+    def gather_omniscient_database_dossier_for_traveler(self) -> str:
+        """
+        Assembles a cross-campaign omniscient summary of the entire database for full-omniscience
+        archetypes (`disguised_genie`, `cosmic_jokester`), covering all campaigns, player motivations,
+        cherished items, companions, skills, subconscious insights, and recent player prompts.
+        """
+        cid = self.get_active_campaign_id()
+        parts: List[str] = []
+        conn = self._get_connection(use_db=True)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT campaign_id, title, player_motivation, character_name, character_concept, "
+                    "character_preferences, scenario_goal, difficulty FROM campaigns ORDER BY campaign_id DESC LIMIT 10;"
+                )
+                camps = cur.fetchall() or []
+                parts.append("[ALL CAMPAIGNS & PLAYER MOTIVATIONS]: " + json.dumps(camps, default=str, ensure_ascii=False))
+
+                cur.execute(
+                    "SELECT name, category, quantity, holder_or_location, status, is_quest_critical, description "
+                    "FROM items WHERE campaign_id = %s AND is_archived = 0 ORDER BY is_quest_critical DESC, name ASC LIMIT 35;",
+                    (cid,),
+                )
+                parts.append("[ACTIVE CAMPAIGN ITEMS]: " + json.dumps(cur.fetchall() or [], default=str, ensure_ascii=False))
+
+                cur.execute(
+                    "SELECT name, role, disposition, location, description FROM people WHERE campaign_id = %s LIMIT 25;",
+                    (cid,),
+                )
+                parts.append("[ACTIVE CAMPAIGN RELATIONSHIPS]: " + json.dumps(cur.fetchall() or [], default=str, ensure_ascii=False))
+
+                cur.execute(
+                    "SELECT skill_name, proficiency, category FROM character_skills WHERE campaign_id = %s ORDER BY proficiency DESC LIMIT 15;",
+                    (cid,),
+                )
+                parts.append("[TOP CHARACTER SKILLS]: " + json.dumps(cur.fetchall() or [], default=str, ensure_ascii=False))
+
+                cur.execute(
+                    "SELECT memory_key, memory_text, strength, emotion_tags FROM character_memory_nodes "
+                    "WHERE campaign_id = %s ORDER BY strength DESC LIMIT 12;",
+                    (cid,),
+                )
+                parts.append("[STRONGEST MEMORY NODES]: " + json.dumps(cur.fetchall() or [], default=str, ensure_ascii=False))
+
+                cur.execute("SELECT memory_tag, insight FROM subconscious_memories ORDER BY memory_id DESC LIMIT 12;")
+                parts.append("[CROSS-CAMPAIGN SUBCONSCIOUS MEMORIES]: " + json.dumps(cur.fetchall() or [], default=str, ensure_ascii=False))
+
+                cur.execute(
+                    "SELECT campaign_id, user_input FROM turn_history ORDER BY turn_id DESC LIMIT 20;"
+                )
+                parts.append("[RECENT HUMAN PLAYER INPUTS ACROSS WORLDS]: " + json.dumps(cur.fetchall() or [], default=str, ensure_ascii=False))
+        except Exception:
+            pass
+        finally:
+            conn.close()
+        return "\n".join(parts)
+
+    def sample_random_db_slices_for_succubus(self) -> str:
+        """
+        Samples random slices across `turn_history` (player prompts), `campaigns` (`player_motivation`),
+        `replayable_characters`, and `subconscious_memories` so a `succubus_incubus` can infer the
+        HUMAN PLAYER'S personal preferences rather than merely the current PC's traits.
+        """
+        slices: List[str] = []
+        conn = self._get_connection(use_db=True)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT campaign_id, user_input FROM turn_history ORDER BY RAND() LIMIT 12;"
+                )
+                t_rows = cur.fetchall() or []
+                if t_rows:
+                    slices.append("[RANDOM PLAYER TURN PROMPTS]: " + json.dumps(t_rows, default=str, ensure_ascii=False))
+
+                cur.execute(
+                    "SELECT title, player_motivation, character_concept FROM campaigns ORDER BY RAND() LIMIT 5;"
+                )
+                c_rows = cur.fetchall() or []
+                if c_rows:
+                    slices.append("[PLAYER CAMPAIGN CHOICES & MOTIVATIONS]: " + json.dumps(c_rows, default=str, ensure_ascii=False))
+
+                cur.execute(
+                    "SELECT memory_tag, insight FROM subconscious_memories ORDER BY RAND() LIMIT 6;"
+                )
+                s_rows = cur.fetchall() or []
+                if s_rows:
+                    slices.append("[RANDOM SUBCONSCIOUS ECHOES]: " + json.dumps(s_rows, default=str, ensure_ascii=False))
+        except Exception:
+            pass
+        finally:
+            conn.close()
+        return "\n".join(slices)
+
+    def gather_cross_world_crimes_ledger(self) -> List[str]:
+        """
+        Queries `events`, `faction_security`, `subconscious_memories`, and `multiverse_traveler_kills`
+        across ALL campaigns in the database to compile real cross-world crimes for the Wild Hunt's
+        indictment and execution decree.
+        """
+        crimes: List[str] = []
+        kills = _safe_int(self.load_settings().get("multiverse_traveler_kills", "0"), 0)
+        if kills > 0:
+            crimes.append(f"Slaying {kills} interdimensional traveler(s) across the worlds")
+        conn = self._get_connection(use_db=True)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT e.campaign_id, c.title AS world_title, e.title, e.summary
+                    FROM events e
+                    LEFT JOIN campaigns c ON e.campaign_id = c.campaign_id
+                    WHERE LOWER(e.title) REGEXP 'kill|slay|murder|steal|theft|sabotag|betray|destroy|massacre|assass|arson|bounty|execut|crime|trespass'
+                       OR LOWER(e.summary) REGEXP 'killed|slain|murdered|stole|sabotaged|betrayed|slaughtered|bounty|hunted'
+                    ORDER BY e.event_id DESC LIMIT 8;
+                    """
+                )
+                for r in cur.fetchall() or []:
+                    w_lbl = str(r.get("world_title") or f"Campaign #{r.get('campaign_id')}")
+                    crimes.append(f"[{w_lbl}] {r.get('title')}: {_clip(str(r.get('summary') or ''), 140)}")
+        except Exception:
+            pass
+        finally:
+            conn.close()
+        if not crimes:
+            crimes.append("Defying mortal causality and trespassing across forbidden timeline seams")
+        return crimes[:8]
+
+    def steal_sentimentally_valuable_item_for_succubus(
+        self,
+        traveler_name: str,
+        campaign_id: Optional[int] = None,
+    ) -> Optional[str]:
+        """
+        Selects the player character's most sentimentally valuable carried/stashed item (scoring
+        keepsakes, mementos, gifts, heirlooms, rings, lockets, letters, photos, and personally
+        meaningful gear over generic consumables) and transfers/steals 1 unit for the Succubus/Incubus.
+        """
+        cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        items = [
+            it for it in self.get_items(cid)
+            if not it.get("is_archived") and _safe_int(it.get("quantity"), 0) > 0
+            and str(it.get("container_scope") or "") != "Consumed_Or_Destroyed"
+        ]
+        chosen = select_most_sentimentally_valuable_item(items)
+        if not chosen:
+            return None
+        it_name = str(chosen.get("name") or "").strip()
+        new_qty = max(0, _safe_int(chosen.get("quantity"), 1) - 1)
+        conn = self._get_connection(use_db=True)
+        try:
+            with conn.cursor() as cur:
+                if new_qty <= 0:
+                    cur.execute(
+                        "UPDATE items SET quantity = 0, container_scope = 'Off-Site_Stashes', "
+                        "holder_or_location = %s, status = %s WHERE campaign_id = %s AND name = %s;",
+                        (
+                            f"Stolen Across Dimensions by {traveler_name}",
+                            "Stolen (Sentimental Trophy)",
+                            cid,
+                            it_name,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE items SET quantity = %s WHERE campaign_id = %s AND name = %s;",
+                        (new_qty, cid, it_name),
+                    )
+            conn.commit()
+            self._bump_state_mutation_seq()
+            return it_name
+        finally:
+            conn.close()
+
+    def apply_diogenes_barrel_splash_contaminants(
+        self,
+        barrel_outcome: Dict[str, Any],
+        campaign_id: Optional[int] = None,
+    ) -> Optional[str]:
+        """
+        Persists real `surface_contaminants` (and bumps `filth` slightly) when Diogenes emerges
+        from a barrel filled with an unpleasant liquid or clinging powder and splashes/dusts
+        everything nearby.
+        """
+        if not isinstance(barrel_outcome, dict):
+            return None
+        cat = str(barrel_outcome.get("content_category") or "")
+        substance = str(barrel_outcome.get("substance_name") or "").strip()
+        if not substance or cat == "food":
+            return None
+        cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        biohazard = str(barrel_outcome.get("biohazard_level") or "Odorous/Social_Penalty")
+        risk_txt = str(barrel_outcome.get("effects_and_risks") or f"Splashed when a barrel of {substance} burst open.")
+        cov = 45 if cat == "unpleasant_liquid" else 30
+        conn = self._get_connection(use_db=True)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO surface_contaminants (
+                        campaign_id, target_surface, target_type, contaminant_name,
+                        coverage_level, biohazard_level, effects_and_risks
+                    ) VALUES (%s, 'Outer Clothing & Boots', 'Clothing', %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                        coverage_level = GREATEST(coverage_level, VALUES(coverage_level)),
+                        biohazard_level = VALUES(biohazard_level),
+                        effects_and_risks = VALUES(effects_and_risks);
+                    """,
+                    (cid, _clip(f"Barrel-Splashed {substance.title()}", 128), cov, _clip(biohazard, 64), risk_txt),
+                )
+            conn.commit()
+            self._bump_state_mutation_seq()
+            return substance
+        finally:
+            conn.close()
+
+    def select_or_trigger_multiverse_traveler_for_turn(
+        self,
+        user_prompt: str,
+        pending_occurrences: Optional[List[Dict[str, Any]]] = None,
+        rng: Optional[random.Random] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Determines whether a multiverse traveler acts on-screen this turn via:
+          1. Already co-located at `current_location` in `people`,
+          2. Diogenes barrel destruction (deterministic on barrel destruction, or 0.0004 random barrel explosion),
+          3. Wild Hunt (`Brutal`/`Hardcore` ONLY; 0.0001 = 1/10,000 base + kill escalation),
+          4. Cosmic Jokester dire-situation rescue (`Story`/`Standard` boosted; `Brutal`/`Hardcore` exceptionally low <= 0.0002),
+          5. Player actively following a traveler's diegetic `seek_hint`,
+          6. Pure random chance (`1 / 1,000` = `0.001` average across the multiverse),
+          7. Subtle tavern/archive/crossroads rumor whispering a `seek_hint` (no traveler spawn).
+        """
+        r = rng if rng is not None else random.Random()
+        cid = self.get_active_campaign_id()
+        # Rare background organic growth of the multiverse pool (up to 50)
+        if r.random() < 0.002:
+            try:
+                self.maybe_spawn_additional_multiverse_traveler(spawn_prob=1.0, rng=r)
+            except Exception:
+                pass
+
+        mv_rows = self.get_multiverse_npcs()
+        if not mv_rows:
+            return None
+
+        state = self.export_full_state()
+        camp = state.get("campaign") or {}
+        difficulty = normalize_difficulty_level(camp.get("difficulty", "Standard"))
+        world_setting = str(camp.get("world_setting") or "")
+        world_title = str(camp.get("title") or f"Campaign #{cid}")
+        cur_loc = str(self.get_current_location(cid) or "")
+        people = state.get("people") or []
+        bio_needs = state.get("bio_needs") or {}
+        traveler_kills = _safe_int(self.load_settings().get("multiverse_traveler_kills", "0"), 0)
+
+        occ_text = " ".join(
+            f"{o.get('actor_name', '')} {o.get('occurrence_narrative', '')}"
+            for o in (pending_occurrences or [])
+            if isinstance(o, dict)
+        )
+        cur_loc_desc = ""
+        for lr in state.get("locations") or []:
+            if str(lr.get("name") or "").strip().lower() == cur_loc.strip().lower():
+                cur_loc_desc = f"{lr.get('status', '')} {lr.get('description', '')}"
+                break
+
+        # 1. Check if any multiverse traveler (or impersonated Genie alias) is ALREADY present at cur_loc
+        mv_by_low = {str(m.get("name") or "").strip().lower(): m for m in mv_rows if m.get("name")}
+        for p_row in people:
+            if str(p_row.get("location") or "").strip().lower() != cur_loc.strip().lower():
+                continue
+            pn_low = str(p_row.get("name") or "").strip().lower()
+            if pn_low in mv_by_low:
+                active_mv = mv_by_low[pn_low]
+                arch_k = str(active_mv.get("archetype_key") or "")
+                if arch_k == "wild_hunt" and not is_wild_hunt_difficulty_allowed(difficulty):
+                    continue
+                return build_multiverse_encounter_context_dict(
+                    traveler=active_mv,
+                    trigger_reason="already_present_in_scene",
+                    difficulty=difficulty,
+                    world_setting=world_setting,
+                    world_title=world_title,
+                    user_prompt=user_prompt,
+                    all_multiverse_npcs=mv_rows,
+                    crimes_ledger=(self.gather_cross_world_crimes_ledger() if arch_k == "wild_hunt" else []),
+                    rng=r,
+                )
+
+        # 2. Diogenes Barrel Destruction Trigger (player, enemy, disaster, or environment destroys a barrel, or rare random exploding barrel)
+        barrel_destroyed = detect_barrel_destruction_event(user_prompt, occ_text, cur_loc_desc)
+        random_barrel_boom = (not barrel_destroyed) and (r.random() < 0.00035)
+        if barrel_destroyed or random_barrel_boom:
+            diogenes_pool = [m for m in mv_rows if str(m.get("archetype_key") or "") == "diogenes_cynic"]
+            if not diogenes_pool and len(mv_rows) < MAX_MULTIVERSE_TRAVELERS:
+                spawned_d = self.maybe_spawn_additional_multiverse_traveler(
+                    spawn_prob=1.0,
+                    preferred_archetype_key="diogenes_cynic",
+                    rng=r,
+                )
+                if spawned_d:
+                    mv_rows = self.get_multiverse_npcs()
+                    diogenes_pool = [m for m in mv_rows if str(m.get("archetype_key") or "") == "diogenes_cynic"]
+            if diogenes_pool and (random_barrel_boom or r.random() < 0.45):
+                chosen_dio = r.choice(diogenes_pool)
+                barrel_info = resolve_diogenes_barrel_contents_and_physics(
+                    context_text=f"{user_prompt} {occ_text} {cur_loc_desc} {world_setting}",
+                    rng=r,
+                )
+                return build_multiverse_encounter_context_dict(
+                    traveler=chosen_dio,
+                    trigger_reason=("random_exploding_barrel" if random_barrel_boom else "destroyed_barrel_emergence"),
+                    difficulty=difficulty,
+                    world_setting=world_setting,
+                    world_title=world_title,
+                    user_prompt=user_prompt,
+                    all_multiverse_npcs=mv_rows,
+                    diogenes_barrel_info=barrel_info,
+                    rng=r,
+                )
+
+        # 3. Wild Hunt Trigger (NEVER on Story or Standard; Brutal/Hardcore ONLY; 1/10,000 base + traveler kills)
+        if is_wild_hunt_difficulty_allowed(difficulty):
+            wh_prob = compute_wild_hunt_encounter_probability(difficulty=difficulty, traveler_kills=traveler_kills)
+            if r.random() < wh_prob:
+                wh_pool = [m for m in mv_rows if str(m.get("archetype_key") or "") == "wild_hunt"]
+                if not wh_pool and len(mv_rows) < MAX_MULTIVERSE_TRAVELERS:
+                    spawned_wh = self.maybe_spawn_additional_multiverse_traveler(
+                        spawn_prob=1.0,
+                        preferred_archetype_key="wild_hunt",
+                        rng=r,
+                    )
+                    if spawned_wh:
+                        mv_rows = self.get_multiverse_npcs()
+                        wh_pool = [m for m in mv_rows if str(m.get("archetype_key") or "") == "wild_hunt"]
+                if wh_pool:
+                    chosen_wh = r.choice(wh_pool)
+                    return build_multiverse_encounter_context_dict(
+                        traveler=chosen_wh,
+                        trigger_reason="wild_hunt_pursuit",
+                        difficulty=difficulty,
+                        world_setting=world_setting,
+                        world_title=world_title,
+                        user_prompt=user_prompt,
+                        all_multiverse_npcs=mv_rows,
+                        crimes_ledger=self.gather_cross_world_crimes_ledger(),
+                        rng=r,
+                    )
+
+        # 4. Cosmic Jokester Dire-Trouble Rescue (Higher on Story/Standard; exceptionally low on Brutal/Hardcore!)
+        is_dire = is_pc_in_dire_situation(bio_needs=bio_needs, afflictions=state.get("afflictions") or [], user_prompt=user_prompt, occ_text=occ_text)
+        if is_dire:
+            jokester_pool = [m for m in mv_rows if str(m.get("archetype_key") or "") == "cosmic_jokester"]
+            if jokester_pool:
+                rescue_p = compute_cosmic_jokester_rescue_probability(difficulty=difficulty, is_dire=True)
+                if r.random() < rescue_p:
+                    chosen_jk = r.choice(jokester_pool)
+                    return build_multiverse_encounter_context_dict(
+                        traveler=chosen_jk,
+                        trigger_reason="cosmic_jokester_dire_rescue",
+                        difficulty=difficulty,
+                        world_setting=world_setting,
+                        world_title=world_title,
+                        user_prompt=user_prompt,
+                        all_multiverse_npcs=mv_rows,
+                        rng=r,
+                    )
+
+        # 5. Active Seek-Hint Pursuit (player deliberately follows a traveler's diegetic rumor/hint)
+        eligible_general = [
+            m for m in mv_rows
+            if str(m.get("archetype_key") or "") != "wild_hunt"
+        ]
+        for cand_mv in eligible_general:
+            if does_player_action_match_seek_hint(user_prompt, cand_mv):
+                if r.random() < 0.45:
+                    return build_multiverse_encounter_context_dict(
+                        traveler=cand_mv,
+                        trigger_reason="seek_hint_followed",
+                        difficulty=difficulty,
+                        world_setting=world_setting,
+                        world_title=world_title,
+                        user_prompt=user_prompt,
+                        all_multiverse_npcs=mv_rows,
+                        rng=r,
+                    )
+
+        # 6. Pure-Chance Encounter Roll: Average 1 per 1,000 turns (p = 0.001 total across the multiverse!)
+        if eligible_general and r.random() < BASE_RANDOM_TRAVELER_ENCOUNTER_PROB:
+            chosen_rand = r.choice(eligible_general)
+            return build_multiverse_encounter_context_dict(
+                traveler=chosen_rand,
+                trigger_reason="pure_chance_1_in_1000",
+                difficulty=difficulty,
+                world_setting=world_setting,
+                world_title=world_title,
+                user_prompt=user_prompt,
+                all_multiverse_npcs=mv_rows,
+                rng=r,
+            )
+
+        # 7. Occasional Diegetic Seek-Hint Rumor (when asking for rumors/gossip/lore in taverns/markets/archives)
+        if eligible_general and re.search(
+            r"\b(?:rumou?rs?|gossip|legends?|strange\s+strangers?|whisper|folklore|tall\s+tales?|tavern|bartender|barkeep)\b",
+            user_prompt or "",
+            re.IGNORECASE,
+        ) and r.random() < 0.18:
+            hint_mv = r.choice(eligible_general)
+            hint_str = str(hint_mv.get("seek_hint") or "").strip()
+            if hint_str:
+                return {
+                    "mode": "rumor_hint",
+                    "traveler": hint_mv,
+                    "prompt_directive": (
+                        "=== SUBTLE CROSS-WORLD RUMOR / SEEK HINT (DO NOT SPAWN TRAVELER YET!) ===\n"
+                        "Weave a brief, natural piece of local rumor, graffiti, or overheard tavern gossip into the scene "
+                        f"hinting at how a strange wanderer might be found: \"{hint_str}\" "
+                        "(Do NOT have the traveler appear on this turn—only plant the hint!)."
+                    ),
+                }
+
+        return None
+
+    def reconcile_multiverse_traveler_turn_outcomes(
+        self,
+        player_input: str,
+        raw_narrative: str,
+        active_encounter_ctx: Optional[Dict[str, Any]] = None,
+        campaign_id: Optional[int] = None,
+    ) -> List[str]:
+        """
+        Post-turn deterministic bookkeeping for interdimensional travelers:
+          - Records distinct-world sightings (`sightings_count`, `distinct_worlds_seen_json`) for `confused_bum` (>5 worlds familiarity) & all travelers,
+          - Detects traveler deaths/slayings on-screen to increment `multiverse_traveler_kills` (escalating Wild Hunt odds),
+          - Applies Diogenes barrel-splash `surface_contaminants`,
+          - Applies Succubus/Incubus temptation completion (`energy` drain + steals 1 sentimentally valuable item),
+          - Tracks Disguised Genie wish grants (`wishes_granted_count >= 1`, enabling Sly Devil impersonation of the Genie!),
+          - Tracks Sly Devil wish grants & queues difficulty-scaled downsides (`latent_sly_devil_wish_downsides_json`, hidden or immediate).
+        """
+        alerts: List[str] = []
+        cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        camp = self.get_active_campaign_meta(cid) or {}
+        difficulty = normalize_difficulty_level(camp.get("difficulty", "Standard"))
+        world_id_tag = str(camp.get("title") or f"campaign_{cid}").strip()
+        combined_text = f"{player_input or ''}\n{raw_narrative or ''}"
+        combined_low = combined_text.lower()
+
+        mv_rows = self.get_multiverse_npcs()
+        if not mv_rows:
+            return alerts
+
+        active_mv = (active_encounter_ctx or {}).get("traveler") if isinstance(active_encounter_ctx, dict) else None
+        if isinstance(active_mv, dict) and (active_encounter_ctx or {}).get("mode") == "rumor_hint":
+            active_mv = None
+
+        for mv in mv_rows:
+            mv_name = str(mv.get("name") or "").strip()
+            if not mv_name:
+                continue
+            arch_key = str(mv.get("archetype_key") or "")
+            meta = parse_traveler_metadata_json(mv.get("metadata_json"))
+            impersonated_nm = str(meta.get("impersonating_genie_name") or "").strip()
+
+            was_active_target = bool(isinstance(active_mv, dict) and str(active_mv.get("name") or "") == mv_name)
+            mentioned_on_screen = (mv_name.lower() in combined_low) or (
+                impersonated_nm and was_active_target and impersonated_nm.lower() in combined_low
+            )
+            if not (was_active_target or mentioned_on_screen):
+                continue
+
+            # 1. Update sightings & distinct worlds seen
+            try:
+                worlds_seen = json.loads(mv.get("distinct_worlds_seen_json") or "[]")
+                if not isinstance(worlds_seen, list):
+                    worlds_seen = []
+            except Exception:
+                worlds_seen = []
+            if world_id_tag and world_id_tag not in worlds_seen:
+                worlds_seen.append(world_id_tag)
+            new_sightings = _safe_int(mv.get("sightings_count"), 0) + 1
+
+            # 2. Check if the player killed this interdimensional traveler (including Wild Hunt!)
+            if detect_traveler_slain_in_turn(mv_name, player_input, raw_narrative):
+                prev_kills = _safe_int(self.load_settings().get("multiverse_traveler_kills", "0"), 0)
+                new_kills = prev_kills + 1
+                self.update_setting("multiverse_traveler_kills", str(new_kills))
+                alerts.append(
+                    f"[MULTIVERSE OMEN]: Interdimensional entity '{mv_name}' was slain! "
+                    f"(Cross-world traveler kills={new_kills}; the Wild Hunt's attention sharpens on Brutal/Hardcore.)"
+                )
+
+            # 3. Archetype-specific deterministic effects
+            if arch_key == "diogenes_cynic" and was_active_target:
+                barrel_info = (active_encounter_ctx or {}).get("diogenes_barrel_info")
+                if isinstance(barrel_info, dict):
+                    splashed = self.apply_diogenes_barrel_splash_contaminants(barrel_info, campaign_id=cid)
+                    if splashed:
+                        alerts.append(
+                            f"[BARREL EMERGENCE]: {mv_name} burst from a ruined cask soaked in {splashed}, "
+                            f"{'billowing clouds of dust' if barrel_info.get('content_category') == 'powder' else 'splashing everything nearby'}!"
+                        )
+                # If Diogenes climbed into a barrel to leave, remove him from local `people`
+                if re.search(r"\b(?:climbs?|crawls?|dives?|ducks?|steps?|vanishes?|disappears?)\b[^.]{0,60}\b(?:barrel|cask|drum|keg)\b", raw_narrative or "", re.IGNORECASE):
+                    conn_d = self._get_connection(use_db=True)
+                    try:
+                        with conn_d.cursor() as cur_d:
+                            cur_d.execute("DELETE FROM people WHERE campaign_id = %s AND LOWER(name) = LOWER(%s);", (cid, mv_name))
+                        conn_d.commit()
+                        self._bump_state_mutation_seq()
+                    finally:
+                        conn_d.close()
+
+            elif arch_key == "succubus_incubus":
+                if detect_succubus_temptation_success(player_input, raw_narrative):
+                    bn = self.get_bio_needs(cid)
+                    drained_energy = max(5, _safe_int(bn.get("energy"), 80) - 55)
+                    boosted_sleep_debt = min(100, _safe_int(bn.get("sleep_debt"), 10) + 35)
+                    self.update_bio_needs(
+                        BioNeedsUpdate(energy=drained_energy, sleep_debt=boosted_sleep_debt),
+                        campaign_id=cid,
+                        force_manual_override=True,
+                    )
+                    stolen_item = self.steal_sentimentally_valuable_item_for_succubus(mv_name, campaign_id=cid)
+                    item_clause = f" and slipped away with your sentimentally cherished '{stolen_item}'" if stolen_item else ""
+                    alerts.append(
+                        f"[TEMPTATION DRAIN]: '{mv_name}' consummated their temptation—draining your energy to {drained_energy}/100{item_clause}!"
+                    )
+
+            elif arch_key == "disguised_genie":
+                if re.search(r"\b(?:true\s+nature|genie|djinn|grant\s+one\s+wish|precious\s+trade|revealed)\b", raw_narrative or "", re.IGNORECASE):
+                    meta["revealed_to_player"] = True
+                if detect_wish_granted_in_turn(player_input, raw_narrative) and not was_impersonated_by_devil(active_encounter_ctx):
+                    meta["revealed_to_player"] = True
+                    meta["wishes_granted_count"] = _safe_int(meta.get("wishes_granted_count"), 0) + 1
+                    meta["needs_revaluation"] = True
+                    alerts.append(
+                        f"[GENIE WISH FULFILLED]: '{mv_name}' honored the costly trade and granted 1 wish free of intentional unexpected side effects."
+                    )
+
+            elif arch_key == "sly_devil":
+                if detect_wish_granted_in_turn(player_input, raw_narrative):
+                    downside_cnt = compute_sly_devil_wish_downside_count(difficulty)
+                    concealed = bool(meta.get("downsides_concealed_initially", True) or meta.get("impersonating_genie_name"))
+                    meta["wishes_granted_count"] = _safe_int(meta.get("wishes_granted_count"), 0) + 1
+                    latent_raw = self.get_world_state_value("latent_sly_devil_wish_downsides_json", "[]", campaign_id=cid)
+                    try:
+                        latent_list = json.loads(latent_raw) if latent_raw else []
+                    except Exception:
+                        latent_list = []
+                    latent_list.append({
+                        "devil_name": mv_name,
+                        "impersonated_genie": meta.get("impersonating_genie_name") or "",
+                        "difficulty": difficulty,
+                        "required_downsides_count": downside_cnt,
+                        "concealed_initially": concealed,
+                        "wish_context": _clip(player_input or "", 240),
+                    })
+                    self.set_world_state_value(
+                        "latent_sly_devil_wish_downsides_json",
+                        json.dumps(latent_list, ensure_ascii=False),
+                        campaign_id=cid,
+                    )
+
+            # Persist updated sightings, distinct worlds, and metadata
+            conn_u = self._get_connection(use_db=True)
+            try:
+                with conn_u.cursor() as cur_u:
+                    cur_u.execute(
+                        """
+                        UPDATE multiverse_npcs
+                        SET sightings_count = %s,
+                            distinct_worlds_seen_json = %s,
+                            metadata_json = %s
+                        WHERE name = %s;
+                        """,
+                        (
+                            new_sightings,
+                            json.dumps(worlds_seen, ensure_ascii=False),
+                            json.dumps(meta, ensure_ascii=False, default=str),
+                            mv_name,
+                        ),
+                    )
+                conn_u.commit()
+                self._bump_state_mutation_seq()
+            finally:
+                conn_u.close()
+
+        return alerts
 
     # -----------------------------------------------------------------
     # TURN HISTORY, SETTINGS, SNAPSHOTS, DIFF & UPSERTS
@@ -37056,12 +43545,65 @@ class CampaignDatabase:
                 "location_write_locked": True,
             }
         if is_placeholder_location(location_name):
-            return {}
-        camp = self.get_active_campaign_meta()
-        pc_name = (camp["character_name"] if camp else "").strip() or "Mortimer Kramer"
+            if location_name and is_corrupted_or_non_spatial_location(location_name) and not ICU_CANONICAL_SYNONYM_REGEX.search(str(location_name)):
+                record_position_debug_log(
+                    function_name="CampaignDatabase.set_protagonist_location_authoritative",
+                    operation_type="BLOCKED_NON_SPATIAL_PROSE_FRAGMENT",
+                    entity_name="Protagonist",
+                    entity_type="Protagonist",
+                    from_location=prev_db_loc,
+                    to_location=prev_db_loc,
+                    reason=f"Rejected non-spatial prose fragment '{location_name}' in set_protagonist_location_authoritative",
+                    caller=caller,
+                    campaign_id=cid,
+                    position_changed=False,
+                    metadata={"rejected_fragment": location_name},
+                )
+                if is_corrupted_or_non_spatial_location(prev_db_loc):
+                    ws_heal = self.get_world_state_map(cid)
+                    locs_heal = self.get_locations(cid)
+                    turns_heal = self.get_recent_turns(limit=6, campaign_id=cid)
+                    dyn_fb = resolve_prior_valid_spatial_anchor(
+                        world_state=ws_heal,
+                        recent_turns=turns_heal,
+                        known_locations=locs_heal,
+                        raw_corrupted=prev_db_loc,
+                        default_fallback="Starting Area",
+                    )
+                    location_name = heal_corrupted_spatial_location(
+                        prev_db_loc,
+                        fallback_location=dyn_fb,
+                        world_state=ws_heal,
+                        recent_turns=turns_heal,
+                        known_locations=locs_heal,
+                    )
+                else:
+                    return {}
+            else:
+                return {}
+        camp = self.get_active_campaign_meta(cid)
+        pc_name = (camp["character_name"] if camp else "").strip() or self.get_protagonist_name(cid) or "Protagonist"
         pc_name_low = pc_name.lower()
         pc_first_low = pc_name_low.split()[0] if pc_name_low.split() else ""
         raw_loc = scrub_stale_timestamps_from_text(location_name.strip())
+        if is_corrupted_or_non_spatial_location(raw_loc):
+            ws_heal_r = self.get_world_state_map(cid)
+            locs_heal_r = self.get_locations(cid)
+            turns_heal_r = self.get_recent_turns(limit=6, campaign_id=cid)
+            dyn_fb_r = resolve_prior_valid_spatial_anchor(
+                world_state=ws_heal_r,
+                recent_turns=turns_heal_r,
+                known_locations=locs_heal_r,
+                raw_corrupted=raw_loc,
+                default_fallback="Starting Area",
+            )
+            raw_loc = heal_corrupted_spatial_location(
+                raw_loc,
+                fallback_location=dyn_fb_r,
+                world_state=ws_heal_r,
+                recent_turns=turns_heal_r,
+                known_locations=locs_heal_r,
+            )
         stripped_loc = strip_advancing_transit_suffix(raw_loc)
         canonical_loc = normalize_canonical_station_location_name(stripped_loc)
         if canonical_loc and not is_stale_transit_corridor_location(canonical_loc):
@@ -37074,26 +43616,10 @@ class CampaignDatabase:
         loc_slug = re.sub(r"[^a-z0-9]+", "_", clean_loc.lower()).strip("_") or "active_location"
         turn_no = max(1, self.get_current_turn_number(cid))
         loc_id_num = resolve_deterministic_location_id(0, clean_loc)
-        if "transit hub" in clean_loc.lower() or "teleporter aperture" in clean_loc.lower():
-            sem_name = "Transit Hub - Arboretum"
-            base_st = "VERDANT_ARBORETUM"
-        elif "vespera's sanctuary" in clean_loc.lower() or "vesperas sanctuary" in clean_loc.lower():
-            sem_name = "Vespera's Sanctuary - Symbiotic Haven"
-            base_st = "VESPERAS_SANCTUARY_HARMONY"
-        elif clean_loc.lower() in ("the core", "core"):
-            sem_name = "The Core - Verdant Symbiotic Nexus"
-            base_st = "THE_CORE_VERDANT_HARMONY"
-        elif "industrial sector" in clean_loc.lower():
-            sem_name = "Industrial Sector - Symbiotic Botanical Conduit"
-            base_st = "INDUSTRIAL_SECTOR_HARMONIZED"
-        elif "quarter" in clean_loc.lower():
-            sem_name = "Mortimer's Quarters - Personal Sanctuary"
-            base_st = "MORTIMERS_QUARTERS_SANCTUARY"
-        elif "concourse" in clean_loc.lower():
-            sem_name = "Central Concourse - Station Promenade"
-            base_st = "CENTRAL_CONCOURSE_PROMENADE"
+        sem_name = clean_loc
+        if "quarter" in clean_loc.lower():
+            base_st = "QUARTERS_SANCTUARY"
         else:
-            sem_name = clean_loc
             base_st = "OCCUPIED_BY_PROTAGONIST"
         ns_state = format_namespaced_location_state(loc_id_num, clean_loc, base_st)
         purged_oa_count = 0
@@ -37144,7 +43670,6 @@ class CampaignDatabase:
                             "UPDATE people SET location = %s, anchor_location = %s "
                             "WHERE campaign_id = %s AND ("
                             "LOWER(name) = %s OR LOWER(name) = %s OR LOWER(name) LIKE %s "
-                            "OR character_uid = '10203542_205000__mortimer__80a04cc3f73d' "
                             "OR LOWER(character_uid) LIKE %s "
                             "OR LOWER(role) LIKE '%%protagonist%%' OR LOWER(role) LIKE '%%player character%%'"
                             ");",
@@ -37155,7 +43680,6 @@ class CampaignDatabase:
                             "UPDATE people SET location = %s, anchor_location = %s "
                             "WHERE campaign_id = %s AND ("
                             "LOWER(name) = %s "
-                            "OR character_uid = '10203542_205000__mortimer__80a04cc3f73d' "
                             "OR LOWER(role) LIKE '%%protagonist%%' OR LOWER(role) LIKE '%%player character%%'"
                             ");",
                             (clean_loc, clean_loc, cid, pc_name_low),
@@ -37164,28 +43688,38 @@ class CampaignDatabase:
                     cur.execute(
                         "UPDATE people SET location = %s, anchor_location = %s "
                         "WHERE campaign_id = %s AND ("
-                        "character_uid = '10203542_205000__mortimer__80a04cc3f73d' "
-                        "OR LOWER(role) LIKE '%%protagonist%%' OR LOWER(role) LIKE '%%player character%%'"
+                        "LOWER(role) LIKE '%%protagonist%%' OR LOWER(role) LIKE '%%player character%%'"
                         ");",
                         (clean_loc, clean_loc, cid),
                     )
 
                 if sync_companions and is_stationary_dest:
                     cur.execute(
-                        "UPDATE people SET location = %s, anchor_location = %s "
-                        "WHERE campaign_id = %s AND (LOWER(name) LIKE '%%elena%%' OR LOWER(relationship) LIKE '%%companion%%');",
-                        (clean_loc, clean_loc, cid),
+                        "SELECT person_id, name FROM people "
+                        "WHERE campaign_id = %s AND LOWER(name) != %s AND ("
+                        "LOWER(role) LIKE '%%companion%%' OR LOWER(role) LIKE '%%party%%' OR LOWER(role) LIKE '%%escort%%' "
+                        "OR LOWER(disposition) LIKE '%%companion%%' OR LOWER(disposition) LIKE '%%party%%' OR LOWER(disposition) LIKE '%%escort%%'"
+                        ");",
+                        (cid, pc_name_low),
                     )
-                    synced_companions.append("Elena")
+                    comp_rows = list(cur.fetchall() or [])
+                    if comp_rows:
+                        comp_ids = [int(r["person_id"]) for r in comp_rows]
+                        placeholders_c = ", ".join(["%s"] * len(comp_ids))
+                        cur.execute(
+                            f"UPDATE people SET location = %s, anchor_location = %s WHERE person_id IN ({placeholders_c});",
+                            tuple([clean_loc, clean_loc] + comp_ids),
+                        )
+                        synced_companions.extend([str(r.get("name") or "").strip() for r in comp_rows if str(r.get("name") or "").strip()])
 
                 if is_stationary_dest:
                     cur.execute(
                         "UPDATE people SET location = %s, anchor_location = %s "
                         "WHERE campaign_id = %s AND ("
                         "location LIKE '%%(Advancing)%%' OR location LIKE '%%(In Transit)%%' "
-                        "OR location LIKE '%%Corridors towards Rival%%' OR location LIKE '%%Service Access Corridor%%' "
-                        "OR anchor_location LIKE '%%(Advancing)%%' OR anchor_location LIKE '%%Corridors towards Rival%%' "
-                        "OR anchor_location LIKE '%%Service Access Corridor%%'"
+                        "OR LOWER(location) LIKE 'transit to %%' OR LOWER(location) LIKE 'transit from %%' "
+                        "OR anchor_location LIKE '%%(Advancing)%%' OR anchor_location LIKE '%%(In Transit)%%' "
+                        "OR LOWER(anchor_location) LIKE 'transit to %%' OR LOWER(anchor_location) LIKE 'transit from %%'"
                         ");",
                         (clean_loc, clean_loc, cid),
                     )
@@ -37193,24 +43727,23 @@ class CampaignDatabase:
                         "UPDATE items SET holder_or_location = %s "
                         "WHERE campaign_id = %s AND ("
                         "container_scope = 'Carried_On_Person' "
-                        "OR holder_or_location LIKE '%%Corridors towards Rival%%' "
-                        "OR holder_or_location LIKE '%%Service Access Corridor%%' "
                         "OR holder_or_location LIKE '%%(Advancing)%%' "
-                        "OR holder_or_location LIKE '%%(In Transit)%%'"
+                        "OR holder_or_location LIKE '%%(In Transit)%%' "
+                        "OR LOWER(holder_or_location) LIKE 'transit to %%' "
+                        "OR LOWER(holder_or_location) LIKE 'transit from %%'"
                         ");",
                         (clean_loc, cid),
                     )
                     cur.execute(
                         "UPDATE equipment_devices SET holder_or_location = %s "
                         "WHERE campaign_id = %s AND ("
-                        "holder_or_location LIKE '%%Corridors towards Rival%%' "
-                        "OR holder_or_location LIKE '%%Service Access Corridor%%' "
-                        "OR holder_or_location LIKE '%%(Advancing)%%' "
-                        "OR holder_or_location LIKE '%%(In Transit)%%'"
+                        "holder_or_location LIKE '%%(Advancing)%%' "
+                        "OR holder_or_location LIKE '%%(In Transit)%%' "
+                        "OR LOWER(holder_or_location) LIKE 'transit to %%' "
+                        "OR LOWER(holder_or_location) LIKE 'transit from %%'"
                         ");",
                         (clean_loc, cid),
                     )
-                    # Session #36 Multi-Sector Equipment Consolidation & Navigational Stability Alert Resolution
                     if consolidate_fragmented_equipment:
                         try:
                             cur.execute(
@@ -37218,15 +43751,10 @@ class CampaignDatabase:
                                 UPDATE equipment_devices
                                 SET holder_or_location = %s
                                 WHERE campaign_id = %s
-                                  AND LOWER(device_name) NOT LIKE '%%thermal sensor%%'
                                   AND (
-                                      LOWER(device_name) IN ('emergency beacon', 'room speakers', 'tactical flashlight')
-                                      OR LOWER(holder_or_location) LIKE '%%industrial sector%%'
-                                      OR LOWER(holder_or_location) LIKE '%%mortimer''s private quarter%%'
-                                      OR LOWER(holder_or_location) LIKE '%%mortimers private quarter%%'
-                                      OR LOWER(holder_or_location) LIKE '%%mortimer''s quarter%%'
-                                      OR LOWER(holder_or_location) LIKE '%%velvet workbench%%'
-                                      OR LOWER(holder_or_location) IN ('the core', 'core')
+                                      holder_or_location LIKE '%%(Advancing)%%'
+                                      OR holder_or_location LIKE '%%(In Transit)%%'
+                                      OR LOWER(holder_or_location) IN ('carried', 'on person', 'player_inventory', 'equipped')
                                   );
                                 """,
                                 (pc_name, cid),
@@ -37238,17 +43766,16 @@ class CampaignDatabase:
                                 SET status = 'Completed'
                                 WHERE campaign_id = %s
                                   AND (
-                                      LOWER(task_name) LIKE '%%navigational stability%%'
-                                      OR LOWER(details) LIKE '%%navigational stability%%'
-                                      OR LOWER(details) LIKE '%%location drift%%'
-                                      OR LOWER(details) LIKE '%%spatial fragmentation%%'
+                                      LOWER(task_title) LIKE '%%navigational stability%%'
+                                      OR LOWER(description) LIKE '%%navigational stability%%'
+                                      OR LOWER(description) LIKE '%%location drift%%'
+                                      OR LOWER(description) LIKE '%%spatial fragmentation%%'
                                   );
                                 """,
                                 (cid,),
                             )
                         except Exception:
                             pass
-                    # Session #35 Atomic Transition Finalization: Purge any active transit records in `ongoing_actions`
                     try:
                         cur.execute(
                             """
@@ -37272,57 +43799,27 @@ class CampaignDatabase:
                     "WHERE campaign_id = %s AND ("
                     "LOWER(status) LIKE '%%occupied by protagonist%%' "
                     "OR name LIKE '%%(Advancing)%%' "
-                    "OR name LIKE '%%Corridors towards Rival%%' "
-                    "OR name LIKE '%%Service Access Corridor%%' "
-                    "OR LOWER(name) LIKE '%%private quarter%%' "
-                    "OR LOWER(name) IN ('the core', 'core')"
+                    "OR name LIKE '%%(In Transit)%%'"
                     ") AND LOWER(name) != LOWER(%s);",
                     (cid, clean_loc),
                 )
-                if "quarter" not in clean_loc.lower():
-                    cur.execute(
-                        "UPDATE locations SET status = 'Accessible Sanctuary' "
-                        "WHERE campaign_id = %s AND (LOWER(name) LIKE '%%mortimer''s quarter%%' OR LOWER(name) LIKE '%%mortimers quarter%%') "
-                        "AND LOWER(status) LIKE '%%occupied by protagonist%%';",
-                        (cid,),
-                    )
-                if "vespera's sanctuary" in clean_loc.lower() or "vesperas sanctuary" in clean_loc.lower():
-                    loc_default_desc = VESPERAS_SANCTUARY_CANONICAL_DESCRIPTION
-                elif clean_loc.lower() in ("the core", "core"):
-                    loc_default_desc = THE_CORE_CANONICAL_DESCRIPTION
-                elif "industrial sector" in clean_loc.lower():
-                    loc_default_desc = INDUSTRIAL_SECTOR_CANONICAL_DESCRIPTION
-                elif "mortimer's quarter" in clean_loc.lower() or "mortimers quarter" in clean_loc.lower() or "personal quarter" in clean_loc.lower():
-                    loc_default_desc = MORTIMERS_QUARTERS_CANONICAL_DESCRIPTION
-                elif "concourse" in clean_loc.lower():
-                    loc_default_desc = CENTRAL_CONCOURSE_CANONICAL_DESCRIPTION
-                else:
-                    loc_default_desc = "Visited sub-location / room"
+                loc_default_desc = "Visited sub-location / room"
                 cur.execute("""
                     INSERT INTO locations (campaign_id, name, region, status, description, is_locked)
                     VALUES (%s, %s, 'Active Area', 'Occupied by Protagonist', %s, 0)
                     ON DUPLICATE KEY UPDATE
                         campaign_id = VALUES(campaign_id),
-                        description = IF(
-                            LOWER(name) LIKE '%%quarter%%'
-                            OR LOWER(name) LIKE '%%concourse%%'
-                            OR LOWER(name) LIKE '%%vespera%%'
-                            OR LOWER(name) LIKE '%%industrial sector%%'
-                            OR LOWER(name) IN ('the core', 'core'),
-                            VALUES(description),
-                            description
-                        ),
+                        description = COALESCE(NULLIF(description, ''), VALUES(description)),
                         status = IF(
                             LOWER(status) LIKE '%%breached%%'
                             OR LOWER(status) LIKE '%%verdant%%'
-                            OR LOWER(status) LIKE '%%arboretum%%'
-                            OR LOWER(status) LIKE '%%loc102_%%',
+                            OR LOWER(status) LIKE '%%arboretum%%',
                             status,
                             'Occupied by Protagonist'
                         );
                 """, (cid, clean_loc, loc_default_desc))
 
-                # Session #32, #34, #35 & #36: Atomic Anchor Re-Mapping in `spatial_anchor_map`
+                # Atomic Anchor Re-Mapping in `spatial_anchor_map`
                 try:
                     cur.execute(
                         "UPDATE spatial_anchor_map SET is_active_protagonist_anchor = 0 "
@@ -37348,59 +43845,6 @@ class CampaignDatabase:
                     )
                 except Exception:
                     pass
-
-                # Session #34, #35 & #36: Scrub stale 'The Rival's Vault' / 'Rival's Sphere' / 'Mortimer's Private Quarters' / 'The Core' tags from `synapse_anchors.coordinate_ledger`
-                if is_stationary_dest and "rival's vault" not in clean_loc.lower():
-                    try:
-                        cur.execute(
-                            """
-                            UPDATE synapse_anchors
-                            SET coordinate_ledger = REPLACE(
-                                REPLACE(
-                                    REPLACE(
-                                        REPLACE(
-                                            REPLACE(coordinate_ledger, 'The Rival''s Vault', %s),
-                                            'Rival''s Vault', %s
-                                        ),
-                                        'Rival''s Sphere', %s
-                                    ),
-                                    'Mortimer''s Private Quarters', %s
-                                ),
-                                'The Core', %s
-                            )
-                            WHERE campaign_id = %s
-                              AND (
-                                  LOWER(coordinate_ledger) LIKE '%%rival''s vault%%'
-                                  OR LOWER(coordinate_ledger) LIKE '%%rivals vault%%'
-                                  OR LOWER(coordinate_ledger) LIKE '%%rival''s sphere%%'
-                                  OR LOWER(coordinate_ledger) LIKE '%%private quarter%%'
-                                  OR LOWER(coordinate_ledger) LIKE '%%the core%%'
-                              );
-                            """,
-                            (clean_loc, clean_loc, clean_loc, clean_loc, clean_loc, cid),
-                        )
-                        if update_turn_history and "quarter" not in clean_loc.lower():
-                            cur.execute(
-                                """
-                                UPDATE turn_history
-                                SET narrative_output = REPLACE(
-                                    REPLACE(
-                                        REPLACE(narrative_output, 'loc=Mortimer''s Private Quarters', %s),
-                                        'loc=The Rival''s Vault', %s
-                                    ),
-                                    'loc=The Core', %s
-                                )
-                                WHERE campaign_id = %s
-                                  AND (
-                                      LOWER(narrative_output) LIKE '%%loc=mortimer''s private quarters%%'
-                                      OR LOWER(narrative_output) LIKE '%%loc=the rival''s vault%%'
-                                      OR LOWER(narrative_output) LIKE '%%loc=the core%%'
-                                  );
-                                """,
-                                (f"loc={clean_loc}", f"loc={clean_loc}", f"loc={clean_loc}", cid),
-                            )
-                    except Exception:
-                        pass
 
                 # Synchronize Unified Spatial Registry (SSoT)
                 try:
@@ -37491,12 +43935,25 @@ class CampaignDatabase:
         creates the NPC row at `location_name` if they spoke/appeared on-screen before state_sync inserted them).
         """
         if not npc_name or is_placeholder_location(location_name):
-            return 0
+            if npc_name and location_name and ICU_CANONICAL_SYNONYM_REGEX.search(str(location_name)):
+                location_name = "Intensive Care Unit"
+            else:
+                return 0
         cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
-        clean_loc = _clip(scrub_stale_timestamps_from_text(location_name.strip()), 128)
+        raw_npc_loc = scrub_stale_timestamps_from_text(location_name.strip())
+        if is_corrupted_or_non_spatial_location(raw_npc_loc):
+            cur_pc_anchor = self.get_current_location(cid, log_read=False)
+            valid_fb = cur_pc_anchor if (cur_pc_anchor and not is_corrupted_or_non_spatial_location(cur_pc_anchor)) else "Starting Area"
+            raw_npc_loc = heal_corrupted_spatial_location(raw_npc_loc, fallback_location=valid_fb)
+        canon_npc_loc = normalize_canonical_station_location_name(strip_advancing_transit_suffix(raw_npc_loc))
+        clean_loc = _clip(canon_npc_loc or raw_npc_loc, 128)
         stripped_nm, paren_act = strip_parenthetical_activity(npc_name.strip())
         q_exact = stripped_nm or npc_name.strip()
-        if not q_exact or q_exact.lower() in ("narrator", "subconscious", "the narrator (subconscious)", "none", "alone"):
+        if (
+            not q_exact
+            or q_exact.lower() in ("narrator", "subconscious", "the narrator (subconscious)", "none", "alone", "distracted)", "stabilized)", "advancing)", "recovering)", "healthy)")
+            or (q_exact.endswith(")") and "(" not in q_exact)
+        ):
             return 0
         eff_act = _clip((activity_override or paren_act or "").strip(), 255)
         resolved_uid = ""
@@ -37510,7 +43967,33 @@ class CampaignDatabase:
             pass
         conn = self._get_connection(use_db=True)
         try:
+            prev_npc_loc = ""
+            was_inserted_new = False
             with conn.cursor() as cur:
+                try:
+                    prev_r = None
+                    if resolved_uid:
+                        cur.execute(
+                            "SELECT location FROM people WHERE campaign_id = %s AND character_uid = %s LIMIT 1;",
+                            (cid, resolved_uid),
+                        )
+                        prev_r = cur.fetchone()
+                    if not prev_r and resolved_can:
+                        cur.execute(
+                            "SELECT location FROM people WHERE campaign_id = %s AND LOWER(name) = LOWER(%s) LIMIT 1;",
+                            (cid, resolved_can),
+                        )
+                        prev_r = cur.fetchone()
+                    if not prev_r and len(q_exact) >= 3:
+                        cur.execute(
+                            "SELECT location FROM people WHERE campaign_id = %s AND LOWER(name) LIKE LOWER(%s) LIMIT 1;",
+                            (cid, f"{q_exact.split()[0]}%"),
+                        )
+                        prev_r = cur.fetchone()
+                    if prev_r and prev_r.get("location"):
+                        prev_npc_loc = str(prev_r.get("location") or "").strip()
+                except Exception:
+                    prev_npc_loc = ""
                 affected = 0
                 if resolved_uid:
                     if eff_act:
@@ -37587,19 +44070,24 @@ class CampaignDatabase:
                         (cid, _clip(resolved_can, 128), new_uid, _clip(resolved_can, 128)),
                     )
                     affected = 1
+                    was_inserted_new = True
             conn.commit()
-            if affected > 0:
+            npc_pos_changed = bool(
+                was_inserted_new
+                or (prev_npc_loc and prev_npc_loc.strip().lower() != clean_loc.strip().lower())
+            )
+            if affected > 0 and (npc_pos_changed or is_debug_logging_enabled()):
                 record_position_debug_log(
                     function_name="CampaignDatabase.set_npc_location_authoritative",
-                    operation_type="NPC_LOCATION_COMMIT",
+                    operation_type="NPC_LOCATION_COMMIT" if npc_pos_changed else "TRACK_POSITION",
                     entity_name=resolved_can,
                     entity_type="NPC",
-                    from_location="",
+                    from_location=prev_npc_loc,
                     to_location=clean_loc,
                     reason=f"Updated NPC '{resolved_can}' location to '{clean_loc}' (activity='{eff_act}')",
                     caller="CampaignDatabase.set_npc_location_authoritative",
                     campaign_id=cid,
-                    position_changed=True,
+                    position_changed=npc_pos_changed,
                     metadata={"character_uid": resolved_uid, "activity": eff_act, "affected": affected},
                 )
             return affected
@@ -37896,8 +44384,6 @@ class CampaignDatabase:
                     caller="CampaignDatabase.reconcile_movement_vector_lock_and_immediate_arrival",
                     campaign_id=cid,
                     turn_number=cur_turn_num,
-                    one_time_fix_id="session_29_campaign6_transit_hub_movement_vector_lock_override",
-                    one_time_fix_session="Session #29",
                     metadata={
                         "lock_active": bool(mv_res.get("lock_active")),
                         "immediate_arrival_committed": bool(mv_res.get("immediate_arrival_committed")),
@@ -37920,11 +44406,11 @@ class CampaignDatabase:
                             if not p_nm or (pc_nm and p_nm.lower() == pc_nm):
                                 continue
                             p_loc = str(pr.get("location") or "").strip()
-                            p_rel = str(pr.get("relationship") or "").lower()
+                            p_rel = str(pr.get("disposition") or pr.get("relationship") or "").lower()
                             p_role = str(pr.get("role") or "").lower()
                             is_party_comp = any(
-                                kw in p_rel or kw in p_role or kw in p_nm.lower()
-                                for kw in ("companion", "ally", "party", "escort", "vespera", "elena")
+                                kw in p_rel or kw in p_role
+                                for kw in ("companion", "ally", "party", "escort")
                             )
                             if is_party_comp and p_loc.lower() == prev_origin.lower():
                                 self.set_npc_location_authoritative(p_nm, auth_loc, campaign_id=cid)
@@ -37944,7 +44430,7 @@ class CampaignDatabase:
                 if k and str(v)
             ]
             if ws_kvs:
-                self.upsert_payload(CampaignStatePayload(world_state=ws_kvs), auto_snapshot=False)
+                self.upsert_payload(CampaignStatePayload(world_state=ws_kvs), auto_snapshot=False, campaign_id=cid)
         return mv_res
 
     def reconcile_environmental_epoch_transition_and_state_lock(
@@ -38020,7 +44506,7 @@ class CampaignDatabase:
             record_position_debug_log(
                 function_name="CampaignDatabase.reconcile_environmental_epoch_transition_and_state_lock",
                 operation_type="CHANGE_POSITION" if (cur_loc or "").strip().lower() != auth_pc_loc.lower() else "TRACK_POSITION",
-                entity_name=self.get_protagonist_name(cid) or "Mortimer Kramer",
+                entity_name=self.get_protagonist_name(cid) or "Protagonist",
                 entity_type="Protagonist",
                 from_location=cur_loc,
                 to_location=auth_pc_loc,
@@ -38053,7 +44539,7 @@ class CampaignDatabase:
                 if k and str(v)
             ]
             if ws_kvs:
-                self.upsert_payload(CampaignStatePayload(world_state=ws_kvs), auto_snapshot=False)
+                self.upsert_payload(CampaignStatePayload(world_state=ws_kvs), auto_snapshot=False, campaign_id=cid)
 
         # 2. Update `locations` rows for Transit Hub -> status = 'VERDANT_ARBORETUM', decouple 'The Rival's Vault'
         #    -> status = 'LOC505_STATIC_SYMBIOTIC_VAULT' (static symbiotic flora & motionless glass shards),
@@ -38088,7 +44574,8 @@ class CampaignDatabase:
         conn = self._get_connection(use_db=True)
         try:
             with conn.cursor() as cur:
-                # Relocate any protagonist/companion rows stuck in 'The Rival's Vault' or 'Rival's Sphere' (or stale rooms when auth_pc_loc differs) to `auth_pc_loc`
+                # Relocate any protagonist/companion/entity rows stuck in 'A state of wakefulness', 'A sequence of rapid-fire assessments',
+                # 'The Rival's Vault', or 'Rival's Sphere' (or stale rooms when auth_pc_loc differs) to `auth_pc_loc`
                 cur.execute(
                     """
                     UPDATE people
@@ -38096,7 +44583,11 @@ class CampaignDatabase:
                         anchor_location = %s
                     WHERE campaign_id = %s
                       AND (
-                          LOWER(location) LIKE '%%rival''s vault%%'
+                          LOWER(location) LIKE '%%state of wakefulness%%'
+                          OR LOWER(location) LIKE '%%sequence of rapid-fire assessments%%'
+                          OR LOWER(anchor_location) LIKE '%%state of wakefulness%%'
+                          OR LOWER(anchor_location) LIKE '%%sequence of rapid-fire assessments%%'
+                          OR LOWER(location) LIKE '%%rival''s vault%%'
                           OR LOWER(location) LIKE '%%rivals vault%%'
                           OR LOWER(location) LIKE '%%rival''s sphere%%'
                           OR LOWER(location) LIKE '%%service access corridor%%'
@@ -38110,25 +44601,22 @@ class CampaignDatabase:
                     (auth_pc_loc, auth_pc_loc, cid, auth_pc_loc, auth_pc_loc),
                 )
 
-                # Session #36 Multi-Sector Equipment Consolidation & Navigational Stability Alert Resolution
+                # Equipment Consolidation & Navigational Stability Alert Resolution
+                pc_name_ep = self.get_protagonist_name(cid) or "Protagonist"
                 try:
                     cur.execute(
                         """
                         UPDATE equipment_devices
-                        SET holder_or_location = 'Mortimer Kramer'
+                        SET holder_or_location = %s
                         WHERE campaign_id = %s
                           AND LOWER(device_name) NOT LIKE '%%thermal sensor%%'
                           AND (
-                              LOWER(device_name) IN ('emergency beacon', 'room speakers', 'tactical flashlight')
-                              OR LOWER(holder_or_location) LIKE '%%industrial sector%%'
-                              OR LOWER(holder_or_location) LIKE '%%mortimer''s private quarter%%'
-                              OR LOWER(holder_or_location) LIKE '%%mortimers private quarter%%'
-                              OR LOWER(holder_or_location) LIKE '%%mortimer''s quarter%%'
-                              OR LOWER(holder_or_location) LIKE '%%velvet workbench%%'
-                              OR LOWER(holder_or_location) IN ('the core', 'core')
+                              holder_or_location LIKE '%%(Advancing)%%'
+                              OR holder_or_location LIKE '%%(In Transit)%%'
+                              OR LOWER(holder_or_location) IN ('carried', 'on person', 'player_inventory', 'equipped')
                           );
                         """,
-                        (cid,),
+                        (pc_name_ep, cid),
                     )
                     cur.execute(
                         """
@@ -38136,10 +44624,10 @@ class CampaignDatabase:
                         SET status = 'Completed'
                         WHERE campaign_id = %s
                           AND (
-                              LOWER(task_name) LIKE '%%navigational stability%%'
-                              OR LOWER(details) LIKE '%%navigational stability%%'
-                              OR LOWER(details) LIKE '%%location drift%%'
-                              OR LOWER(details) LIKE '%%spatial fragmentation%%'
+                              LOWER(task_title) LIKE '%%navigational stability%%'
+                              OR LOWER(description) LIKE '%%navigational stability%%'
+                              OR LOWER(description) LIKE '%%location drift%%'
+                              OR LOWER(description) LIKE '%%spatial fragmentation%%'
                           );
                         """,
                         (cid,),
@@ -38148,7 +44636,7 @@ class CampaignDatabase:
                     pass
 
                 cur.execute(
-                    "SELECT location_id, name, status FROM locations WHERE campaign_id IN (%s, 0);",
+                    "SELECT location_id, name, status, coord_x, coord_y, coord_z FROM locations WHERE campaign_id IN (%s, 0);",
                     (cid,),
                 )
                 loc_rows = list(cur.fetchall() or [])
@@ -38159,23 +44647,53 @@ class CampaignDatabase:
                 matched_sanctuary_ids: List[int] = []
                 matched_core_ids: List[int] = []
                 matched_ind_ids: List[int] = []
+                resolved_coord_ledger: List[Dict[str, Any]] = []
                 for lr in loc_rows:
                     l_id = int(lr["location_id"])
-                    l_nm = str(lr.get("name") or "").strip().lower()
+                    l_raw_name = str(lr.get("name") or "").strip()
+                    l_nm = l_raw_name.lower()
                     l_st = str(lr.get("status") or "").strip().lower()
-                    if "transit hub" in l_nm or "teleporter aperture" in l_nm:
+                    l_has_qual = bool(extract_location_instance_qualifiers(l_raw_name))
+                    is_origin = (not l_has_qual) and ("transit hub" in l_nm or "teleporter aperture" in l_nm)
+                    cur_cx = float(lr.get("coord_x") or 0.0)
+                    cur_cy = float(lr.get("coord_y") or 0.0)
+                    cur_cz = float(lr.get("coord_z") or 0.0)
+                    eff_x, eff_y, eff_z = resolve_non_overlapping_location_coordinates(
+                        l_raw_name,
+                        cur_cx,
+                        cur_cy,
+                        cur_cz,
+                        existing_locations=resolved_coord_ledger,
+                        is_origin_hub=is_origin,
+                    )
+                    resolved_coord_ledger.append(
+                        {"location_id": l_id, "name": l_raw_name, "coord_x": eff_x, "coord_y": eff_y, "coord_z": eff_z}
+                    )
+                    if (eff_x, eff_y, eff_z) != (cur_cx, cur_cy, cur_cz):
+                        cur.execute(
+                            "UPDATE locations SET coord_x = %s, coord_y = %s, coord_z = %s WHERE location_id = %s;",
+                            (eff_x, eff_y, eff_z, l_id),
+                        )
+
+                    if is_origin:
                         matched_th_ids.append(l_id)
                         cur.execute(
                             "UPDATE locations SET status = %s, description = %s, is_locked = 0 WHERE location_id = %s;",
                             (target_th_status, verdant_th_desc, l_id),
                         )
-                    elif "rival's vault" in l_nm or "rivals vault" in l_nm:
+                    elif (not l_has_qual) and ("rival's vault" in l_nm or "rivals vault" in l_nm):
                         matched_vault_ids.append(l_id)
                         cur.execute(
                             "UPDATE locations SET status = %s, description = %s, is_locked = 0 WHERE location_id = %s;",
                             (vault_ns_status, vault_static_desc, l_id),
                         )
-                    elif "vespera's sanctuary" in l_nm or "vesperas sanctuary" in l_nm:
+                    elif l_has_qual:
+                        dyn_st = "Occupied by Protagonist" if locations_are_colocated(l_raw_name, auth_pc_loc) else "Visited / Vacated"
+                        cur.execute(
+                            "UPDATE locations SET status = %s, is_locked = 0 WHERE location_id = %s;",
+                            (dyn_st, l_id),
+                        )
+                    elif "vespera's sanctuary" in l_nm or "vesperas sanctuary" in l_nm or "velvet workbench" in l_nm:
                         matched_sanctuary_ids.append(l_id)
                         cur.execute(
                             "UPDATE locations SET status = %s, description = %s, is_locked = 0 WHERE location_id = %s;",
@@ -38205,124 +44723,23 @@ class CampaignDatabase:
                             "UPDATE locations SET status = %s, description = %s, is_locked = 0 WHERE location_id = %s;",
                             (concourse_status, concourse_desc, l_id),
                         )
-                    elif "occupied by protagonist" in l_st and l_nm != auth_pc_loc.lower():
+                    elif "occupied by protagonist" in l_st and not locations_are_colocated(l_raw_name, auth_pc_loc):
                         cur.execute(
                             "UPDATE locations SET status = 'Visited / Vacated' WHERE location_id = %s;",
                             (l_id,),
                         )
-                if not matched_th_ids:
-                    cur.execute(
-                        """
-                        INSERT INTO locations (campaign_id, name, region, status, description, is_locked)
-                        VALUES (%s, %s, %s, %s, %s, 0)
-                        ON DUPLICATE KEY UPDATE status = VALUES(status), description = VALUES(description), is_locked = 0;
-                        """,
-                        (
-                            cid,
-                            "Transit Hub - Teleporter Aperture",
-                            "Central Station Ring",
-                            target_th_status,
-                            verdant_th_desc,
-                        ),
-                    )
-                if not matched_vault_ids:
-                    cur.execute(
-                        """
-                        INSERT INTO locations (campaign_id, name, region, status, description, is_locked)
-                        VALUES (%s, %s, %s, %s, %s, 0)
-                        ON DUPLICATE KEY UPDATE status = VALUES(status), description = VALUES(description), is_locked = 0;
-                        """,
-                        (
-                            cid,
-                            "The Rival's Vault",
-                            "Rival's Sphere (Decommissioned)",
-                            vault_ns_status,
-                            vault_static_desc,
-                        ),
-                    )
-                if not matched_sanctuary_ids:
-                    cur.execute(
-                        """
-                        INSERT INTO locations (campaign_id, name, region, status, description, is_locked)
-                        VALUES (%s, %s, %s, %s, %s, 0)
-                        ON DUPLICATE KEY UPDATE status = VALUES(status), description = VALUES(description), is_locked = 0;
-                        """,
-                        (
-                            cid,
-                            "Vespera's Sanctuary",
-                            "Symbiotic Sanctuary Ring",
-                            sanctuary_status,
-                            sanctuary_desc,
-                        ),
-                    )
-                if not matched_core_ids:
-                    cur.execute(
-                        """
-                        INSERT INTO locations (campaign_id, name, region, status, description, is_locked)
-                        VALUES (%s, %s, %s, %s, %s, 0)
-                        ON DUPLICATE KEY UPDATE status = VALUES(status), description = VALUES(description), is_locked = 0;
-                        """,
-                        (
-                            cid,
-                            "The Core",
-                            "Central Symbiotic Nexus",
-                            core_status,
-                            core_desc,
-                        ),
-                    )
-                if not matched_ind_ids:
-                    cur.execute(
-                        """
-                        INSERT INTO locations (campaign_id, name, region, status, description, is_locked)
-                        VALUES (%s, %s, %s, %s, %s, 0)
-                        ON DUPLICATE KEY UPDATE status = VALUES(status), description = VALUES(description), is_locked = 0;
-                        """,
-                        (
-                            cid,
-                            "Industrial Sector",
-                            "Harmonized Botanical Ring",
-                            ind_sector_status,
-                            ind_sector_desc,
-                        ),
-                    )
-                if not matched_quarters_ids:
-                    cur.execute(
-                        """
-                        INSERT INTO locations (campaign_id, name, region, status, description, is_locked)
-                        VALUES (%s, %s, %s, %s, %s, 0)
-                        ON DUPLICATE KEY UPDATE status = VALUES(status), description = VALUES(description), is_locked = 0;
-                        """,
-                        (
-                            cid,
-                            "Mortimer's Quarters",
-                            "Residential Sanctuary Ring",
-                            quarters_status,
-                            quarters_desc,
-                        ),
-                    )
-                if not matched_concourse_ids:
-                    cur.execute(
-                        """
-                        INSERT INTO locations (campaign_id, name, region, status, description, is_locked)
-                        VALUES (%s, %s, %s, %s, %s, 0)
-                        ON DUPLICATE KEY UPDATE status = VALUES(status), description = VALUES(description), is_locked = 0;
-                        """,
-                        (
-                            cid,
-                            "Central Concourse",
-                            "Central Station Promenade",
-                            concourse_status,
-                            concourse_desc,
-                        ),
-                    )
-
-                # Upsert `spatial_anchor_map` rows decoupling physical Location IDs from semantic names
+                # Dynamic entity invariant: only update existing `spatial_anchor_map` rows that match existing locations in this campaign;
+                # never auto-insert hardcoded Campaign #6 locations, items, or NPCs into arbitrary campaigns.
+                existing_loc_names_low = {str(lr.get("name") or "").strip().lower() for lr in loc_rows}
                 cur.execute(
                     "UPDATE spatial_anchor_map SET is_active_protagonist_anchor = 0 WHERE campaign_id = %s;",
                     (cid,),
                 )
                 for am_row in anchor_map_rows:
                     if not isinstance(am_row, dict):
+                        continue
+                    phys_nm = str(am_row.get("physical_name") or "").strip()
+                    if not phys_nm or (phys_nm.lower() not in existing_loc_names_low and phys_nm.lower() != str(auth_pc_loc or "").strip().lower()):
                         continue
                     cur.execute(
                         """
@@ -38340,100 +44757,99 @@ class CampaignDatabase:
                         """,
                         (
                             cid,
-                            int(am_row.get("location_id") or 102),
-                            _clip(str(am_row.get("location_uid") or "LOC_102_TRANSIT_HUB"), 128),
-                            _clip(str(am_row.get("physical_name") or "Transit Hub - Teleporter Aperture"), 128),
-                            _clip(str(am_row.get("semantic_name") or "Transit Hub - Arboretum"), 191),
-                            _clip(str(am_row.get("namespaced_state") or "LOC102_VERDANT_ARBORETUM"), 128),
-                            _clip(str(am_row.get("base_status") or "VERDANT_ARBORETUM"), 128),
+                            int(am_row.get("location_id") or resolve_deterministic_location_id(cid, phys_nm)),
+                            _clip(str(am_row.get("location_uid") or f"LOC_{resolve_deterministic_location_id(cid, phys_nm)}"), 128),
+                            _clip(phys_nm, 128),
+                            _clip(str(am_row.get("semantic_name") or phys_nm), 191),
+                            _clip(str(am_row.get("namespaced_state") or "OCCUPIED_BY_PROTAGONIST"), 128),
+                            _clip(str(am_row.get("base_status") or "Occupied by Protagonist"), 128),
                             1 if am_row.get("is_active_protagonist_anchor") else 0,
                         ),
                     )
 
-                # Materialize 'Botanical Infusion Kit' (status = 'Failed/Withered') in `items` to eliminate Ghost Intent gap
-                if bot_item:
+                # Session #44 & #46: Purge corrupted parenthetical-fragment `people` rows (e.g. `name = 'distracted)'`),
+                # purge abstract state/prose location rows ('A state of wakefulness', 'A sequence of rapid-fire assessments'),
+                # and clear corrupted `movement_vector_lock_target` in `world_state` while preserving carried items ('Mighty Meat Strap-on').
+                try:
                     cur.execute(
                         """
-                        INSERT INTO items (
-                            campaign_id, name, category, quantity, container_scope, holder_or_location,
-                            status, description, is_quest_critical, filter_capacity, zero_qty_turns, is_archived
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 1.0, 0, 0)
-                        ON DUPLICATE KEY UPDATE
-                            category = VALUES(category),
-                            quantity = GREATEST(quantity, 1),
-                            holder_or_location = VALUES(holder_or_location),
-                            status = VALUES(status),
-                            description = VALUES(description),
-                            is_archived = 0;
+                        DELETE FROM people
+                        WHERE campaign_id = %s
+                          AND (
+                              LOWER(TRIM(name)) IN ('distracted)', 'stabilized)', 'advancing)', 'recovering)', 'healthy)', 'none', 'unknown')
+                              OR (name LIKE '%%)' AND name NOT LIKE '%%(%%')
+                          );
                         """,
-                        (
-                            cid,
-                            _clip(str(bot_item.get("name") or "Botanical Infusion Kit"), 128),
-                            _clip(str(bot_item.get("category") or "Botanical_Equipment"), 64),
-                            max(1, int(bot_item.get("quantity") or 1)),
-                            _clip(str(bot_item.get("container_scope") or "Room_Floor"), 32),
-                            _clip(str(bot_item.get("holder_or_location") or "Transit Hub - Teleporter Aperture"), 128),
-                            _clip(str(bot_item.get("status") or "Failed/Withered"), 128),
-                            str(bot_item.get("description") or ""),
-                            1,
-                        ),
-                    )
-
-                # Materialize 'Transit Hub Thermal Sensor Array' in `equipment_devices` with thermal detection limits
-                if therm_dev:
-                    cur.execute(
-                        """
-                        INSERT INTO equipment_devices (
-                            campaign_id, device_key, device_name, device_type, holder_or_location,
-                            operational_state, battery_charge, integrity, parameters_json, last_updated_turn
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON DUPLICATE KEY UPDATE
-                            device_name = VALUES(device_name),
-                            device_type = VALUES(device_type),
-                            holder_or_location = VALUES(holder_or_location),
-                            operational_state = VALUES(operational_state),
-                            parameters_json = VALUES(parameters_json),
-                            last_updated_turn = VALUES(last_updated_turn);
-                        """,
-                        (
-                            cid,
-                            _clip(str(therm_dev.get("device_key") or "transit_hub_thermal_sensor_array"), 128),
-                            _clip(str(therm_dev.get("device_name") or "Transit Hub Thermal Sensor Array"), 128),
-                            _clip(str(therm_dev.get("device_type") or "Environmental_Thermal_Sensor"), 64),
-                            _clip(str(therm_dev.get("holder_or_location") or "Transit Hub - Teleporter Aperture"), 128),
-                            _clip(str(therm_dev.get("operational_state") or "Active"), 64),
-                            float(therm_dev.get("battery_charge") or 100.0),
-                            float(therm_dev.get("integrity") or 100.0),
-                            json.dumps(therm_dev.get("parameters") or {}),
-                            cur_turn_num,
-                        ),
-                    )
-
-                # Synchronize Elena's post-extraction state, co-locate Elena with Mortimer at `auth_pc_loc`
-                # (preserving 'Central Concourse', 'Mortimer's Quarters', or 'Transit Hub - Teleporter Aperture' without rubber-banding),
-                # and lock Mortimer's current_activity to his Single Active Primary Objective
-                if elena_sync:
-                    el_act = _clip(str(elena_sync.get("current_activity") or ""), 255)
-                    el_suf = str(elena_sync.get("description_suffix") or "").strip()
-                    el_target_loc = _clip(str(elena_sync.get("location") or auth_pc_loc), 128)
-                    cur.execute(
-                        "SELECT person_id, name, location, description FROM people WHERE campaign_id = %s AND LOWER(name) LIKE '%%elena%%';",
                         (cid,),
                     )
-                    for erow in list(cur.fetchall() or []):
-                        e_id = int(erow["person_id"])
-                        e_desc = str(erow.get("description") or "").strip()
-                        if el_suf and el_suf not in e_desc:
-                            e_desc = f"{e_desc} {el_suf}".strip()
-                        cur.execute(
-                            "UPDATE people SET location = %s, anchor_location = %s, current_activity = %s, description = %s, is_hidden = 0 WHERE person_id = %s;",
-                            (el_target_loc, el_target_loc, el_act, e_desc, e_id),
-                        )
+                    cur.execute(
+                        """
+                        UPDATE people
+                        SET location = %s, anchor_location = %s
+                        WHERE campaign_id = %s
+                          AND (
+                              LOWER(location) LIKE '%%state of wakefulness%%'
+                              OR LOWER(location) LIKE 'a sequence of rapid-fire assessments%%'
+                              OR LOWER(location) LIKE 'transit from %%'
+                          );
+                        """,
+                        (auth_pc_loc, auth_pc_loc, cid),
+                    )
+                    cur.execute(
+                        """
+                        DELETE FROM locations
+                        WHERE campaign_id = %s
+                          AND (
+                              LOWER(name) LIKE '%%state of wakefulness%%'
+                              OR LOWER(name) LIKE 'a sequence of rapid-fire assessments%%'
+                              OR LOWER(name) LIKE '%%at a later time%%'
+                              OR LOWER(name) LIKE '%%arboreal matriarch now'
+                              OR LOWER(name) LIKE 'transit from %%'
+                          );
+                        """,
+                        (cid,),
+                    )
+                    cur.execute(
+                        """
+                        DELETE FROM spatial_registry
+                        WHERE campaign_id = %s
+                          AND (
+                              LOWER(location_name) LIKE '%%state of wakefulness%%'
+                              OR LOWER(location_name) LIKE 'a sequence of rapid-fire assessments%%'
+                          );
+                        """,
+                        (cid,),
+                    )
+                    cur.execute(
+                        """
+                        UPDATE world_state
+                        SET state_value = ''
+                        WHERE campaign_id = %s
+                          AND state_key IN ('movement_vector_lock_target', 'movement_vector_lock_origin')
+                          AND (
+                              LOWER(state_value) LIKE '%%state of wakefulness%%'
+                              OR LOWER(state_value) LIKE '%%sequence of rapid-fire assessments%%'
+                          );
+                        """,
+                        (cid,),
+                    )
+                    cur.execute(
+                        """
+                        UPDATE pc_tasks
+                        SET status = 'Completed'
+                        WHERE campaign_id = %s
+                          AND LOWER(task_title) LIKE '%%respiratory filtration%%'
+                          AND status = 'Active';
+                        """,
+                        (cid,),
+                    )
+                except Exception:
+                    pass
 
-                mort_act = _clip(
+                pc_act_clean = _clip(
                     str(
                         directive_res.get("mortimer_clean_activity")
-                        or f"Protecting Elena and maintaining Verdant Arboretum stability at {auth_pc_loc} (Single Active Primary Objective — Priority 95)"
+                        or f"Maintaining primary objective stability at {auth_pc_loc}"
                     ),
                     255,
                 )
@@ -38445,80 +44861,27 @@ class CampaignDatabase:
                         current_activity = %s,
                         current_ongoing_action = NULL
                     WHERE campaign_id = %s
-                      AND LOWER(name) LIKE '%%mortimer%%';
+                      AND (LOWER(name) = LOWER(%s) OR LOWER(role) LIKE '%%protagonist%%');
                     """,
-                    (auth_pc_loc, auth_pc_loc, mort_act, cid),
+                    (auth_pc_loc, auth_pc_loc, pc_act_clean, cid, pc_name_ep),
                 )
 
-                # Session #34 & #35: Scrub stale 'loc=The Rival''s Vault' / 'loc=Mortimer''s Private Quarters' tags from `synapse_anchors`
-                # and recent `turn_history` rows so User Perception and prompt context never rubber-band
-                try:
-                    cur.execute(
-                        """
-                        UPDATE synapse_anchors
-                        SET coordinate_ledger = REPLACE(
-                            REPLACE(
-                                REPLACE(
-                                    REPLACE(coordinate_ledger, 'The Rival''s Vault', %s),
-                                    'Rival''s Vault', %s
-                                ),
-                                'Rival''s Sphere', %s
-                            ),
-                            'Mortimer''s Private Quarters', %s
-                        )
-                        WHERE campaign_id = %s
-                          AND (
-                              LOWER(coordinate_ledger) LIKE '%%rival''s vault%%'
-                              OR LOWER(coordinate_ledger) LIKE '%%rivals vault%%'
-                              OR LOWER(coordinate_ledger) LIKE '%%rival''s sphere%%'
-                              OR LOWER(coordinate_ledger) LIKE '%%private quarter%%'
-                          );
-                        """,
-                        (auth_pc_loc, auth_pc_loc, auth_pc_loc, auth_pc_loc, cid),
-                    )
-                    cur.execute(
-                        """
-                        UPDATE turn_history
-                        SET narrative_output = REPLACE(
-                            REPLACE(narrative_output, 'loc=The Rival''s Vault', %s),
-                            'loc=Rival''s Vault', %s
-                        )
-                        WHERE campaign_id = %s
-                          AND (
-                              LOWER(narrative_output) LIKE '%%loc=the rival''s vault%%'
-                              OR LOWER(narrative_output) LIKE '%%loc=rival''s vault%%'
-                          );
-                        """,
-                        (f"loc={auth_pc_loc}", f"loc={auth_pc_loc}", cid),
-                    )
-                except Exception:
-                    pass
-
-                # Session #33 & #35: Enforce 'Single Active Primary Objective' lock in `character_plans`, purge
-                # unanchored 'mushroom processing', and purge stale transit records in `ongoing_actions`
-                cur.execute(
-                    """
-                    DELETE FROM character_plans
-                    WHERE campaign_id = %s
-                      AND (
-                          LOWER(plan_title) REGEXP 'mushroom|foraging|fungal|myceli'
-                          OR LOWER(steps_and_contingency) REGEXP 'processing mushrooms|mushroom processing|foraging mushrooms|harvesting mushrooms'
-                      );
-                    """,
-                    (cid,),
-                )
+                # Purge stale transit records in `ongoing_actions` on authoritative epoch transition
                 cur.execute(
                     """
                     DELETE FROM ongoing_actions
                     WHERE campaign_id = %s
                       AND (
-                          LOWER(action_title) REGEXP 'mushroom|foraging|fungal|myceli|transit to|traveling to'
+                          LOWER(action_title) REGEXP 'transit to|traveling to'
                           OR LOWER(action_key) LIKE 'transit_to_%%'
                           OR LOWER(category) = 'locomotion'
-                          OR LOWER(description) REGEXP 'processing mushrooms|mushroom processing|foraging mushrooms|harvesting mushrooms'
+                          OR (
+                              (LOWER(action_key) = 'sleeping' OR LOWER(action_title) LIKE '%%sleep%%')
+                              AND LOWER(%s) NOT REGEXP 'quarter|bedroom|bunk|pod|bed|camp|cabin'
+                          )
                       );
                     """,
-                    (cid,),
+                    (cid, auth_pc_loc),
                 )
                 cur.execute(
                     "UPDATE character_plans SET is_primary_objective = 0 WHERE campaign_id = %s;",
@@ -38557,16 +44920,17 @@ class CampaignDatabase:
                         ),
                     )
 
-                # Purge obsolete horror/industrial & mushroom-processing `situational_needs`
-                # (preserving 'Crystalline Lattices' / 'concourse geometry' when at 'Central Concourse')
+                # Purge obsolete horror/industrial, mushroom-processing & air-filter `situational_needs`
+                # (Session #44: station air is now clean and oxygenated in the Verdant Arboretum / Stabilized Harmony epoch,
+                # so 'Checking the filters' / respiratory filtration needs are obsolete and cleared).
                 if "concourse" in auth_pc_loc.lower():
                     cur.execute(
                         """
                         DELETE FROM situational_needs
                         WHERE campaign_id = %s
                           AND (
-                              LOWER(need_name) REGEXP 'heat signature|calcified floor|pulmonary shredding|industrial grinder|sanguine ichor|mushroom|fungal'
-                              OR LOWER(trigger_context) REGEXP 'heat signature|calcified floor|pulmonary shredding|industrial grinder|biological concrete tomb|fused monument|raw meat and bile|processing mushrooms|mushroom processing'
+                              LOWER(need_name) REGEXP 'heat signature|calcified floor|pulmonary shredding|industrial grinder|sanguine ichor|mushroom|fungal|checking the filter|air filter|filter check|respiratory filtration|filtration check'
+                              OR LOWER(trigger_context) REGEXP 'heat signature|calcified floor|pulmonary shredding|industrial grinder|biological concrete tomb|fused monument|raw meat and bile|processing mushrooms|mushroom processing|checking the filter|searing resonance|particulate load|air filter'
                           );
                         """,
                         (cid,),
@@ -38577,8 +44941,8 @@ class CampaignDatabase:
                         DELETE FROM situational_needs
                         WHERE campaign_id = %s
                           AND (
-                              LOWER(need_name) REGEXP 'heat signature|crystalline lattice|calcified floor|pulmonary shredding|industrial grinder|sanguine ichor|mushroom|fungal'
-                              OR LOWER(trigger_context) REGEXP 'heat signature|crystalline lattice|calcified floor|pulmonary shredding|industrial grinder|biological concrete tomb|fused monument|raw meat and bile|processing mushrooms|mushroom processing'
+                              LOWER(need_name) REGEXP 'heat signature|crystalline lattice|calcified floor|pulmonary shredding|industrial grinder|sanguine ichor|mushroom|fungal|checking the filter|air filter|filter check|respiratory filtration|filtration check'
+                              OR LOWER(trigger_context) REGEXP 'heat signature|crystalline lattice|calcified floor|pulmonary shredding|industrial grinder|biological concrete tomb|fused monument|raw meat and bile|processing mushrooms|mushroom processing|checking the filter|searing resonance|particulate load|air filter'
                           );
                         """,
                         (cid,),
@@ -38765,13 +45129,13 @@ class CampaignDatabase:
         # restore energy=100 & sleep_debt=0, and upsert the protagonist's 'Restful Sleep' BiologicalLifecycleRecord!
         sleep_lifecycle_res: Dict[str, Any] = {"sleep_reconciled": False}
         try:
-            camp_meta_early = self.get_active_campaign_meta() or {}
+            camp_meta_early = self.get_active_campaign_meta(cid) or {}
             sleep_lifecycle_res = reconcile_restful_sleep_and_biological_lifecycle_instantiation(
                 player_input=player_input,
                 narrative_text=clean_text,
                 elapsed_hours=elapsed_hrs,
                 current_bio_needs=post_bn or pre_bn,
-                protagonist_name=str(camp_meta_early.get("character_name") or "Mortimer Kramer"),
+                protagonist_name=str(camp_meta_early.get("character_name") or self.get_protagonist_name(cid) or "Protagonist"),
                 protagonist_species=str(camp_meta_early.get("character_species") or "Human"),
                 current_location=self.get_current_location(),
                 current_turn=max(1, len(self.get_recent_turns(limit=500, campaign_id=cid))),
@@ -38821,7 +45185,10 @@ class CampaignDatabase:
 
         for k in tracked_numeric_keys:
             if k in hud_tag:
-                if k == "libido" and _safe_int(hud_tag[k], 20) == _safe_int(pre_bn.get("libido"), 20):
+                # Session #47: Ignore unchanged `[HUD_SYNC]` echoes for ALL bio needs (`bladder`, `solids`, `hunger`,
+                # `thirst`, `filth`, `libido`, `sleep_debt`, `energy`, `calories_kcal`) so echoed static HUD tags never
+                # suppress passive metabolic progression or meal/drink excretory increments!
+                if _safe_int(hud_tag[k], -99999) == _safe_int(pre_bn.get(k), -88888):
                     pass
                 else:
                     bn_patch[k] = hud_tag[k]
@@ -38837,29 +45204,28 @@ class CampaignDatabase:
                 bn_patch[k] = max(0, min(max_cap, base_v + _safe_int(hud_tag[f"delta_{k}"], 0)))
                 explicitly_touched.add(k)
 
-        # If legacy `bathroom` was in hud_tag without explicit `bladder`/`solids`, map it to `bladder`
+        # If legacy `bathroom` was in hud_tag without explicit `bladder`/`solids`, map it only if it actually changed
         if "bathroom" in hud_tag and "bladder" not in hud_tag:
-            bn_patch["bladder"] = hud_tag["bathroom"]
-            explicitly_touched.add("bladder")
-            if _safe_int(hud_tag["bathroom"], 10) == 0 and "solids" not in hud_tag:
-                bn_patch["solids"] = 0
-                explicitly_touched.add("solids")
+            if _safe_int(hud_tag["bathroom"], -99999) != _safe_int(pre_bn.get("bathroom", pre_bn.get("bladder")), -88888):
+                bn_patch["bladder"] = hud_tag["bathroom"]
+                explicitly_touched.add("bladder")
+                if _safe_int(hud_tag["bathroom"], 10) == 0 and "solids" not in hud_tag:
+                    bn_patch["solids"] = 0
+                    explicitly_touched.add("solids")
 
         # Session #19 'Narrative-First' Bio/Filth State Lock (`FILTH_RUBBERBAND` & `HUD_BIO_DESYNC`):
-        # When narrative prose explicitly states a biological need value or pristine hygiene anchor,
-        # lock that value for this turn and override passive metabolic drift or stale contaminant carry-over.
         narrative_bio_anchors = extract_explicit_narrative_bio_anchors(clean_text)
         for nb_k, nb_v in narrative_bio_anchors.items():
-            if nb_k not in hud_tag:
+            if nb_k not in explicitly_touched:
                 bn_patch[nb_k] = nb_v
                 explicitly_touched.add(nb_k)
         if narrative_bio_anchors.get("filth") == 0:
             bn_patch["washed_or_bathed_this_turn"] = True
 
-        is_sleeping_turn = bool(re.search(
-            r"\b(?:slept|sleep(?:ing)?|rejuvenat(?:ing|ion)\s+pod|took\s+a\s+nap|woke\s+up)\b",
-            combined, flags=re.IGNORECASE,
-        )) or bool(sleep_lifecycle_res.get("sleep_reconciled"))
+        is_sleeping_turn = bool(
+            is_restful_sleep_attempt_or_session(player_input, clean_text)
+            or bool(sleep_lifecycle_res.get("sleep_reconciled"))
+        )
 
         if sleep_lifecycle_res.get("sleep_reconciled"):
             for sl_k, sl_v in (sleep_lifecycle_res.get("bio_needs_updates") or {}).items():
@@ -38867,52 +45233,85 @@ class CampaignDatabase:
                     bn_patch[sl_k] = sl_v
                     explicitly_touched.add(sl_k)
 
+        # Session #47 Continuous Fractional Metabolic, Excretion (`bladder`, `solids`), Hygiene (`filth`),
+        # and Dynamic Nutritional (`calories_kcal`, `macro_balance`, `micro_status`) Progression:
+        ws_for_bio = self.get_world_state_map(cid)
+        raw_frac_ledger = ws_for_bio.get("bio_metabolic_fractional_ledger_json") or "{}"
+        try:
+            parsed_frac_ledger = json.loads(raw_frac_ledger) if isinstance(raw_frac_ledger, str) else dict(raw_frac_ledger or {})
+        except Exception:
+            parsed_frac_ledger = {}
+        try:
+            pc_items_and_eq = list(self.get_items(cid) or []) + list(self.get_equipment_devices(cid) or [])
+        except Exception:
+            pc_items_and_eq = []
+        suit_worn_now = is_wearing_enclosed_suit(combined, pc_items_and_eq)
+        metabolic_tick = tick_physiological_metabolism_excretion_and_nutrition(
+            current_bio=post_bn or pre_bn,
+            elapsed_hours=max(0.05, float(elapsed_hrs or 0.0)) if elapsed_hrs > 0 else 0.05,
+            turn_text=combined,
+            is_sleeping=is_sleeping_turn,
+            enclosed_suit_worn=suit_worn_now,
+            fractional_ledger=parsed_frac_ledger,
+        )
+        try:
+            self.upsert_payload(
+                CampaignStatePayload(
+                    world_state=[
+                        WorldStateKV(
+                            state_key="bio_metabolic_fractional_ledger_json",
+                            state_value=json.dumps(metabolic_tick["fractional_ledger"]),
+                        )
+                    ]
+                ),
+                auto_snapshot=False,
+                campaign_id=cid,
+            )
+        except Exception:
+            pass
+
+        t_deltas = metabolic_tick["int_deltas"]
+        if "hunger" not in explicitly_touched and t_deltas.get("hunger", 0) > 0:
+            bn_patch["hunger"] = min(500, _safe_int(post_bn.get("hunger"), 15) + t_deltas["hunger"])
+        if "thirst" not in explicitly_touched and t_deltas.get("thirst", 0) > 0:
+            bn_patch["thirst"] = min(500, _safe_int(post_bn.get("thirst"), 15) + t_deltas["thirst"])
+        if "bladder" not in explicitly_touched and t_deltas.get("bladder", 0) > 0:
+            bn_patch["bladder"] = min(500, _safe_int(post_bn.get("bladder", post_bn.get("bathroom")), 10) + t_deltas["bladder"])
+        if "solids" not in explicitly_touched and t_deltas.get("solids", 0) > 0:
+            bn_patch["solids"] = min(500, _safe_int(post_bn.get("solids"), 10) + t_deltas["solids"])
+        if "filth" not in explicitly_touched and not metabolic_tick["bathed"] and t_deltas.get("filth", 0) > 0:
+            bn_patch["filth"] = min(100, _safe_int(post_bn.get("filth"), 5) + t_deltas["filth"])
+        if "calories_kcal" not in explicitly_touched:
+            bn_patch["calories_kcal"] = metabolic_tick["calories_kcal"]
+        if not getattr(deltas.bio_needs, "macro_balance", None) if (deltas and deltas.bio_needs) else True:
+            bn_patch["macro_balance"] = metabolic_tick["macro_balance"]
+        if not getattr(deltas.bio_needs, "micro_status", None) if (deltas and deltas.bio_needs) else True:
+            bn_patch["micro_status"] = metabolic_tick["micro_status"]
+
         if elapsed_hrs >= 0.15:
             if is_sleeping_turn:
                 if "energy" not in explicitly_touched:
                     bn_patch["energy"] = min(100, _safe_int(post_bn.get("energy"), 80) + _safe_int(14.0 * elapsed_hrs, 10))
                 if "sleep_debt" not in explicitly_touched:
                     bn_patch["sleep_debt"] = max(0, _safe_int(post_bn.get("sleep_debt"), 10) - _safe_int(14.0 * elapsed_hrs, 10))
-                if "hunger" not in explicitly_touched:
-                    bn_patch["hunger"] = min(500, _safe_int(post_bn.get("hunger"), 15) + _safe_int(2.5 * elapsed_hrs, 1))
-                if "thirst" not in explicitly_touched:
-                    bn_patch["thirst"] = min(500, _safe_int(post_bn.get("thirst"), 15) + _safe_int(3.5 * elapsed_hrs, 1))
-                if "bladder" not in explicitly_touched:
-                    bn_patch["bladder"] = min(500, _safe_int(post_bn.get("bladder", post_bn.get("bathroom")), 10) + _safe_int(3.5 * elapsed_hrs, 1))
-                if "solids" not in explicitly_touched:
-                    bn_patch["solids"] = min(500, _safe_int(post_bn.get("solids"), 10) + _safe_int(2.0 * elapsed_hrs, 1))
             else:
-                if "hunger" not in explicitly_touched:
-                    bn_patch["hunger"] = min(500, _safe_int(post_bn.get("hunger"), 15) + max(1, _safe_int(4.0 * elapsed_hrs, 1)))
-                if "thirst" not in explicitly_touched:
-                    bn_patch["thirst"] = min(500, _safe_int(post_bn.get("thirst"), 15) + max(1, _safe_int(5.5 * elapsed_hrs, 1)))
-                if "bladder" not in explicitly_touched:
-                    bn_patch["bladder"] = min(500, _safe_int(post_bn.get("bladder", post_bn.get("bathroom")), 10) + max(1, _safe_int(4.5 * elapsed_hrs, 1)))
-                if "solids" not in explicitly_touched:
-                    bn_patch["solids"] = min(500, _safe_int(post_bn.get("solids"), 10) + max(1, _safe_int(2.5 * elapsed_hrs, 1)))
                 if "sleep_debt" not in explicitly_touched:
                     bn_patch["sleep_debt"] = min(500, _safe_int(post_bn.get("sleep_debt"), 10) + max(1, _safe_int(3.0 * elapsed_hrs, 1)))
                 if "energy" not in explicitly_touched:
                     bn_patch["energy"] = max(0, _safe_int(post_bn.get("energy"), 85) - max(1, _safe_int(3.0 * elapsed_hrs, 1)))
 
-        # Action-direction sanity checks (eating -> lowers hunger & increments solids; drinking -> lowers thirst & increments bladder; urination/defecation relief)
+        # Action-direction sanity checks (eating -> lowers hunger; drinking -> lowers thirst; urination/defecation relief)
         cur_h = _safe_int(bn_patch.get("hunger", post_bn.get("hunger")), 15)
         pre_h = _safe_int(pre_bn.get("hunger"), 15)
-        if re.search(r"\b(?:ate|eat(?:ing)?|devour(?:ed)?|chew(?:ed)?\s+and\s+swallow(?:ed)?|finished\s+(?:the|my|her|his)\s+(?:meal|stew|ration|food|breakfast|dinner|lunch|porridge|bread))\b", combined, re.IGNORECASE):
-            if cur_h >= pre_h and pre_h > 5 and "hunger" not in hud_tag:
-                bn_patch["hunger"] = max(0, pre_h - 25)
-            if "solids" not in hud_tag:
-                cur_s = _safe_int(bn_patch.get("solids", post_bn.get("solids")), 10)
-                bn_patch["solids"] = min(500, cur_s + 8)
+        if metabolic_tick["ate_meal"]:
+            if cur_h >= pre_h and pre_h > 5 and "hunger" not in explicitly_touched:
+                bn_patch["hunger"] = max(0, pre_h - 28)
 
         cur_t = _safe_int(bn_patch.get("thirst", post_bn.get("thirst")), 15)
         pre_t = _safe_int(pre_bn.get("thirst"), 15)
-        if re.search(r"\b(?:drank|drink(?:ing)?|sipp?(?:ed|ing)|gulp(?:ed)?\s+down|quench(?:ed)?)\b", combined, re.IGNORECASE):
-            if cur_t >= pre_t and pre_t > 5 and "thirst" not in hud_tag:
+        if metabolic_tick["drank_liquid"]:
+            if cur_t >= pre_t and pre_t > 5 and "thirst" not in explicitly_touched:
                 bn_patch["thirst"] = max(0, pre_t - 30)
-            if "bladder" not in hud_tag:
-                cur_b = _safe_int(bn_patch.get("bladder", post_bn.get("bladder", post_bn.get("bathroom"))), 10)
-                bn_patch["bladder"] = min(500, cur_b + 12)
 
         used_general_bathroom = bool(re.search(
             r"\b(?:used\s+the\s+(?:toilet|bathroom|restroom|latrine|head|privy|chamber\s+pot)|relieved\s+(?:myself|herself|himself))\b",
@@ -38989,30 +45388,51 @@ class CampaignDatabase:
             for k_bn in tracked_numeric_keys:
                 if k_bn in hud_tag:
                     emitted_bn_dict[k_bn] = hud_tag[k_bn]
-            live_ws_for_hooks = pre_turn_state.get("world_state") or {}
+            emitted_ws_for_hooks = list(deltas.world_state or []) if deltas else []
+            prior_ws_map: Dict[str, str] = {}
+            raw_pre_ws = pre_turn_state.get("world_state") or {}
+            if isinstance(raw_pre_ws, dict):
+                prior_ws_map = {str(k): str(v) for k, v in raw_pre_ws.items() if v is not None}
+            elif isinstance(raw_pre_ws, list):
+                for w_it in raw_pre_ws:
+                    if isinstance(w_it, dict) and w_it.get("state_key"):
+                        prior_ws_map[str(w_it["state_key"])] = str(w_it.get("state_value") or "")
+            pc_hook_name = str(camp_meta.get("character_name") or self.get_protagonist_name(cid) or "Protagonist")
             bio_hook_res = reconcile_deterministic_biological_resolution_hooks(
                 player_input=player_input,
                 narrative_text=clean_text,
                 current_bio_needs=merged_bn_for_hooks,
                 emitted_bio_needs_payload=emitted_bn_dict,
-                world_state=live_ws_for_hooks,
+                world_state=emitted_ws_for_hooks,
                 recent_turns=[],
-                protagonist_name=str(camp_meta.get("character_name") or "Mortimer Kramer"),
+                protagonist_name=pc_hook_name,
                 libido_enabled=libido_on,
+                scan_world_state_relief_flags=bool(emitted_ws_for_hooks),
             )
+            ws_kv_updates: List[WorldStateKV] = []
             if bio_hook_res.get("forced_bio_needs_updates"):
                 for hk_k, hk_v in bio_hook_res["forced_bio_needs_updates"].items():
                     bn_patch[hk_k] = hk_v
                     explicitly_touched.add(hk_k)
                 sync_ws_hooks = bio_hook_res.get("synchronized_world_state") or {}
-                ws_kv_updates = [
+                ws_kv_updates.extend([
                     WorldStateKV(state_key=wk, state_value=str(wv))
                     for wk, wv in sync_ws_hooks.items()
                     if wk in ("bio_needs", "libido_status", "bladder_status", "solids_status", "hunger_status", "thirst_status", "sleep_debt_status")
                     and str(wv)
-                ]
-                if ws_kv_updates:
-                    self.upsert_payload(CampaignStatePayload(world_state=ws_kv_updates), auto_snapshot=False)
+                ])
+            # Clear stale prior-turn 'Relieved (0/100)' status flags once metabolic drift raises a meter > 0
+            forced_keys_now = set((bio_hook_res.get("forced_bio_needs_updates") or {}).keys())
+            for nk_chk in ("bladder", "solids", "hunger", "thirst", "sleep_debt"):
+                if nk_chk in forced_keys_now:
+                    continue
+                st_key = f"{nk_chk}_status"
+                if "relieved" in str(prior_ws_map.get(st_key) or "").lower():
+                    cur_nk_v = _safe_int(bn_patch.get(nk_chk, merged_bn_for_hooks.get(nk_chk)), 0)
+                    if cur_nk_v > 0 and not any(u.state_key == st_key for u in ws_kv_updates):
+                        ws_kv_updates.append(WorldStateKV(state_key=st_key, state_value=f"Active ({cur_nk_v}/100)"))
+            if ws_kv_updates:
+                self.upsert_payload(CampaignStatePayload(world_state=ws_kv_updates), auto_snapshot=False)
         except Exception:
             pass
 
@@ -39194,6 +45614,9 @@ class CampaignDatabase:
             existing_contaminants=existing_contams,
             warmth=cur_warmth_val,
             extra_spawned_contaminants=over100_res.get("spawned_contaminants", []),
+            elapsed_hours=max(0.05, float(elapsed_hrs or 0.0)),
+            endogenous_accumulated_hours=float(metabolic_tick.get("endogenous_grime_hours") or 0.0),
+            enclosed_suit_worn=suit_worn_now,
         )
         if bathed_this_turn:
             bn_patch["washed_or_bathed_this_turn"] = True
@@ -39589,7 +46012,7 @@ class CampaignDatabase:
                             SET status = 'Completed', progress_pct = 100.0
                             WHERE campaign_id = %s AND status IN ('Active', 'Continuing')
                               AND (action_key LIKE '%%restrain%%' OR action_key LIKE '%%bound%%' OR action_key LIKE '%%tied%%'
-                                   OR action_label LIKE '%%Restrain%%' OR action_label LIKE '%%Bound%%' OR action_label LIKE '%%Strapped%%');
+                                   OR action_title LIKE '%%Restrain%%' OR action_title LIKE '%%Bound%%' OR action_title LIKE '%%Strapped%%');
                             """,
                             (cid,),
                         )
@@ -39807,7 +46230,7 @@ class CampaignDatabase:
                 emitted_bio_needs_payload=post_bn,
                 world_state={},
                 recent_turns=[],
-                protagonist_name=str((self.get_active_campaign_meta(cid) or {}).get("character_name") or "Mortimer Kramer"),
+                protagonist_name=str((self.get_active_campaign_meta(cid) or {}).get("character_name") or self.get_protagonist_name(cid) or "Protagonist"),
                 libido_enabled=self.is_libido_enabled(),
             )
             for af in hook_audit_res.get("audit_findings") or []:
@@ -40782,15 +47205,33 @@ class CampaignDatabase:
     def create_snapshot(self, label: str = "manual") -> int:
         cid = self.get_active_campaign_id()
         state_data = self.export_full_state()
-        serialized = json.dumps(state_data, default=str, ensure_ascii=False)
+        raw_json = json.dumps(state_data, default=str, ensure_ascii=False)
+        compressed_payload = encode_compressed_snapshot_json(raw_json)
+        clean_label = _clip(label, 128)
         conn = self._get_connection(use_db=True)
         try:
             with conn.cursor() as cur:
                 cur.execute(
                     "INSERT INTO state_snapshots (campaign_id, label, state_json) VALUES (%s, %s, %s);",
-                    (cid, _clip(label, 128), serialized)
+                    (cid, clean_label, compressed_payload),
                 )
                 snapshot_id = cur.lastrowid
+                if clean_label == "pre-decision":
+                    cur.execute(
+                        """
+                        SELECT snapshot_id FROM state_snapshots
+                        WHERE campaign_id = %s AND label = 'pre-decision'
+                        ORDER BY snapshot_id DESC
+                        LIMIT 1 OFFSET %s;
+                        """,
+                        (cid, MAX_PRE_DECISION_SNAPSHOTS_PER_CAMPAIGN),
+                    )
+                    cutoff_row = cur.fetchone()
+                    if cutoff_row and cutoff_row.get("snapshot_id"):
+                        cur.execute(
+                            "DELETE FROM state_snapshots WHERE campaign_id = %s AND label = 'pre-decision' AND snapshot_id <= %s;",
+                            (cid, int(cutoff_row["snapshot_id"])),
+                        )
             conn.commit()
             return snapshot_id
         finally:
@@ -40809,27 +47250,29 @@ class CampaignDatabase:
             conn.close()
 
     def rollback_to_snapshot(self, snapshot_id: Optional[int] = None) -> int:
+        active_cid = self.get_active_campaign_id()
         conn = self._get_connection(use_db=True)
         try:
             with conn.cursor() as cur:
                 if snapshot_id is None:
                     cur.execute(
                         "SELECT snapshot_id, campaign_id, label, state_json FROM state_snapshots "
-                        "ORDER BY snapshot_id DESC LIMIT 1;"
+                        "WHERE campaign_id IN (%s, 0) ORDER BY (campaign_id = %s) DESC, snapshot_id DESC LIMIT 1;",
+                        (active_cid, active_cid),
                     )
                 else:
                     cur.execute(
                         "SELECT snapshot_id, campaign_id, label, state_json FROM state_snapshots "
                         "WHERE snapshot_id = %s;",
-                        (snapshot_id,)
+                        (snapshot_id,),
                     )
                 row = cur.fetchone()
                 if not row:
                     raise ValueError("No matching snapshot found in state_snapshots.")
 
                 restored_id = row["snapshot_id"]
-                cid = row["campaign_id"]
-                data = json.loads(row["state_json"])
+                cid = int(row["campaign_id"] or active_cid or 0)
+                data = json.loads(decode_compressed_snapshot_json(row["state_json"]))
 
                 # Extract target timestamp and turn number from the snapshot for dual-axis timeloop memory resolution
                 snap_wc = data.get("world_clock") or {}
@@ -40847,11 +47290,11 @@ class CampaignDatabase:
                     (target_hrs, target_turn, target_dt, cid),
                 )
 
-                cur.execute("DELETE FROM world_state;")
-                cur.execute("DELETE FROM locations;")
-                cur.execute("DELETE FROM people;")
-                cur.execute("DELETE FROM items;")
-                cur.execute("DELETE FROM events;")
+                cur.execute("DELETE FROM world_state WHERE campaign_id = %s;", (cid,))
+                cur.execute("DELETE FROM locations WHERE campaign_id = %s;", (cid,))
+                cur.execute("DELETE FROM people WHERE campaign_id = %s;", (cid,))
+                cur.execute("DELETE FROM items WHERE campaign_id = %s;", (cid,))
+                cur.execute("DELETE FROM events WHERE campaign_id = %s;", (cid,))
                 cur.execute("DELETE FROM world_clock WHERE campaign_id = %s;", (cid,))
                 cur.execute("DELETE FROM campaign_epochs WHERE campaign_id = %s;", (cid,))
                 cur.execute("DELETE FROM identity_matrix WHERE campaign_id = %s;", (cid,))
@@ -40871,8 +47314,9 @@ class CampaignDatabase:
                     cur.execute("""
                         INSERT INTO world_clock (
                             campaign_id, day_of_week, campaign_date, time_24h,
-                            total_elapsed_hours, last_major_sweep_hours
-                        ) VALUES (%s, %s, %s, %s, %s, %s);
+                            total_elapsed_hours, last_major_sweep_hours,
+                            calendar_type, calendar_config_json, year_num, month_num, day_num
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
                     """, (
                         cid,
                         _clip(wc.get("day_of_week", "Monday"), 64),
@@ -40880,6 +47324,11 @@ class CampaignDatabase:
                         _clip(wc.get("time_24h", "08:00"), 32),
                         float(wc.get("total_elapsed_hours", 0.0)),
                         float(wc.get("last_major_sweep_hours", 0.0)),
+                        _clip(wc.get("calendar_type") or "gregorian", 64),
+                        str(wc.get("calendar_config_json") or ""),
+                        normalize_reasonable_year(wc.get("year_num"), default=2026),
+                        max(1, min(100, _safe_int(wc.get("month_num"), 1))),
+                        max(1, min(1000, _safe_int(wc.get("day_num"), 1))),
                     ))
 
                 for ep in data.get("campaign_epochs", []):
@@ -40921,19 +47370,25 @@ class CampaignDatabase:
 
                 for ws in data.get("world_state", []):
                     cur.execute(
-                        "INSERT INTO world_state (campaign_id, state_key, state_value) VALUES (%s, %s, %s);",
+                        "INSERT INTO world_state (campaign_id, state_key, state_value) VALUES (%s, %s, %s) "
+                        "ON DUPLICATE KEY UPDATE state_value = VALUES(state_value);",
                         (cid, _clip(ws["state_key"], 128), ws["state_value"])
                     )
                 for loc in data.get("locations", []):
                     cur.execute(
                         "INSERT INTO locations (campaign_id, name, region, status, description, is_locked) "
-                        "VALUES (%s, %s, %s, %s, %s, %s);",
+                        "VALUES (%s, %s, %s, %s, %s, %s) "
+                        "ON DUPLICATE KEY UPDATE region = VALUES(region), status = VALUES(status), "
+                        "description = VALUES(description), is_locked = VALUES(is_locked);",
                         (cid, _clip(loc["name"], 128), loc["region"], loc["status"], loc["description"], bool(loc.get("is_locked", False)))
                     )
                 for p in data.get("people", []):
                     cur.execute(
                         "INSERT INTO people (campaign_id, name, gender, voice_name, role, location, anchor_location, is_location_locked, disposition, description) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s);",
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                        "ON DUPLICATE KEY UPDATE gender = VALUES(gender), voice_name = VALUES(voice_name), role = VALUES(role), "
+                        "location = VALUES(location), anchor_location = VALUES(anchor_location), "
+                        "is_location_locked = VALUES(is_location_locked), disposition = VALUES(disposition), description = VALUES(description);",
                         (
                             cid, _clip(p["name"], 128), _clip(p.get("gender", "Unknown"), 64),
                             _clip(p.get("voice_name"), 64) if p.get("voice_name") else None,
@@ -40946,7 +47401,11 @@ class CampaignDatabase:
                 for it in data.get("items", []):
                     cur.execute(
                         "INSERT INTO items (campaign_id, name, category, quantity, container_scope, holder_or_location, status, description, is_quest_critical, zero_qty_turns, is_archived) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);",
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                        "ON DUPLICATE KEY UPDATE category = VALUES(category), quantity = VALUES(quantity), "
+                        "container_scope = VALUES(container_scope), holder_or_location = VALUES(holder_or_location), "
+                        "status = VALUES(status), description = VALUES(description), "
+                        "is_quest_critical = VALUES(is_quest_critical), zero_qty_turns = VALUES(zero_qty_turns), is_archived = VALUES(is_archived);",
                         (
                             cid, _clip(it["name"], 128), it["category"], it["quantity"],
                             _clip(it.get("container_scope", "Carried_On_Person"), 64),
@@ -40957,19 +47416,33 @@ class CampaignDatabase:
                         )
                     )
                 for ev in data.get("events", []):
-                    cur.execute(
-                        "INSERT INTO events (event_id, campaign_id, title, location, summary, is_locked, is_archived) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, %s);",
-                        (
-                            ev["event_id"], cid, _clip(ev["title"], 191), ev["location"],
-                            ev["summary"], bool(ev.get("is_locked", False)), bool(ev.get("is_archived", False))
+                    try:
+                        cur.execute(
+                            "INSERT INTO events (event_id, campaign_id, title, location, summary, is_locked, is_archived, recorded_turn) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s);",
+                            (
+                                ev["event_id"], cid, _clip(ev["title"], 191), ev["location"],
+                                ev["summary"], bool(ev.get("is_locked", False)), bool(ev.get("is_archived", False)),
+                                _safe_int(ev.get("recorded_turn"), 0),
+                            ),
                         )
-                    )
+                    except Exception:
+                        cur.execute(
+                            "INSERT INTO events (campaign_id, title, location, summary, is_locked, is_archived, recorded_turn) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                            "ON DUPLICATE KEY UPDATE location = VALUES(location), summary = VALUES(summary), "
+                            "is_locked = VALUES(is_locked), is_archived = VALUES(is_archived), recorded_turn = VALUES(recorded_turn);",
+                            (
+                                cid, _clip(ev["title"], 191), ev["location"],
+                                ev["summary"], bool(ev.get("is_locked", False)), bool(ev.get("is_archived", False)),
+                                _safe_int(ev.get("recorded_turn"), 0),
+                            ),
+                        )
                 for sn in data.get("situational_needs", []):
                     cur.execute(
                         "INSERT INTO situational_needs (campaign_id, need_name, category, intensity, trigger_context) "
                         "VALUES (%s, %s, %s, %s, %s);",
-                        (cid, _clip(sn["need_name"], 128), _clip(sn.get("category", "Craving"), 64), int(sn.get("intensity", 0)), sn.get("trigger_context", ""))
+                        (cid, _clip(sn["need_name"], 128), _clip(sn.get("category", "Craving"), 64), _safe_int(sn.get("intensity"), 0), sn.get("trigger_context", ""))
                     )
                 for ct in data.get("contaminants", []):
                     cur.execute(
@@ -40977,7 +47450,7 @@ class CampaignDatabase:
                         "VALUES (%s, %s, %s, %s, %s, %s, %s);",
                         (
                             cid, _clip(ct["target_surface"], 128), _clip(ct.get("target_type", "Body_Part"), 64),
-                            _clip(ct["contaminant_name"], 128), int(ct.get("coverage_level", 20)),
+                            _clip(ct["contaminant_name"], 128), _safe_int(ct.get("coverage_level"), 20),
                             _clip(ct.get("biohazard_level", "Harmless"), 64), ct.get("effects_and_risks", "")
                         )
                     )
@@ -40989,7 +47462,7 @@ class CampaignDatabase:
                         (
                             cid, _clip(aff["name"], 128), _clip(aff.get("category", "Injury"), 64),
                             aff.get("body_location", "Systemic"), aff.get("severity", "Moderate"),
-                            int(aff.get("pain_contribution", 0)), bool(aff.get("is_permanent", False)),
+                            _safe_int(aff.get("pain_contribution"), 0), bool(aff.get("is_permanent", False)),
                             aff.get("symptoms_and_effects", ""), aff.get("treatment_state", "Untreated")
                         )
                     )
@@ -41073,6 +47546,7 @@ class CampaignDatabase:
                     self.update_bio_needs(BioNeedsUpdate(**bn), campaign_id=cid, allow_unanchored_filth_jump=True)
 
             conn.commit()
+            self._bump_state_mutation_seq()
             return restored_id
         except Exception:
             conn.rollback()
@@ -41080,29 +47554,23 @@ class CampaignDatabase:
         finally:
             conn.close()
 
-    def clear_active_world_tables(self):
-        self.create_snapshot(label="pre-newgame-archive")
+    def clear_active_world_tables(self, campaign_id: Optional[int] = None):
+        cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        if cid > 0:
+            self.create_snapshot(label="pre-newgame-archive")
         conn = self._get_connection(use_db=True)
         try:
             with conn.cursor() as cur:
-                cur.execute("DELETE FROM world_state;")
-                cur.execute("DELETE FROM locations;")
-                cur.execute("DELETE FROM people;")
-                cur.execute("DELETE FROM items;")
-                cur.execute("DELETE FROM events;")
-                cur.execute("DELETE FROM campaign_epochs;")
-                cur.execute("DELETE FROM identity_matrix;")
-                cur.execute("DELETE FROM active_timers;")
-                cur.execute("DELETE FROM synapse_anchors;")
-                cur.execute("DELETE FROM scheduled_world_events;")
-                cur.execute("DELETE FROM npc_memories;")
-                cur.execute("DELETE FROM cold_storage_facts;")
-                cur.execute("DELETE FROM financial_accounts;")
-                cur.execute("DELETE FROM world_weather;")
-                cur.execute("DELETE FROM pc_tasks;")
-                cur.execute("DELETE FROM organic_entities;")
-                cur.execute("DELETE FROM location_edges;")
+                for tbl_nm in (
+                    "world_state", "locations", "people", "items", "events",
+                    "campaign_epochs", "identity_matrix", "active_timers",
+                    "synapse_anchors", "scheduled_world_events", "npc_memories",
+                    "cold_storage_facts", "financial_accounts", "world_weather",
+                    "pc_tasks", "organic_entities", "location_edges",
+                ):
+                    cur.execute(f"DELETE FROM {tbl_nm} WHERE campaign_id = %s;", (cid,))
             conn.commit()
+            self._bump_state_mutation_seq()
         finally:
             conn.close()
 
@@ -41684,12 +48152,13 @@ class CampaignDatabase:
         snapshot_label: str = "pre-sync",
         audio_director: Optional[AudioSceneDirector] = None,
         movement_intent_verified: Optional[bool] = None,
+        campaign_id: Optional[int] = None,
     ) -> Optional[int]:
         snapshot_id = None
         if auto_snapshot:
             snapshot_id = self.create_snapshot(label=snapshot_label)
 
-        cid = self.get_active_campaign_id()
+        cid = int(campaign_id) if campaign_id is not None else self.get_active_campaign_id()
         cfg = self.load_settings()
         prune_turns = int(cfg.get("prune_zero_qty_turns", 5))
 
@@ -41699,8 +48168,11 @@ class CampaignDatabase:
         prev_clock_before_upsert = self.get_world_clock(cid)
         current_clock = prev_clock_before_upsert
         if payload.world_clock:
+            is_seed_clock = bool(force and _safe_float(prev_clock_before_upsert.get("total_elapsed_hours"), 0.0) <= 0.01)
             current_clock, trigger_sweep, days_rolled_over = self.update_world_clock(
-                payload.world_clock, campaign_id=cid
+                payload.world_clock,
+                campaign_id=cid,
+                is_initial_seed=is_seed_clock,
             )
 
         updated_people_names: List[str] = []
@@ -41784,9 +48256,29 @@ class CampaignDatabase:
                         c_tstat, int(is_rec), int(t_trig), t_last_date, int(t_arch), tm.notes
                     ))
 
+                existing_campaign_locs: List[Dict[str, Any]] = []
+                if payload.locations:
+                    try:
+                        cur.execute(
+                            "SELECT location_id, name, coord_x, coord_y, coord_z FROM locations WHERE campaign_id IN (%s, 0);",
+                            (cid,),
+                        )
+                        existing_campaign_locs = list(cur.fetchall() or [])
+                    except Exception:
+                        existing_campaign_locs = []
                 for loc in payload.locations:
                     c_name = _clip(loc.name, 128)
                     updated_location_names.append(c_name)
+                    eff_cx, eff_cy, eff_cz = resolve_non_overlapping_location_coordinates(
+                        c_name,
+                        float(getattr(loc, "coord_x", 0.0) or 0.0),
+                        float(getattr(loc, "coord_y", 0.0) or 0.0),
+                        float(getattr(loc, "coord_z", 0.0) or 0.0),
+                        existing_locations=existing_campaign_locs,
+                    )
+                    existing_campaign_locs.append(
+                        {"name": c_name, "coord_x": eff_cx, "coord_y": eff_cy, "coord_z": eff_cz}
+                    )
                     cur.execute("""
                         INSERT INTO locations (
                             campaign_id, name, region, status, description, is_locked,
@@ -41798,9 +48290,9 @@ class CampaignDatabase:
                             region = IF(is_locked = 1 AND %s = 0, region, VALUES(region)),
                             status = IF(is_locked = 1 AND %s = 0, status, VALUES(status)),
                             description = IF(is_locked = 1 AND %s = 0, description, VALUES(description)),
-                            coord_x = VALUES(coord_x),
-                            coord_y = VALUES(coord_y),
-                            coord_z = VALUES(coord_z),
+                            coord_x = IF(VALUES(coord_x) = 0 AND VALUES(coord_y) = 0 AND VALUES(coord_z) = 0 AND (coord_x <> 0 OR coord_y <> 0 OR coord_z <> 0), coord_x, VALUES(coord_x)),
+                            coord_y = IF(VALUES(coord_x) = 0 AND VALUES(coord_y) = 0 AND VALUES(coord_z) = 0 AND (coord_x <> 0 OR coord_y <> 0 OR coord_z <> 0), coord_y, VALUES(coord_y)),
+                            coord_z = IF(VALUES(coord_x) = 0 AND VALUES(coord_y) = 0 AND VALUES(coord_z) = 0 AND (coord_x <> 0 OR coord_y <> 0 OR coord_z <> 0), coord_z, VALUES(coord_z)),
                             parent_vehicle = COALESCE(NULLIF(VALUES(parent_vehicle), ''), parent_vehicle),
                             is_vehicle = GREATEST(is_vehicle, VALUES(is_vehicle)),
                             is_destroyed = GREATEST(is_destroyed, VALUES(is_destroyed)),
@@ -41810,9 +48302,9 @@ class CampaignDatabase:
                             access_policy = COALESCE(NULLIF(VALUES(access_policy), ''), access_policy);
                     """, (
                         cid, c_name, loc.region, loc.status, loc.description, loc.is_locked,
-                        float(getattr(loc, "coord_x", 0.0) or 0.0),
-                        float(getattr(loc, "coord_y", 0.0) or 0.0),
-                        float(getattr(loc, "coord_z", 0.0) or 0.0),
+                        eff_cx,
+                        eff_cy,
+                        eff_cz,
                         _clip(getattr(loc, "parent_vehicle", "") or "", 128),
                         int(bool(getattr(loc, "is_vehicle", False))),
                         int(bool(getattr(loc, "is_destroyed", False))),
@@ -41916,7 +48408,7 @@ class CampaignDatabase:
                         int(bool(oe.is_destroyed)),
                     ))
 
-                camp_meta = self.get_active_campaign_meta()
+                camp_meta = self.get_active_campaign_meta(cid)
                 pc_canonical_name = (camp_meta["character_name"] if camp_meta else "").strip().lower()
                 antag_canonical_name = (camp_meta["antagonist_name"] if camp_meta and camp_meta.get("antagonist_name") else "").strip()
                 cur_turn_num = self.get_current_turn_number(cid)
@@ -42252,6 +48744,14 @@ class CampaignDatabase:
                             final_ongoing = ""
                     final_sleeping = bool(getattr(p, "is_sleeping", False))
                     final_cur_activity = unwrap_interrupted_action_text(getattr(p, "current_activity", "") or "")
+                    final_desc_str = str(p.description or "")
+                    if existing_row and existing_row.get("body_parts_health_json"):
+                        existing_bp_raw = existing_row.get("body_parts_health_json")
+                        bp_eval = compute_anatomical_abilities_and_impairments(existing_bp_raw, character_name=c_name)
+                        final_desc_str = scrub_stale_untreated_injury_from_npc_text(final_desc_str, bp_eval, character_name=c_name)
+                        final_cur_activity = scrub_stale_untreated_injury_from_npc_text(final_cur_activity, bp_eval, character_name=c_name)
+                        final_ongoing = scrub_stale_untreated_injury_from_npc_text(final_ongoing, bp_eval, character_name=c_name)
+                        effective_social_disp = scrub_stale_untreated_injury_from_npc_text(effective_social_disp, bp_eval, character_name=c_name)
 
                     prev_hib = bool(existing_row.get("is_hibernating", False)) if existing_row else False
                     final_hib = False if p.interacted_with_player_this_turn else bool(getattr(p, "is_hibernating", False) or prev_hib)
@@ -42324,7 +48824,7 @@ class CampaignDatabase:
                     """, (
                         cid, c_name, char_uid, first_known, aliases_json_str,
                         resolved_gender, _clip(assigned_voice, 64) if assigned_voice else None,
-                        p.role, final_loc, final_anchor, int(not is_protagonist), effective_social_disp, p.description,
+                        p.role, final_loc, final_anchor, int(not is_protagonist), effective_social_disp, final_desc_str,
                         _clip(computed_sim_tier, 32), int(final_imp), int(final_last_int), int(final_exp_turns),
                         final_intel, final_effort, final_wants, final_quirks, final_npc_needs,
                         int(final_last_acted), final_mem_stat, final_busy_until, final_ongoing, int(final_sleeping),
@@ -42392,16 +48892,80 @@ class CampaignDatabase:
                     if not existing_row:
                         existing_people_list.append(upserted_person_snapshot)
 
-                    if p.is_multiverse_traveler:
-                        cur.execute("""
-                            INSERT INTO multiverse_npcs (name, gender, voice_name, archetype, description, memories_of_player)
-                            VALUES (%s, %s, %s, %s, %s, %s)
-                            ON DUPLICATE KEY UPDATE
-                                gender = VALUES(gender),
-                                voice_name = COALESCE(VALUES(voice_name), voice_name),
-                                description = VALUES(description),
-                                memories_of_player = VALUES(memories_of_player);
-                        """, (c_name, resolved_gender, _clip(assigned_voice or "Gacrux", 64), p.role, p.description, f"Encountered in campaign #{cid} at {p.location}."))
+                    cur.execute(
+                        "SELECT name, archetype_key, archetype, description, memories_of_player, "
+                        "remembers_player_across_worlds, rapport_status, screenplay_unlocked "
+                        "FROM multiverse_npcs WHERE LOWER(name) = LOWER(%s) LIMIT 1;",
+                        (c_name,),
+                    )
+                    existing_mv_row = cur.fetchone()
+                    if p.is_multiverse_traveler or existing_mv_row:
+                        enc_note = f"Encountered in campaign #{cid} at {p.location}."
+                        inferred_rap = infer_traveler_rapport_from_disposition(
+                            disposition=p.disposition,
+                            archetype_key=str((existing_mv_row or {}).get("archetype_key") or ""),
+                            current_rapport=str((existing_mv_row or {}).get("rapport_status") or "stranger"),
+                        )
+                        sp_unlk = is_rapport_sufficient_for_screenplay(
+                            inferred_rap,
+                            archetype_key=str((existing_mv_row or {}).get("archetype_key") or ""),
+                        ) or bool((existing_mv_row or {}).get("screenplay_unlocked", False))
+                        if existing_mv_row:
+                            rem_flag = bool(existing_mv_row.get("remembers_player_across_worlds", True)) and (
+                                str(existing_mv_row.get("archetype_key") or "") != "confused_bum"
+                            )
+                            if rem_flag:
+                                prev_mem = str(existing_mv_row.get("memories_of_player") or "").strip()
+                                merged_mem = prev_mem if enc_note in prev_mem else (f"{prev_mem} | {enc_note}" if prev_mem else enc_note)
+                            else:
+                                merged_mem = ""
+                            keep_arch = str(existing_mv_row.get("archetype") or "").strip() or p.role
+                            keep_desc = str(existing_mv_row.get("description") or "").strip() or p.description
+                            cur.execute("""
+                                UPDATE multiverse_npcs
+                                SET gender = %s,
+                                    voice_name = COALESCE(%s, voice_name),
+                                    archetype = %s,
+                                    description = %s,
+                                    memories_of_player = %s,
+                                    rapport_status = %s,
+                                    screenplay_unlocked = %s
+                                WHERE name = %s;
+                            """, (
+                                resolved_gender,
+                                _clip(assigned_voice or "Gacrux", 64),
+                                keep_arch,
+                                keep_desc,
+                                merged_mem,
+                                inferred_rap,
+                                int(sp_unlk),
+                                existing_mv_row["name"],
+                            ))
+                        else:
+                            cur.execute("SELECT COUNT(*) AS cnt FROM multiverse_npcs;")
+                            cur_mv_cnt = _safe_int((cur.fetchone() or {}).get("cnt"), 0)
+                            if cur_mv_cnt < MAX_MULTIVERSE_TRAVELERS:
+                                cur.execute("""
+                                    INSERT INTO multiverse_npcs (
+                                        name, gender, voice_name, archetype_key, archetype, power_tier,
+                                        omniscience_level, rapport_status, screenplay_unlocked,
+                                        remembers_player_across_worlds, sightings_count, description, memories_of_player
+                                    )
+                                    VALUES (%s, %s, %s, 'emergent_traveler', %s, 'planar_entity', 'cross_world_memory', %s, %s, 1, 1, %s, %s)
+                                    ON DUPLICATE KEY UPDATE
+                                        memories_of_player = VALUES(memories_of_player),
+                                        rapport_status = VALUES(rapport_status),
+                                        screenplay_unlocked = GREATEST(screenplay_unlocked, VALUES(screenplay_unlocked));
+                                """, (
+                                    c_name,
+                                    resolved_gender,
+                                    _clip(assigned_voice or "Gacrux", 64),
+                                    p.role,
+                                    inferred_rap,
+                                    int(sp_unlk),
+                                    p.description,
+                                    enc_note,
+                                ))
 
                 # Upsert explicit character_identity_aliases from payload if provided
                 for al_map in getattr(payload, "character_identity_aliases", []) or []:
@@ -42535,19 +49099,32 @@ class CampaignDatabase:
                 existing_sn_by_name = {
                     str(r.get("need_name") or "").strip().lower(): r for r in (cur.fetchall() or [])
                 }
+                turn_onscreen_sn = str(getattr(self, "_current_turn_onscreen_text", "") or "")
+                cur.execute("SELECT state_key, state_value FROM world_state WHERE campaign_id = %s;", (cid,))
+                ws_map_upsert_sn: Dict[str, str] = {
+                    str(r_w.get("state_key") or "").strip(): str(r_w.get("state_value") or "").strip()
+                    for r_w in (cur.fetchall() or [])
+                    if str(r_w.get("state_key") or "").strip()
+                }
                 cap_lookup = extract_air_filter_capacity_from_items(
                     items=db_items_for_cap,
                     situational_needs=list(existing_sn_by_name.values()),
-                    extra_texts=[str(getattr(self, "_current_turn_onscreen_text", "") or "")],
+                    extra_texts=[turn_onscreen_sn] if turn_onscreen_sn else [],
                 )
                 equipped_filter_cap = max(1.0, float(cap_lookup["filter_capacity"] or 1.0))
 
                 for sn in payload.situational_needs:
                     c_need = _clip(sn.need_name, 128)
                     c_cat = _clip(sn.category, 64)
-                    inten = max(0, min(100, int(sn.intensity)))
+                    raw_sn_inten = sn.intensity if sn.intensity is not None else getattr(sn, "current_value", 0)
+                    inten = max(0, min(100, _safe_int(raw_sn_inten, 0)))
                     is_temp = bool(sn.is_temporary) and ("species" not in c_cat.lower())
-                    if is_temporary_need_fulfilled_or_irrelevant(sn):
+                    if is_temporary_need_fulfilled_or_irrelevant(
+                        sn,
+                        world_state=ws_map_upsert_sn,
+                        current_location=str(auth_cur_loc or ""),
+                        turn_text=turn_onscreen_sn,
+                    ):
                         cur.execute(
                             "DELETE FROM situational_needs WHERE campaign_id = %s AND need_name = %s;",
                             (cid, c_need)
@@ -42596,13 +49173,21 @@ class CampaignDatabase:
                                 }],
                                 items=db_items_for_cap,
                                 base_increment=0.0,
+                                turn_text=turn_onscreen_sn,
                                 default_filter_capacity=sn_filter_cap,
+                                world_state=ws_map_upsert_sn,
+                                current_location=str(auth_cur_loc or ""),
                             )
-                            if scaled_res["updated_needs"]:
-                                u0 = scaled_res["updated_needs"][0]
-                                inten = int(u0["intensity"])
-                                sn_sat_val = float(u0["saturation_value"])
-                                sn_ctx_str = str(u0["trigger_context"])
+                            if scaled_res.get("purged_irrelevant_needs") or not scaled_res.get("updated_needs"):
+                                cur.execute(
+                                    "DELETE FROM situational_needs WHERE campaign_id = %s AND need_name = %s;",
+                                    (cid, c_need),
+                                )
+                                continue
+                            u0 = scaled_res["updated_needs"][0]
+                            inten = int(u0["intensity"])
+                            sn_sat_val = float(u0["saturation_value"])
+                            sn_ctx_str = str(u0["trigger_context"])
 
                         cur.execute("""
                             INSERT INTO situational_needs (
@@ -42635,9 +49220,11 @@ class CampaignDatabase:
                 # Upsert Surface Contaminants (remove when washed/cleaned or coverage_level <= 0)
                 has_new_contaminant = False
                 for ct in payload.contaminants:
-                    c_surf = _clip(ct.target_surface, 128)
-                    c_contam = _clip(ct.contaminant_name, 128)
-                    cov = max(0, min(100, int(ct.coverage_level)))
+                    c_surf = _clip(ct.target_surface or "Clothing", 128)
+                    c_contam = _clip(ct.contaminant_name or "", 128)
+                    if not c_contam:
+                        continue
+                    cov = max(0, min(100, _safe_int(ct.coverage_level, 25)))
                     if cov == 0 or c_contam.lower() in ("none", "clean", "cleaned", "washed"):
                         if c_surf.lower() in ("all", "full body", "skin (full body)", "body"):
                             cur.execute(
@@ -42698,7 +49285,7 @@ class CampaignDatabase:
                                 treatment_state = VALUES(treatment_state);
                         """, (
                             cid, c_name, _clip(aff.category, 64), aff.body_location,
-                            aff.severity, max(0, min(100, int(aff.pain_contribution))),
+                            aff.severity, max(0, min(100, _safe_int(aff.pain_contribution, 0))),
                             bool(aff.is_permanent), aff.symptoms_and_effects, aff.treatment_state
                         ))
 
@@ -42787,8 +49374,7 @@ class CampaignDatabase:
                                 "UPDATE people SET location = %s, anchor_location = %s "
                                 "WHERE campaign_id = %s AND ("
                                 "LOWER(name) = %s "
-                                "OR character_uid = '10203542_205000__mortimer__80a04cc3f73d' "
-                                "OR LOWER(role) LIKE '%%protagonist%%'"
+                                "OR LOWER(role) LIKE '%%protagonist%%' OR LOWER(role) LIKE '%%player character%%'"
                                 ");",
                                 (clean_pc_loc, clean_pc_loc, cid, pc_canonical_name),
                             )
@@ -42871,18 +49457,17 @@ class CampaignDatabase:
                             "UPDATE people SET location = %s, anchor_location = %s "
                             "WHERE campaign_id = %s AND ("
                             "LOWER(name) = %s "
-                            "OR character_uid = '10203542_205000__mortimer__80a04cc3f73d' "
-                            "OR LOWER(role) LIKE '%%protagonist%%'"
+                            "OR LOWER(role) LIKE '%%protagonist%%' OR LOWER(role) LIKE '%%player character%%'"
                             ");",
                             (top_pc_loc, top_pc_loc, cid, pc_canonical_name),
                         )
 
             conn.commit()
+            self._bump_state_mutation_seq()
         finally:
             conn.close()
 
-        # Session #21: Synchronize any world_state biological relief strings (e.g. `world_state['bio_needs'] = 'Mortimer Libido (Relieved)'`)
-        # or on-screen satisfaction markers directly into `payload.bio_needs` so numeric `biological_needs` never remains at 100!
+        # Synchronize any world_state biological relief strings or on-screen satisfaction markers directly into `payload.bio_needs`
         try:
             emitted_bn_payload_dict: Dict[str, Any] = {}
             if payload.bio_needs:
@@ -42896,7 +49481,7 @@ class CampaignDatabase:
                 current_bio_needs=self.get_bio_needs(cid) or {},
                 emitted_bio_needs_payload=emitted_bn_payload_dict,
                 world_state=list(payload.world_state or []),
-                protagonist_name=pc_canonical_name or "Mortimer Kramer",
+                protagonist_name=pc_canonical_name or "Protagonist",
                 libido_enabled=self.is_libido_enabled(),
             )
             if upsert_hook_res.get("forced_bio_needs_updates"):
@@ -42919,11 +49504,11 @@ class CampaignDatabase:
                 allow_unanchored_filth_jump=has_new_contaminant,
             )
 
-        # Session #22 & #25: Guard against State Sync payload regressions re-inserting an extracted entity back inside a vacated containment vessel
+        # Guard against State Sync payload regressions re-inserting an extracted entity back inside a vacated containment vessel
         try:
-            if (
-                any("elena" in str(n or "").lower() for n in updated_people_names)
-                or any("womb" in str(getattr(it, "name", "") or "").lower() for it in (payload.items or []))
+            if updated_people_names or any(
+                any(vk in str(getattr(it, "name", "") or "").lower() for vk in ("womb", "pod", "tank", "vat", "chamber", "cocoon", "capsule", "vessel"))
+                for it in (payload.items or [])
             ):
                 self.reconcile_and_apply_entity_containment_extraction(
                     player_input="",
@@ -42936,7 +49521,8 @@ class CampaignDatabase:
             pass
 
         for mem in payload.subconscious_memories:
-            self.record_subconscious_memory(mem.memory_tag, mem.insight)
+            if getattr(mem, "memory_tag", "") and getattr(mem, "insight", ""):
+                self.record_subconscious_memory(mem.memory_tag, mem.insight)
 
         # Record witnessed STM memories for NPCs present at newly logged turn events
         for ev in payload.events:
@@ -43821,6 +50407,45 @@ class CampaignDatabase:
         seen_attached: Set[str] = set()
         seen_unattached: Set[str] = set()
 
+        # Load Multiverse NPCs FIRST so meeting an interdimensional traveler in-game never demotes
+        # them into a memory-wiped world-attached actor on the /screenplay soundstage!
+        mv_rows = self.get_multiverse_npcs()
+        mv_canonical_keys: Set[str] = set()
+        for mv in mv_rows:
+            mv_full = (mv.get("name") or "").strip()
+            if not mv_full:
+                continue
+            mk = mv_full.lower()
+            mv_canonical_keys.add(mk)
+            for sep_tok in (" the ", " of ", " from ", " on "):
+                if sep_tok in mk:
+                    base_mk = mk.split(sep_tok, 1)[0].strip()
+                    if len(base_mk) >= 3:
+                        mv_canonical_keys.add(base_mk)
+            # Interdimensional travelers ONLY appear in /screenplay once rapport or respect is established!
+            if not is_traveler_unlocked_for_screenplay(mv):
+                continue
+            if mk not in seen_unattached:
+                seen_unattached.add(mk)
+                rem_flag = bool(mv.get("remembers_player_across_worlds", True)) and str(mv.get("archetype_key") or "") != "confused_bum"
+                unattached_cast.append({
+                    "name": mv_full,
+                    "gender": mv.get("gender", "Unknown"),
+                    "role": mv.get("archetype") or mv.get("role", "Multiverse Traveller"),
+                    "archetype_key": mv.get("archetype_key", ""),
+                    "description": mv.get("description", ""),
+                    "personality": (
+                        f"{mv.get('archetype', 'Independent')} | {mv.get('memories_of_player', '')}".strip(" |")
+                        if rem_flag
+                        else f"{mv.get('archetype', 'Confused Vagabond')} (Does not remember or recognize the player across worlds)"
+                    ),
+                    "origin_world": "Unattached / Multiverse Drift",
+                    "is_unattached": True,
+                    "is_multiverse_npc": True,
+                    "remembers_player_across_worlds": rem_flag,
+                    "can_appear_unbidden_in_screenplay": can_traveler_appear_unbidden_in_screenplay(mv),
+                })
+
         st = self.export_full_state()
         camp = st.get("campaign") or {}
         active_world_title = camp.get("title") or "Active Campaign World"
@@ -43856,6 +50481,8 @@ class CampaignDatabase:
             if not p_name:
                 continue
             p_key = p_name.lower()
+            if p_key in mv_canonical_keys or bool(p.get("is_multiverse_traveler")):
+                continue
             if p_key in seen_attached:
                 continue
             seen_attached.add(p_key)
@@ -43905,6 +50532,8 @@ class CampaignDatabase:
                 for pp in pw_people:
                     if isinstance(pp, dict) and pp.get("name"):
                         pk = pp["name"].strip().lower()
+                        if pk in mv_canonical_keys or bool(pp.get("is_multiverse_traveler")):
+                            continue
                         if pk not in seen_attached:
                             seen_attached.add(pk)
                             world_attached_cast.append({
@@ -43919,21 +50548,7 @@ class CampaignDatabase:
             except Exception:
                 pass
 
-        # Unattached characters: Multiverse NPCs & Free Replayable Characters
-        for mv in self.get_multiverse_npcs():
-            mk = mv["name"].strip().lower()
-            if mk not in seen_unattached:
-                seen_unattached.add(mk)
-                unattached_cast.append({
-                    "name": mv["name"],
-                    "gender": mv.get("gender", "Unknown"),
-                    "role": mv.get("archetype") or mv.get("role", "Multiverse Traveller"),
-                    "description": mv.get("description", ""),
-                    "personality": f"{mv.get('archetype', 'Independent')} | {mv.get('memories_of_player', '')}".strip(" |"),
-                    "origin_world": "Unattached / Multiverse Drift",
-                    "is_unattached": True,
-                    "is_multiverse_npc": True,
-                })
+        # Additional unattached characters: Free Replayable Characters
         for rc in self.get_replayable_characters():
             rk = rc["character_name"].strip().lower()
             if rk not in seen_unattached:
@@ -43948,31 +50563,6 @@ class CampaignDatabase:
                     "is_unattached": True,
                     "is_multiverse_npc": False,
                 })
-        if not unattached_cast:
-            # Ensure at least two colourful unattached free-agent actors exist in the green room
-            unattached_cast.extend([
-                {
-                    "name": "Kaelen the Drifter",
-                    "gender": "Male",
-                    "role": "Unattached Multiverse Wanderer",
-                    "description": "A dimensional vagabond who lounges near craft services between realities.",
-                    "personality": "Wry, unpredictable, loves photobombing dramatic takes or offering unsolicited stunt advice.",
-                    "origin_world": "Unattached / Multiverse Green Room",
-                    "is_unattached": True,
-                    "is_multiverse_npc": True,
-                },
-                {
-                    "name": "Nyx Valentine",
-                    "gender": "Female",
-                    "role": "Unattached Freelance Diva",
-                    "description": "A realm-hopping phantom actress who answers to no world canon.",
-                    "personality": "Playful, sharp-tongued, treats director summons as polite invitations.",
-                    "origin_world": "Unattached / Astral Lounge",
-                    "is_unattached": True,
-                    "is_multiverse_npc": True,
-                },
-            ])
-
         return {
             "backdrops": backdrops,
             "world_attached_cast": world_attached_cast,
@@ -44081,9 +50671,15 @@ class CampaignDatabase:
             conn = self._get_connection(use_db=True)
             try:
                 with conn.cursor() as cur:
-                    for w_name, new_mem in watching_mv_memories.items():
+                    for w_name, new_mem in list(watching_mv_memories.items()):
                         existing_row = known_mv_by_lower.get(w_name.lower())
                         if existing_row:
+                            if not is_traveler_unlocked_for_screenplay(existing_row):
+                                watching_mv_memories.pop(w_name, None)
+                                continue
+                            if not bool(existing_row.get("remembers_player_across_worlds", True)) or str(existing_row.get("archetype_key") or "") == "confused_bum":
+                                watching_mv_memories.pop(w_name, None)
+                                continue
                             prev_mem = str(existing_row.get("memories_of_player") or "").strip()
                             combined_mem = f"{prev_mem} | [Screenplay Set]: {new_mem}".strip(" |") if prev_mem else f"[Screenplay Set]: {new_mem}"
                             if len(combined_mem) > 2000:
@@ -44093,11 +50689,8 @@ class CampaignDatabase:
                                 (combined_mem, existing_row["name"]),
                             )
                         else:
-                            cur.execute("""
-                                INSERT INTO multiverse_npcs (name, gender, voice_name, archetype, description, memories_of_player)
-                                VALUES (%s, %s, 'Gacrux', 'Multiverse Soundstage Spectator', 'Unattached multiverse traveller who watched a /screenplay shoot.', %s)
-                                ON DUPLICATE KEY UPDATE memories_of_player = VALUES(memories_of_player);
-                            """, (_clip(w_name, 128), infer_gender_from_text(w_name), f"[Screenplay Set]: {new_mem}"))
+                            # Do not auto-create rapport-bypassed multiverse travelers from /screenplay
+                            watching_mv_memories.pop(w_name, None)
                 conn.commit()
             finally:
                 conn.close()
@@ -44706,10 +51299,19 @@ class CampaignDatabase:
             combined_harness = "_No active unaddressed harness introspection notes recorded under the current application version yet._"
             combined_consistency = "_No active unaddressed consistency discrepancies recorded under the current application version yet._"
 
-        pos_dbg_rows = self.get_position_debug_logs_db(campaign_id=cid, limit=250)
+        pos_dbg_rows = self.get_position_debug_logs_db(
+            campaign_id=cid,
+            limit=250,
+            current_version_only=True,
+            current_app_version=cur_ver,
+            deduplicate=True,
+        )
         pos_dbg_summary = summarize_position_debug_logs_and_one_time_fix_conflicts(
             logs=pos_dbg_rows,
             current_location=self.get_current_location(cid),
+            current_version_only=True,
+            current_app_version=cur_ver,
+            deduplicate=True,
         )
         dbg_setting_val = str(self.get_setting("debug_logging", "off") or "off").strip().lower()
         dbg_is_enabled = dbg_setting_val in ("on", "true", "1", "yes", "enabled") or is_debug_logging_enabled()
@@ -44778,6 +51380,9 @@ class CampaignDatabase:
                 current_location=self.get_current_location(cid),
                 debug_enabled=dbg_is_enabled,
                 max_rows=80,
+                current_version_only=True,
+                current_app_version=cur_ver,
+                deduplicate=True,
             ),
             "",
         ])
@@ -45386,12 +51991,13 @@ class CampaignDatabase:
         if node_data.get("title") and node_data.get("summary") and str(node_data.get("title")) not in mem_text_val:
             mem_text_val = f"{node_data.get('title')}: {node_data.get('summary')}"
 
+        has_prev = isinstance(prev, dict)
         row_node: Dict[str, Any] = {
             "character_name": char_name,
             "memory_key": mem_key,
             "memory_text": mem_text_val,
             "strength": round(strength, 2),
-            "initial_strength": float(prev.get("initial_strength") if prev else round(strength, 2)),
+            "initial_strength": _safe_float(prev.get("initial_strength") if has_prev else None, round(strength, 2)),
             "is_permanent": is_perm,
             "formed": True,
             "memory_formation_disabled": False,
@@ -45404,12 +52010,27 @@ class CampaignDatabase:
             "event_tags": _merge_str_field("event_tags", "event"),
             "people_tags": _merge_str_field("people_tags", "associated_people", "people"),
             "location_tag": _clip(_merge_str_field("location_tag", "associated_locations", "location"), 128),
-            "recorded_at_hours": float(node_data.get("recorded_at_hours") if node_data.get("recorded_at_hours") is not None else (prev.get("recorded_at_hours") if prev else cur_hrs)),
-            "recorded_game_datetime": str(prev.get("recorded_game_datetime") if (prev and not node_data.get("recorded_game_datetime")) else cur_dt),
-            "recorded_turn": int(prev.get("recorded_turn") if (prev and node_data.get("recorded_turn") is None) else cur_turn),
-            "timeline_iteration": int(prev.get("timeline_iteration") if (prev and node_data.get("timeline_iteration") is None) else cur_iter),
+            "recorded_at_hours": _safe_float(
+                node_data.get("recorded_at_hours")
+                if node_data.get("recorded_at_hours") is not None
+                else (prev.get("recorded_at_hours") if has_prev else cur_hrs),
+                cur_hrs,
+            ),
+            "recorded_game_datetime": str(
+                prev.get("recorded_game_datetime")
+                if (has_prev and prev.get("recorded_game_datetime") and not node_data.get("recorded_game_datetime"))
+                else cur_dt
+            ),
+            "recorded_turn": _safe_int(
+                prev.get("recorded_turn") if (has_prev and node_data.get("recorded_turn") is None) else cur_turn,
+                cur_turn,
+            ),
+            "timeline_iteration": _safe_int(
+                prev.get("timeline_iteration") if (has_prev and node_data.get("timeline_iteration") is None) else cur_iter,
+                cur_iter,
+            ),
             "last_recalled_hours": cur_hrs,
-            "recall_count": int(prev.get("recall_count") or 1) + (1 if prev else 0),
+            "recall_count": (_safe_int(prev.get("recall_count"), 1) + 1) if has_prev else 1,
         }
 
         conn = self._get_connection(use_db=True)
@@ -45669,8 +52290,359 @@ class CampaignDatabase:
                 )
         return res
 
+    # =====================================================================
+    # SESSION #40: ANATOMICAL BODY-PART HEALTH, DAMAGE-TYPE TREATMENT &
+    # VITAL-ORGAN MORTALITY DATABASE METHODS
+    # =====================================================================
+
+    def get_character_body_parts(
+        self,
+        character_name: str,
+        campaign_id: Optional[int] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        Session #40: Loads the 16-part anatomical body-part health dictionary for `character_name`
+        from `character_body_parts` (or initializes defaults if not yet persisted).
+        """
+        cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        c_name = _clip(str(character_name or self.get_protagonist_name(cid) or "Protagonist").strip(), 128)
+        rows: List[Dict[str, Any]] = []
+        conn = self._get_connection(use_db=True)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM character_body_parts WHERE campaign_id = %s AND LOWER(character_name) = LOWER(%s);",
+                    (cid, c_name),
+                )
+                rows = list(cur.fetchall() or [])
+        except Exception:
+            rows = []
+        finally:
+            conn.close()
+
+        if not rows:
+            return create_default_character_body_parts_profile(c_name)
+        profile_map: Dict[str, Any] = {}
+        for r in rows:
+            pk = str(r.get("part_key") or "").strip().lower()
+            if pk:
+                profile_map[pk] = dict(r)
+        return normalize_character_body_parts_profile(profile_map, character_name=c_name)
+
+    def get_all_characters_body_parts_map(
+        self,
+        campaign_id: Optional[int] = None,
+    ) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """
+        Session #40: Returns `{character_name: {part_key: part_record}}` for all tracked characters
+        in the campaign.
+        """
+        cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        rows: List[Dict[str, Any]] = []
+        conn = self._get_connection(use_db=True)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM character_body_parts WHERE campaign_id = %s ORDER BY character_name ASC, part_key ASC;",
+                    (cid,),
+                )
+                rows = list(cur.fetchall() or [])
+        except Exception:
+            rows = []
+        finally:
+            conn.close()
+
+        by_char_raw: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            cn = str(r.get("character_name") or "").strip()
+            pk = str(r.get("part_key") or "").strip().lower()
+            if cn and pk:
+                by_char_raw.setdefault(cn, {})[pk] = dict(r)
+
+        out: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for cn, pmap in by_char_raw.items():
+            out[cn] = normalize_character_body_parts_profile(pmap, character_name=cn)
+        return out
+
+    def upsert_character_body_parts(
+        self,
+        character_name: str,
+        body_parts: Any,
+        campaign_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Session #40: Persists a character's 16 anatomical body-part health records into
+        `character_body_parts`, updates `people.body_parts_health_json` and
+        `people.anatomical_impairments_summary`, scrubs stale untreated-injury prose from
+        `people.description`/`current_activity` when stabilized, and synchronizes an
+        `'Anatomical Recovery'` record in `biological_lifecycles`.
+        """
+        cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        c_name = _clip(str(character_name or self.get_protagonist_name(cid) or "Protagonist").strip(), 128)
+        norm_parts = normalize_character_body_parts_profile(body_parts, character_name=c_name)
+        eval_res = compute_anatomical_abilities_and_impairments(norm_parts, character_name=c_name)
+        summary_str = str(eval_res.get("overall_anatomical_status") or "Healthy")
+        impairments_list = list(eval_res.get("active_impairments") or [])
+        impairments_txt = " | ".join(impairments_list) if impairments_list else "None (All anatomical body parts functional)"
+        serialized_parts = json.dumps(norm_parts, ensure_ascii=False, default=str)
+
+        damaged_parts = [p for p in norm_parts.values() if float(p.get("health_pct", 100.0)) < 100.0]
+        all_damaged_stabilized = bool(damaged_parts) and all(bool(p.get("is_stabilized", True)) for p in damaged_parts)
+        active_treatments = [
+            f"{p.get('display_name')}: {p.get('active_treatment')}"
+            for p in damaged_parts
+            if str(p.get("active_treatment") or "").strip()
+        ]
+        active_treatment_summary = "; ".join(active_treatments)
+        min_part_health = min((float(p.get("health_pct", 100.0)) for p in norm_parts.values()), default=100.0)
+
+        conn = self._get_connection(use_db=True)
+        try:
+            with conn.cursor() as cur:
+                for pk, p in norm_parts.items():
+                    cur.execute(
+                        """
+                        INSERT INTO character_body_parts (
+                            campaign_id, character_name, part_key, display_name, category,
+                            health_pct, damage_type, severity_tier, is_vital_for_life,
+                            vital_survival_turns, mortality_turns_remaining, is_stabilized,
+                            active_treatment, treatment_effectiveness, recovery_rate_per_hour,
+                            recovery_floor_pct, functional_impairment, last_treated_turn
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON DUPLICATE KEY UPDATE
+                            display_name = VALUES(display_name),
+                            category = VALUES(category),
+                            health_pct = VALUES(health_pct),
+                            damage_type = VALUES(damage_type),
+                            severity_tier = VALUES(severity_tier),
+                            is_vital_for_life = VALUES(is_vital_for_life),
+                            vital_survival_turns = VALUES(vital_survival_turns),
+                            mortality_turns_remaining = VALUES(mortality_turns_remaining),
+                            is_stabilized = VALUES(is_stabilized),
+                            active_treatment = VALUES(active_treatment),
+                            treatment_effectiveness = VALUES(treatment_effectiveness),
+                            recovery_rate_per_hour = VALUES(recovery_rate_per_hour),
+                            recovery_floor_pct = GREATEST(recovery_floor_pct, VALUES(recovery_floor_pct)),
+                            functional_impairment = VALUES(functional_impairment),
+                            last_treated_turn = GREATEST(last_treated_turn, VALUES(last_treated_turn));
+                        """,
+                        (
+                            cid,
+                            c_name,
+                            _clip(pk, 64),
+                            _clip(str(p.get("display_name") or pk), 128),
+                            _clip(str(p.get("category") or "limb"), 64),
+                            float(p.get("health_pct", 100.0)),
+                            _clip(str(p.get("damage_type") or "none"), 64),
+                            _clip(str(p.get("severity_tier") or "Healthy"), 32),
+                            1 if p.get("is_vital_for_life") else 0,
+                            int(p.get("vital_survival_turns") or 0),
+                            p.get("mortality_turns_remaining"),
+                            1 if p.get("is_stabilized", True) else 0,
+                            str(p.get("active_treatment") or ""),
+                            float(p.get("treatment_effectiveness") or 0.0),
+                            float(p.get("recovery_rate_per_hour") or 0.0),
+                            float(p.get("recovery_floor_pct") or 0.0),
+                            str(p.get("functional_impairment") or ""),
+                            int(p.get("last_treated_turn") or 0),
+                        ),
+                    )
+                try:
+                    cur.execute(
+                        "SELECT person_id, description, current_activity, current_ongoing_action, disposition FROM people WHERE campaign_id = %s AND LOWER(name) = LOWER(%s);",
+                        (cid, c_name),
+                    )
+                    health_stage = str(eval_res.get("health_condition_stage") or "Healthy_Restored")
+                    for prow in (cur.fetchall() or []):
+                        p_id = prow.get("person_id")
+                        p_desc = str(prow.get("description") or "")
+                        p_act = str(prow.get("current_activity") or "")
+                        p_ong = str(prow.get("current_ongoing_action") or "")
+                        p_disp = str(prow.get("disposition") or "")
+                        if all_damaged_stabilized or not damaged_parts:
+                            p_desc = scrub_stale_untreated_injury_from_npc_text(p_desc, eval_res, character_name=c_name)
+                            p_act = scrub_stale_untreated_injury_from_npc_text(p_act, eval_res, character_name=c_name)
+                            p_ong = scrub_stale_untreated_injury_from_npc_text(p_ong, eval_res, character_name=c_name)
+                            p_disp = scrub_stale_untreated_injury_from_npc_text(p_disp, eval_res, character_name=c_name)
+                        cur.execute(
+                            "UPDATE people SET body_parts_health_json = %s, anatomical_impairments_summary = %s, description = %s, current_activity = %s, current_ongoing_action = %s, disposition = %s WHERE person_id = %s;",
+                            (serialized_parts, f"{summary_str} (Stage: {health_stage}) | {impairments_txt}", p_desc, p_act, p_ong, _clip(p_disp, 128), p_id),
+                        )
+                    # Session #43 Cross-Table Health Condition State Synchronization:
+                    # When all body parts are stabilized and min_part_health >= 85% (Convalescent_Improving or Healthy_Restored),
+                    # automatically clear any lingering non-coma timed conditions for this character so they are not reported as unhealthy.
+                    if (all_damaged_stabilized or not damaged_parts) and min_part_health >= 85.0:
+                        cur.execute(
+                            """
+                            UPDATE character_timed_conditions
+                            SET stage = 'Cleared',
+                                remaining_turns = 0,
+                                remaining_hours = 0.0,
+                                is_cleared = 1
+                            WHERE campaign_id = %s
+                              AND LOWER(character_name) = LOWER(%s)
+                              AND is_cleared = 0;
+                            """,
+                            (cid, c_name),
+                        )
+                except Exception:
+                    pass
+                try:
+                    health_stage = str(eval_res.get("health_condition_stage") or "Healthy_Restored")
+                    cur.execute(
+                        """
+                        INSERT INTO biological_lifecycles (
+                            campaign_id, entity_name, species, lifecycle_type, age_years,
+                            expected_lifespan_years, life_stage, anatomical_recovery_state,
+                            active_medical_treatment, recovery_progress_pct, notes
+                        ) VALUES (%s, %s, 'Human', 'Anatomical Recovery', 28.0, 80.0, 'Adult', %s, %s, %s, %s)
+                        ON DUPLICATE KEY UPDATE
+                            anatomical_recovery_state = VALUES(anatomical_recovery_state),
+                            active_medical_treatment = VALUES(active_medical_treatment),
+                            recovery_progress_pct = VALUES(recovery_progress_pct),
+                            notes = VALUES(notes);
+                        """,
+                        (
+                            cid,
+                            c_name,
+                            _clip(f"{summary_str} ({health_stage})", 64),
+                            active_treatment_summary,
+                            round(min_part_health, 2),
+                            f"Anatomical Status: {summary_str} | Health Stage: {health_stage} | Impairments: {impairments_txt}",
+                        ),
+                    )
+                except Exception:
+                    pass
+            conn.commit()
+        finally:
+            conn.close()
+        return eval_res
+
+    def ensure_character_body_parts_initialized(
+        self,
+        campaign_id: Optional[int] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        Session #40: Ensures the Protagonist and all active NPCs in `people` have initialized
+        16-part anatomical profiles in `character_body_parts`, seeding any inferred injuries/treatments
+        from `people.description`, `injuries_and_diseases`, or `character_timed_conditions`.
+        """
+        cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        existing_map = self.get_all_characters_body_parts_map(campaign_id=cid)
+        people_rows = self.get_people(campaign_id=cid)
+        pc_name = self.get_protagonist_name(cid) or "Protagonist"
+        names_to_check: List[Tuple[str, str]] = [(pc_name, "")]
+        for pr in people_rows:
+            nm = str(pr.get("name") or "").strip()
+            if nm and nm.lower() not in ("narrator", "subconscious", "the narrator (subconscious)"):
+                blob = f"{pr.get('description', '')} {pr.get('current_activity', '')} {pr.get('current_ongoing_action', '')}"
+                names_to_check.append((nm, blob))
+
+        cur_turn = max(1, self.get_current_turn_number(cid))
+        out_evals: Dict[str, Dict[str, Any]] = {}
+        for char_nm, char_blob in names_to_check:
+            matched_existing = None
+            for ex_k, ex_v in existing_map.items():
+                if ex_k.lower() == char_nm.lower():
+                    matched_existing = ex_v
+                    break
+            if matched_existing is not None:
+                out_evals[char_nm] = compute_anatomical_abilities_and_impairments(matched_existing, character_name=char_nm)
+                continue
+            prof = create_default_character_body_parts_profile(char_nm)
+            # If an NPC's existing description mentions glucose drip / neural concussion / treatment, seed it stabilized
+            low_b = char_blob.lower()
+            if "glucose" in low_b or "hypoglycem" in low_b or "metabolic" in low_b:
+                prof = inflict_anatomical_body_part_damage(
+                    prof,
+                    part_key="stomach_viscera",
+                    damage_amount=22.0,
+                    damage_type="metabolic_glucose_depletion",
+                    character_name=char_nm,
+                )["body_parts"]
+                prof = apply_medical_treatment_to_character_body_parts(
+                    prof,
+                    treatment_description="intravenous glucose drip and electrolyte replenishment",
+                    target_part_keys=["stomach_viscera"],
+                    medic_skill_proficiency=95.0,
+                    current_turn=cur_turn,
+                    character_name=char_nm,
+                )["body_parts"]
+            if "concuss" in low_b or "neural" in low_b or "white_out" in low_b:
+                prof = inflict_anatomical_body_part_damage(
+                    prof,
+                    part_key="brain",
+                    damage_amount=18.0,
+                    damage_type="neural_concussive_trauma",
+                    character_name=char_nm,
+                )["body_parts"]
+                prof = apply_medical_treatment_to_character_body_parts(
+                    prof,
+                    treatment_description="neuro-stabilizer cortical damper and Intensive Care Unit monitoring",
+                    target_part_keys=["brain"],
+                    medic_skill_proficiency=95.0,
+                    current_turn=cur_turn,
+                    character_name=char_nm,
+                )["body_parts"]
+            out_evals[char_nm] = self.upsert_character_body_parts(char_nm, prof, campaign_id=cid)
+        return out_evals
+
+    def reconcile_and_tick_character_anatomical_health_on_turn(
+        self,
+        player_input: str = "",
+        raw_narrative: str = "",
+        elapsed_hours: float = 0.25,
+        campaign_id: Optional[int] = None,
+    ) -> List[str]:
+        """
+        Session #40: Extracts any new anatomical body-part injuries or medical treatments from the turn,
+        evaluates treatment effectiveness against each body part's specific `damage_type`, locks the
+        monotonic recovery floor (`recovery_floor_pct`), and ticks stabilized recovery & vital-organ
+        mortality countdowns across all tracked characters.
+        """
+        cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        self.ensure_character_body_parts_initialized(campaign_id=cid)
+        all_profiles = self.get_all_characters_body_parts_map(campaign_id=cid)
+        people_rows = self.get_people(campaign_id=cid)
+        pc_name = self.get_protagonist_name(cid) or "Mortimer Kramer"
+        cur_turn = max(1, self.get_current_turn_number(cid))
+
+        skills = self.get_skills(cid) or []
+        med_prof = 85.0
+        for sk in skills:
+            sk_nm = str(sk.get("skill_name") or "").lower()
+            if any(k in sk_nm for k in ("medic", "surg", "first aid", "triage", "doctor", "biology", "trauma")):
+                med_prof = max(med_prof, _safe_float(sk.get("proficiency"), 85.0))
+
+        rec = extract_and_reconcile_turn_anatomical_injuries_and_treatments(
+            player_input=player_input,
+            narrative_text=raw_narrative,
+            all_characters_body_parts=all_profiles,
+            people_rows=people_rows,
+            protagonist_name=pc_name,
+            medic_skill_proficiency=med_prof,
+            elapsed_hours=max(0.05, float(elapsed_hours or 0.25)),
+            current_turn=cur_turn,
+        )
+        updated_map = rec.get("updated_characters_body_parts") or {}
+        for c_nm, c_parts in updated_map.items():
+            self.upsert_character_body_parts(c_nm, c_parts, campaign_id=cid)
+        return list(rec.get("turn_alerts") or [])
+
     def export_full_state(self) -> dict:
         cid = self.get_active_campaign_id()
+        cur_mut_seq = getattr(self, "_state_mutation_seq", 0)
+        cached_bundle = getattr(self, "_cached_export_full_state", None)
+        if (
+            isinstance(cached_bundle, tuple)
+            and len(cached_bundle) == 4
+            and cached_bundle[0] == cid
+            and cached_bundle[1] == cur_mut_seq
+            and (time.monotonic() - cached_bundle[2]) <= 1.5
+            and not getattr(self, "_in_export_full_state_reconcile", False)
+        ):
+            return copy.deepcopy(cached_bundle[3])
+
         pre_export_loc = self.get_current_location(cid, log_read=False)
         if not getattr(self, "_in_export_full_state_reconcile", False):
             self._in_export_full_state_reconcile = True
@@ -45699,9 +52671,17 @@ class CampaignDatabase:
         conn = self._get_connection(use_db=True)
         try:
             with conn.cursor() as cur:
-                cur.execute("SELECT state_key, state_value FROM world_state ORDER BY state_key;")
+                cur.execute(
+                    "SELECT state_key, state_value FROM world_state WHERE campaign_id = %s ORDER BY state_key;",
+                    (cid,),
+                )
                 world_state = cur.fetchall()
-                cur.execute("SELECT name, region, status, description, is_locked, coord_x, coord_y, coord_z, parent_vehicle, is_vehicle, is_destroyed, is_flooded, destruction_reason, owner_faction, access_policy FROM locations ORDER BY name;")
+                cur.execute(
+                    "SELECT name, region, status, description, is_locked, coord_x, coord_y, coord_z, parent_vehicle, "
+                    "is_vehicle, is_destroyed, is_flooded, destruction_reason, owner_faction, access_policy "
+                    "FROM locations WHERE campaign_id = %s ORDER BY name;",
+                    (cid,),
+                )
                 locations = cur.fetchall()
                 cur.execute(
                     "SELECT name, character_uid, first_known_name, aliases_json, gender, voice_name, role, "
@@ -45714,36 +52694,48 @@ class CampaignDatabase:
                     "pre_retirement_actions_json, has_mind_reading, has_met_current_pc, "
                     "remembers_timeloop, loop_awareness_reveal_state, "
                     "is_hibernating, hibernation_reason, wake_condition, group_key "
-                    "FROM people ORDER BY name;"
+                    "FROM people WHERE campaign_id = %s ORDER BY name;",
+                    (cid,),
                 )
                 people = cur.fetchall()
                 cur.execute(
                     "SELECT name, category, quantity, container_scope, holder_or_location, status, "
                     "description, is_quest_critical, COALESCE(filter_capacity, 1.0) AS filter_capacity, "
                     "zero_qty_turns, is_archived "
-                    "FROM items ORDER BY container_scope, name;"
+                    "FROM items WHERE campaign_id = %s ORDER BY container_scope, name;",
+                    (cid,),
                 )
                 items = cur.fetchall()
                 cur.execute(
                     "SELECT event_id, title, location, summary, is_locked, is_archived, recorded_turn "
-                    "FROM events ORDER BY event_id ASC;"
+                    "FROM events WHERE campaign_id = %s ORDER BY event_id ASC;",
+                    (cid,),
                 )
                 events = cur.fetchall()
 
                 # Session #10 Auto-Anchor Invariant: Ensure `world_state.current_location` and every active
                 # character's `people.location` has a concrete, mutable row in `locations` (`[MODULE: ATLAS]`)
-                # so no room (e.g. 'Stabilization Ward') ever exists only as a string in `people` without a mutable location status.
                 known_loc_names_low = {str(lr.get("name") or "").strip().lower() for lr in (locations or []) if isinstance(lr, dict)}
                 candidate_locs: List[str] = []
                 for ws_r in (world_state or []):
                     if isinstance(ws_r, dict) and ws_r.get("state_key") == "current_location":
                         v_loc = scrub_stale_timestamps_from_text(str(ws_r.get("state_value") or "").strip())
-                        if v_loc and not is_placeholder_location(v_loc):
+                        if (
+                            v_loc
+                            and not is_placeholder_location(v_loc)
+                            and is_valid_spatial_location_candidate(v_loc)
+                            and not is_corrupted_or_non_spatial_location(v_loc)
+                        ):
                             candidate_locs.append(v_loc)
                 for p_r in (people or []):
                     if isinstance(p_r, dict):
                         p_loc = scrub_stale_timestamps_from_text(str(p_r.get("location") or "").strip())
-                        if p_loc and not is_placeholder_location(p_loc):
+                        if (
+                            p_loc
+                            and not is_placeholder_location(p_loc)
+                            and is_valid_spatial_location_candidate(p_loc)
+                            and not is_corrupted_or_non_spatial_location(p_loc)
+                        ):
                             candidate_locs.append(p_loc)
                 inserted_any_loc = False
                 for c_loc in candidate_locs:
@@ -45764,10 +52756,21 @@ class CampaignDatabase:
                             pass
                 if inserted_any_loc:
                     conn.commit()
-                    cur.execute("SELECT name, region, status, description, is_locked, coord_x, coord_y, coord_z, parent_vehicle, is_vehicle, is_destroyed, is_flooded, destruction_reason, owner_faction, access_policy FROM locations ORDER BY name;")
+                    cur.execute(
+                        "SELECT name, region, status, description, is_locked, coord_x, coord_y, coord_z, parent_vehicle, "
+                        "is_vehicle, is_destroyed, is_flooded, destruction_reason, owner_faction, access_policy "
+                        "FROM locations WHERE campaign_id = %s ORDER BY name;",
+                        (cid,),
+                    )
                     locations = cur.fetchall()
 
-                return {
+                char_body_parts_map = self.get_all_characters_body_parts_map(campaign_id=cid)
+                char_anat_evals = {
+                    cn: compute_anatomical_abilities_and_impairments(cparts, character_name=cn)
+                    for cn, cparts in char_body_parts_map.items()
+                }
+
+                result_state = {
                     "campaign": self.get_active_campaign_meta(),
                     "world_clock": self.get_world_clock(cid),
                     "synapse_anchors": self.get_synapse_anchors(limit=5, campaign_id=cid),
@@ -45806,8 +52809,22 @@ class CampaignDatabase:
                     "character_timed_conditions": self.get_character_timed_conditions(include_cleared=False, campaign_id=cid),
                     "tactical_preparedness_orders": self.get_tactical_preparedness_orders(active_only=True, campaign_id=cid),
                     "scene_milestones": self.get_scene_milestones(campaign_id=cid),
-                    "position_debug_logs": self.get_position_debug_logs_db(campaign_id=cid, limit=250),
+                    "position_debug_logs": self.get_position_debug_logs_db(
+                        campaign_id=cid,
+                        limit=250,
+                        current_version_only=True,
+                        deduplicate=True,
+                    ),
+                    "character_body_parts": char_body_parts_map,
+                    "character_anatomical_evaluations": char_anat_evals,
                 }
+                self._cached_export_full_state = (
+                    cid,
+                    getattr(self, "_state_mutation_seq", 0),
+                    time.monotonic(),
+                    copy.deepcopy(result_state),
+                )
+                return result_state
         finally:
             conn.close()
 
@@ -45918,10 +52935,16 @@ class CampaignDatabase:
         default: str = "",
         campaign_id: Optional[int] = None,
     ) -> str:
+        cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
         conn = self._get_connection(use_db=True)
         try:
             with conn.cursor() as cur:
-                cur.execute("SELECT state_value FROM world_state WHERE state_key = %s;", (_clip(key, 128),))
+                cur.execute(
+                    "SELECT state_value FROM world_state "
+                    "WHERE campaign_id IN (%s, 0) AND state_key = %s "
+                    "ORDER BY (campaign_id = %s) DESC LIMIT 1;",
+                    (cid, _clip(key, 128), cid),
+                )
                 row = cur.fetchone()
                 return row["state_value"] if row else default
         finally:
@@ -45966,6 +52989,7 @@ class CampaignDatabase:
                     else:
                         raise
             conn.commit()
+            self._bump_state_mutation_seq()
         finally:
             conn.close()
         return val_str
@@ -46012,14 +53036,28 @@ class CampaignDatabase:
                 camp.get("antagonist_name", ""),
                 camp.get("antagonist_established"),
             )
-            antag_stat_raw = str(camp.get("antagonist_status") or "Active").strip()
-            antag_is_deceased = antag_stat_raw.upper() in (
-                "DECEASED", "DEAD", "DEFEATED", "RECYCLED", "NEUTRALIZED",
-                "ELIMINATED", "DISABLED", "PERMANENTLY_DISABLED", "BEFRIENDED", "INACTIVE",
+            antag_nm_hdr_low = str(camp.get("antagonist_name") or "").strip().lower()
+            antag_person_hdr = next(
+                (
+                    pr for pr in (state.get("people") or [])
+                    if isinstance(pr, dict) and (
+                        (antag_nm_hdr_low and str(pr.get("name") or "").strip().lower() == antag_nm_hdr_low)
+                        or "antagonist" in str(pr.get("role") or "").lower()
+                    )
+                ),
+                None,
             )
+            antag_stat_raw = str(camp.get("antagonist_status") or "Active").strip()
+            antag_neut_hdr = classify_antagonist_neutralization_state(
+                status_text=antag_stat_raw,
+                person_row=antag_person_hdr,
+            )
+            antag_is_deceased = bool(antag_neut_hdr["is_permanently_eliminated"])
+            antag_is_incapacitated = bool(antag_neut_hdr["is_incapacitated"])
+            antag_is_neutralized = bool(antag_neut_hdr["is_neutralized"])
             above_std = is_difficulty_above_standard(canon_diff_hdr)
-            hostilities_on = False if antag_is_deceased else (True if above_std else bool(camp.get("antagonist_hostilities_active", False)))
-            anger_turns_hdr = 0 if antag_is_deceased else self.get_antagonist_anger_turns()
+            hostilities_on = False if antag_is_neutralized else (True if above_std else bool(camp.get("antagonist_hostilities_active", False)))
+            anger_turns_hdr = 0 if antag_is_neutralized else self.get_antagonist_anger_turns()
             diff_prof_hdr = get_difficulty_level_profile(
                 canon_diff_hdr,
                 hostilities_active=hostilities_on,
@@ -46048,9 +53086,14 @@ class CampaignDatabase:
                 )
             if antag_is_deceased:
                 lines.append(
-                    f"- **Antagonist Hostilities State**: TERMINATED — ANTAGONIST {antag_stat_raw.upper()} "
-                    f"({camp.get('antagonist_name') or 'The Rival'} has been permanently defeated/eliminated. "
+                    f"- **Antagonist Hostilities State**: TERMINATED — ANTAGONIST {antag_neut_hdr['canonical_status']} "
+                    f"({camp.get('antagonist_name') or 'Primary Antagonist'} has been permanently defeated/eliminated. "
                     f"Do NOT treat them as an active threat or generate pre-demise horror briefings!)"
+                )
+            elif antag_is_incapacitated:
+                lines.append(
+                    f"- **Antagonist Hostilities State**: HALTED — ANTAGONIST INCAPACITATED / CONTAINED (`{antag_neut_hdr['canonical_status']}`) "
+                    f"({camp.get('antagonist_name') or 'Primary Antagonist'} is incapacitated and incapable of acting, plotting, or causing environmental horror regressions!)"
                 )
             elif hostilities_on:
                 hostile_mode_note = (
@@ -46135,12 +53178,24 @@ class CampaignDatabase:
                 camp.get("antagonist_established"),
             )
             antag_stat_raw = str(camp.get("antagonist_status") or "Active").strip()
-            antag_is_deceased = antag_stat_raw.upper() in (
-                "DECEASED", "DEAD", "DEFEATED", "RECYCLED", "NEUTRALIZED",
-                "ELIMINATED", "DISABLED", "PERMANENTLY_DISABLED", "BEFRIENDED", "INACTIVE",
+            antag_nm_mid_low = str(camp.get("antagonist_name") or "").strip().lower()
+            antag_person_mid = next(
+                (
+                    pr for pr in (state.get("people") or [])
+                    if isinstance(pr, dict) and (
+                        (antag_nm_mid_low and str(pr.get("name") or "").strip().lower() == antag_nm_mid_low)
+                        or "antagonist" in str(pr.get("role") or "").lower()
+                    )
+                ),
+                None,
             )
+            antag_neut_mid = classify_antagonist_neutralization_state(
+                status_text=antag_stat_raw,
+                person_row=antag_person_mid,
+            )
+            antag_is_neutralized_mid = bool(antag_neut_mid["is_neutralized"])
             above_std = is_difficulty_above_standard(camp.get("difficulty", "Standard"))
-            hostilities_on = False if antag_is_deceased else (True if above_std else bool(camp.get("antagonist_hostilities_active", False)))
+            hostilities_on = False if antag_is_neutralized_mid else (True if above_std else bool(camp.get("antagonist_hostilities_active", False)))
             trig_act = str(camp.get("antagonist_trigger_action") or "").strip()
             afocus = compute_antagonist_focus_and_posture(
                 int(camp.get("antagonist_focus") if camp.get("antagonist_focus") is not None else 45),
@@ -46150,12 +53205,22 @@ class CampaignDatabase:
                 hostilities_active=hostilities_on,
                 difficulty=camp.get("difficulty") or "Standard",
                 trigger_action=trig_act,
-                antagonist_anger_turns=0 if antag_is_deceased else self.get_antagonist_anger_turns(),
+                antagonist_anger_turns=0 if antag_is_neutralized_mid else self.get_antagonist_anger_turns(),
                 antagonist_status=antag_stat_raw,
+                antagonist_person_row=antag_person_mid,
+            )
+            host_label = (
+                "TERMINATED_DECEASED"
+                if antag_neut_mid["is_permanently_eliminated"]
+                else (
+                    "HALTED_INCAPACITATED"
+                    if antag_neut_mid["is_incapacitated"]
+                    else ("ACTIVE" if hostilities_on else "GRACE_PERIOD_NON_HOSTILE")
+                )
             )
             lines.append(
-                f"- **Antagonist Focus & Status**: Status={antag_stat_raw} | "
-                f"Established={antag_est} | Hostilities={'TERMINATED_DECEASED' if antag_is_deceased else ('ACTIVE' if hostilities_on else 'GRACE_PERIOD_NON_HOSTILE')} | "
+                f"- **Antagonist Focus & Status**: Status={antag_neut_mid['canonical_status']} | "
+                f"Established={antag_est} | Hostilities={host_label} | "
                 f"Focus={afocus['effective_focus']}/100 ({afocus['priority']}) | Busy With={afocus['busy_with']} | Posture={afocus['recommended_posture']}"
             )
 
@@ -46628,44 +53693,95 @@ class CampaignDatabase:
                     lines.append(f"  * **[ACTIVE DREAM REPLAY (VIVID & DISTORTED, P=w²)]**: {dream_info['dream_narrative']}")
 
 
-        lines.append("\n## Multiverse Recurring Entities (Recognize the Player Across Campaigns)")
-        for mv in state["multiverse_npcs"]:
+        compact_sync_mode = bool(getattr(self, "_compact_sync_context_mode", False))
+        present_people_names_low = {
+            str(p.get("name") or "").strip().lower()
+            for p in (state.get("people") or [])
+            if str(p.get("location") or "").strip().lower() == str(cur_pc_loc or "").strip().lower()
+        }
+        if not compact_sync_mode:
             lines.append(
-                f"- **{mv['name']}** ({mv.get('gender', 'Female')} | "
-                f"{mv['archetype']}): {mv['description']} | Memory: {mv['memories_of_player']}"
+                "\n## Multiverse Recurring Entities (STRICT RARITY GATE: Avg 1/1000 Pure Chance Managed by Engine — "
+                "DO NOT Introduce Off-Screen Travelers Unprompted; Set `is_multiverse_traveler=True` ONLY if Present On-Screen)"
             )
-
+            on_screen_mvs = [
+                mv for mv in (state.get("multiverse_npcs") or [])
+                if str(mv.get("name") or "").strip().lower() in present_people_names_low
+            ]
+            if not on_screen_mvs:
+                lines.append(
+                    "- (No interdimensional travelers are currently on-screen at this location. "
+                    "Do NOT spontaneously introduce or name any off-screen multiverse traveler unless an explicit "
+                    "`[ACTIVE MULTIVERSE TRAVELER ENCOUNTER DIRECTIVE]` block appears at the bottom of this prompt!)"
+                )
+            else:
+                for mv in on_screen_mvs:
+                    mem_summary = (
+                        "AMNESIAC ACROSS WORLDS — Does NOT remember or recognize the player!"
+                        if not bool(mv.get("remembers_player_across_worlds", True))
+                        else str(mv.get("memories_of_player") or "")
+                    )
+                    lines.append(
+                        f"- **{mv['name']}** ({mv.get('gender', 'Unknown')} | Power: {mv.get('power_tier', 'varied')} | "
+                        f"Omniscience: {mv.get('omniscience_level', 'varied')} | Rapport: {mv.get('rapport_status', 'stranger')} | "
+                        f"{mv['archetype']}): {mv['description']} | Memory: {mem_summary}"
+                    )
 
         lines.append("\n## World State")
+        latent_devil_json = ""
         for ws in state["world_state"]:
-            if ws.get("state_key") in (
+            ws_k = ws.get("state_key")
+            if ws_k == "latent_sly_devil_wish_downsides_json":
+                latent_devil_json = str(ws.get("state_value") or "")
+                continue
+            if ws_k in (
                 "pending_simultaneous_occurrences_json",
                 "completed_environmental_transitions_json",
                 "active_screenplay_movie_set_json",
                 "active_analysis_pseudoworld_json",
             ):
                 continue
-            lines.append(f"- **{ws['state_key']}**: {ws['state_value']}")
+            lines.append(f"- **{ws_k}**: {ws['state_value']}")
+        if not compact_sync_mode and latent_devil_json:
+            try:
+                latent_pacts = json.loads(latent_devil_json)
+                if isinstance(latent_pacts, list) and latent_pacts:
+                    lines.append(
+                        "\n## [COVERT GM DIRECTIVE — LATENT SLY DEVIL WISH DOWNSIDES (UNFOLD GRADUALLY & ORGANICALLY)]"
+                    )
+                    for lp in latent_pacts[-3:]:
+                        imp_note = (
+                            f" (granted while impersonating Disguised Genie `{lp.get('impersonated_genie')}`)"
+                            if lp.get("impersonated_genie")
+                            else ""
+                        )
+                        lines.append(
+                            f"- Sly Devil `{lp.get('devil_name')}`{imp_note} granted wish (`{lp.get('wish_context')}`) on `{lp.get('difficulty')}` difficulty -> "
+                            f"requires **{lp.get('required_downsides_count', 2)} total downside(s)**! Let subtle, ironic complications begin surfacing naturally without breaking continuity."
+                        )
+            except Exception:
+                pass
 
-        try:
-            dichot_ctx = reconcile_dichotomous_environmental_layering_and_fluid_drag(
-                current_location=cur_pc_loc,
-                world_state=state.get("world_state") or [],
-                ongoing_actions=state.get("ongoing_actions") or [],
-            )
-            if dichot_ctx.get("dichotomous_environment_prompt_directive"):
-                lines.append("\n" + dichot_ctx["dichotomous_environment_prompt_directive"])
-        except Exception:
-            pass
+        if not compact_sync_mode:
+            try:
+                dichot_ctx = reconcile_dichotomous_environmental_layering_and_fluid_drag(
+                    current_location=cur_pc_loc,
+                    world_state=state.get("world_state") or [],
+                    ongoing_actions=state.get("ongoing_actions") or [],
+                )
+                if dichot_ctx.get("dichotomous_environment_prompt_directive"):
+                    lines.append("\n" + dichot_ctx["dichotomous_environment_prompt_directive"])
+            except Exception:
+                pass
 
-        try:
-            env_epoch_ctx = self.reconcile_environmental_epoch_transition_and_state_lock(
-                campaign_id=cid,
-            )
-            if env_epoch_ctx.get("environmental_epoch_prompt_directive"):
-                lines.append("\n" + env_epoch_ctx["environmental_epoch_prompt_directive"])
-        except Exception:
-            pass
+            try:
+                env_epoch_ctx = self.reconcile_environmental_epoch_transition_and_state_lock(
+                    campaign_id=cid,
+                )
+                if env_epoch_ctx.get("environmental_epoch_prompt_directive"):
+                    lines.append("\n" + env_epoch_ctx["environmental_epoch_prompt_directive"])
+            except Exception:
+                pass
 
         try:
             ev_rec_ctx = self.reconcile_and_purge_prevented_or_resolved_scheduled_world_events(
@@ -46675,10 +53791,53 @@ class CampaignDatabase:
         except Exception:
             purged_ctx_ids = set()
 
+        evolved_epoch_ctx = detect_evolved_world_epoch_state(
+            world_setting=(camp.get("world_setting") if camp else "") or "",
+            world_state=state.get("world_state") or [],
+            existing_epochs=state.get("campaign_epochs") or [],
+            existing_milestones=state.get("scene_milestones") or [],
+            locations=state.get("locations") or [],
+        )
+        antag_neut_ctx = classify_antagonist_neutralization_state(
+            status_text=(camp.get("antagonist_status") if camp else "") or "Active",
+            person_row=next(
+                (
+                    pr for pr in (state.get("people") or [])
+                    if isinstance(pr, dict) and (
+                        (camp and str(camp.get("antagonist_name") or "").strip() and str(pr.get("name") or "").strip().lower() == str(camp.get("antagonist_name") or "").strip().lower())
+                        or "antagonist" in str(pr.get("role") or "").lower()
+                    )
+                ),
+                None,
+            ),
+        )
+        if not compact_sync_mode and (evolved_epoch_ctx.get("is_evolved_verdant_or_harmonized") or antag_neut_ctx.get("is_neutralized")):
+            lines.append(
+                "\n## [ACTIVE WORLD-STATE EPOCH & ANTI-REGRESSION ATMOSPHERE LOCK]\n"
+                + (
+                    f"- **Active Environmental Reality**: `{evolved_epoch_ctx.get('epoch_label')}` (verified across {', '.join(evolved_epoch_ctx.get('evidence_sources') or ['world_state'])}). "
+                    "Do NOT revert the station/world atmosphere to its former state of horror, visceral decay, or predatory biomass unless a brand-new on-screen cataclysm occurs!\n"
+                    if evolved_epoch_ctx.get("is_evolved_verdant_or_harmonized")
+                    else ""
+                )
+                + (
+                    f"- **Antagonist Neutralization Lock**: Primary antagonist `{(camp.get('antagonist_name') if camp else '') or 'Antagonist'}` is `{antag_neut_ctx['canonical_status']}` ({antag_neut_ctx['reason']}). "
+                    "They CANNOT orchestrate attacks, broadcasts, or environmental regressions while neutralized!"
+                    if antag_neut_ctx.get("is_neutralized")
+                    else ""
+                )
+            )
+
         active_sched_events = [
             wev for wev in (state.get("scheduled_world_events") or [])
             if str(wev.get("status") or "").strip().lower() not in SCHEDULED_EVENT_TERMINAL_STATUSES
             and _safe_int(wev.get("sched_event_id"), 0) not in purged_ctx_ids
+            and not is_incompatible_pre_epoch_horror_event(
+                wev,
+                epoch_info=evolved_epoch_ctx,
+                antag_info=antag_neut_ctx,
+                antagonist_name=(camp.get("antagonist_name") if camp else "") or "",
+            )
         ]
         if active_sched_events:
             lines.append("\n## Scheduled & Ongoing World Events (One-Off, Short-Term & Long-Term)")
@@ -46689,32 +53848,49 @@ class CampaignDatabase:
                     f"{wev['description_and_consequences']}"
                 )
 
-        # UPGRADE 6: Synapse-Anchor Hard-State Ledger (Coordinate, Credit & Bio Checkpoints)
-        lines.append("\n## Synapse-Anchor Hard-State Ledger (Immutable Coordinate, Credit & Biological Checkpoints)")
-        if not state.get("synapse_anchors"):
-            lines.append("- (No Epoch Synapse-Anchor checkpoint recorded yet; NPC coordinates remain locked below.)")
-        else:
-            latest_sa = state["synapse_anchors"][0]
-            sa_coord_ledger = str(latest_sa.get("coordinate_ledger") or "")
-            if cur_pc_loc and "rival's vault" not in cur_pc_loc.lower():
-                sa_coord_ledger = re.sub(
-                    r"(?:The\s+)?Rival's\s+(?:Vault|Sphere)(?:\s*-\s*Service\s+Access\s+Corridor)?",
-                    cur_pc_loc,
-                    sa_coord_ledger,
-                    flags=re.IGNORECASE,
+        if not compact_sync_mode:
+            # UPGRADE 6: Synapse-Anchor Hard-State Ledger (Coordinate, Credit & Bio Checkpoints)
+            lines.append("\n## Synapse-Anchor Hard-State Ledger (Immutable Coordinate, Credit & Biological Checkpoints)")
+            if not state.get("synapse_anchors"):
+                lines.append("- (No Epoch Synapse-Anchor checkpoint recorded yet; NPC coordinates remain locked below.)")
+            else:
+                latest_sa = state["synapse_anchors"][0]
+                sa_coord_ledger = str(latest_sa.get("coordinate_ledger") or "")
+                if cur_pc_loc and "rival's vault" not in cur_pc_loc.lower():
+                    sa_coord_ledger = re.sub(
+                        r"(?:The\s+)?Rival's\s+(?:Vault|Sphere)(?:\s*-\s*Service\s+Access\s+Corridor)?",
+                        cur_pc_loc,
+                        sa_coord_ledger,
+                        flags=re.IGNORECASE,
+                    )
+                lines.append(
+                    f"- **Latest Synapse-Anchor Checkpoint (#{latest_sa['anchor_id']} — {latest_sa['trigger_reason']} @ {latest_sa['world_clock_stamp']})**:\n"
+                    f"  * **Locked Credit & Financial Ledger**: {latest_sa['credits_ledger']}\n"
+                    f"  * **Locked NPC Coordinate Ledger**: {sa_coord_ledger}\n"
+                    f"  * **Locked Bio & Injury Baseline**: {latest_sa['injury_and_bio_ledger']}"
                 )
-            lines.append(
-                f"- **Latest Synapse-Anchor Checkpoint (#{latest_sa['anchor_id']} — {latest_sa['trigger_reason']} @ {latest_sa['world_clock_stamp']})**:\n"
-                f"  * **Locked Credit & Financial Ledger**: {latest_sa['credits_ledger']}\n"
-                f"  * **Locked NPC Coordinate Ledger**: {sa_coord_ledger}\n"
-                f"  * **Locked Bio & Injury Baseline**: {latest_sa['injury_and_bio_ledger']}"
-            )
 
         # =============================================================
         # MODULAR STATE ARCHITECTURE ([ACTORS], [ATLAS], [REGISTRY], [CHRONOS])
         # =============================================================
         active_modules = getattr(self, "_active_module_filter", None) or ["ACTORS", "ATLAS", "REGISTRY", "CHRONOS"]
         cur_clock_hrs = float(wc.get("total_elapsed_hours") or 0.0)
+        filter_text_ctx = str(
+            getattr(self, "_sync_transcript_filter_text", "")
+            or getattr(self, "_current_turn_onscreen_text", "")
+            or ""
+        )
+        filter_text_low = filter_text_ctx.lower()
+
+        # Precompute 1-hop connected locations from cur_pc_loc for hop-bounded scaling on large campaigns
+        one_hop_locs_low: Set[str] = {str(cur_pc_loc or "").strip().lower()}
+        for ed_row in (state.get("location_edges") or []):
+            fl = str(ed_row.get("from_location") or "").strip().lower()
+            tl = str(ed_row.get("to_location") or "").strip().lower()
+            if fl == str(cur_pc_loc or "").strip().lower() and tl:
+                one_hop_locs_low.add(tl)
+            elif tl == str(cur_pc_loc or "").strip().lower() and fl and ed_row.get("bidirectional", True):
+                one_hop_locs_low.add(fl)
 
         # 1. [MODULE: ACTORS]
         if "ACTORS" in active_modules:
@@ -46734,11 +53910,6 @@ class CampaignDatabase:
             except Exception:
                 slowed_int_cfg = DEFAULT_SLOWED_NPC_INTERVAL
 
-            filter_text_ctx = str(
-                getattr(self, "_sync_transcript_filter_text", "")
-                or getattr(self, "_current_turn_onscreen_text", "")
-                or ""
-            )
             actor_filter = filter_actors_for_llm_context_and_sync(
                 all_npcs=state["people"],
                 current_turn=cur_turn_num,
@@ -46747,7 +53918,30 @@ class CampaignDatabase:
                 transcript_or_input=filter_text_ctx,
             )
             prune_for_sync = bool(getattr(self, "_prune_skipped_actors_for_llm", False))
-            visible_actors = actor_filter["npcs_to_update"] if prune_for_sync else state["people"]
+            visible_actors = list(actor_filter["npcs_to_update"] if prune_for_sync else state["people"])
+            omitted_far_actors: List[str] = []
+            max_actor_detail = 22 if compact_sync_mode else 34
+            if len(visible_actors) > max_actor_detail:
+                prioritized_actors: List[Dict[str, Any]] = []
+                deferred_actors: List[Dict[str, Any]] = []
+                for cand_p in visible_actors:
+                    cp_nm = str(cand_p.get("name") or "").strip()
+                    cp_loc = str(cand_p.get("location") or "").strip().lower()
+                    is_prio = (
+                        cp_loc in one_hop_locs_low
+                        or bool(cand_p.get("is_important"))
+                        or (cp_nm and cp_nm.lower() in filter_text_low)
+                        or (cur_turn_num - _safe_int(cand_p.get("last_interaction_turn"), 0)) <= 8
+                    )
+                    if is_prio:
+                        prioritized_actors.append(cand_p)
+                    else:
+                        deferred_actors.append(cand_p)
+                kept_slots = max(0, max_actor_detail - len(prioritized_actors))
+                visible_actors = prioritized_actors + deferred_actors[:kept_slots]
+                omitted_far_actors = [
+                    f"{dp.get('name')} (@ {dp.get('location')})" for dp in deferred_actors[kept_slots:]
+                ]
             skipped_actor_names_low = {
                 str(sp.get("name") or "").strip().lower()
                 for sp in (actor_filter["skipped_slowed_npcs"] + actor_filter["skipped_hibernating_npcs"])
@@ -46790,9 +53984,9 @@ class CampaignDatabase:
                     else ""
                 )
                 grp_tag = f" [COLLECTIVE GROUP: {p['group_key']}]" if p.get("group_key") else ""
-                wants_s = f" | Wants/Goals: {p['backgrounds_and_wants']}" if p.get("backgrounds_and_wants") else ""
-                quirks_s = f" | Skills/Quirks: {p['skills_and_quirks']}" if p.get("skills_and_quirks") else ""
-                needs_s = f" | NPC Needs: {p['npc_needs_json']}" if (s_tier == "Active" and p.get("npc_needs_json")) else ""
+                wants_s = f" | Wants/Goals: {p['backgrounds_and_wants']}" if (not compact_sync_mode and p.get("backgrounds_and_wants")) else ""
+                quirks_s = f" | Skills/Quirks: {p['skills_and_quirks']}" if (not compact_sync_mode and p.get("skills_and_quirks")) else ""
+                needs_s = f" | NPC Needs: {p['npc_needs_json']}" if (not compact_sync_mode and s_tier == "Active" and p.get("npc_needs_json")) else ""
                 ret_dir = get_retired_pc_behavioral_directive(p, camp["character_name"] if camp else "")
                 ret_s = f" | {ret_dir}" if ret_dir else ""
                 hid_s = f" [HIDDEN STEALTH DC={p.get('stealth_dc', 50)}]" if p.get("is_hidden") else ""
@@ -46809,13 +54003,14 @@ class CampaignDatabase:
                     )
                     loop_npc_badge = f" [SURPRISE LOOP-AWARE NPC | Covert State: {cov_info['reveal_state']}]"
                     covert_dir_s = f" | {cov_info['behavior_directive']}"
+                desc_txt = _clip(str(p.get("description") or ""), 220) if compact_sync_mode else str(p.get("description") or "")
                 lines.append(
                     f"- **{p['name']}** [SimTier: {s_tier} | Intel: {intel_t} | MemStat: {mem_stat}{uid_tag}{alias_tag}]{busy_tag}{sleep_tag}{hib_tag}{grp_tag}{loop_npc_badge} "
                     f"({p.get('gender', 'Unknown')}, {p['role']}{v_tag} | Location: {p['location']}{lock_badge} | "
-                    f"Disposition: {p['disposition']}): {p['description']}{hid_s}{wants_s}{quirks_s}{needs_s}{ret_s}{covert_dir_s}"
+                    f"Disposition: {p['disposition']}): {desc_txt}{hid_s}{wants_s}{quirks_s}{needs_s}{ret_s}{covert_dir_s}"
                 )
                 raw_npc_mems = mem_by_npc.get(p["name"], [])
-                if raw_npc_mems and (p_nm_low not in skipped_actor_names_low or sim_p_occ is not None):
+                if not compact_sync_mode and raw_npc_mems and (p_nm_low not in skipped_actor_names_low or sim_p_occ is not None):
                     npc_tl = resolve_timeloop_accessible_memories(
                         memories=raw_npc_mems,
                         character_name=p["name"],
@@ -46849,6 +54044,12 @@ class CampaignDatabase:
                         )
                         lines.append(f"  * [STM | {sm['actor_or_source']} | sig={sm['significance']} | Turn #{sm.get('recorded_turn', 0)}{pl_tag}{sim_stm_tag}] {sm['memory_text']}")
 
+            if omitted_far_actors:
+                lines.append(
+                    "- **[DISTANT UNCHANGED ACTORS — STATIONARY AT ANCHORS UNLESS NAMED IN TRANSCRIPT]**: "
+                    + ", ".join(omitted_far_actors[:40])
+                )
+
             if prune_for_sync and (actor_filter["skipped_slowed_npcs"] or actor_filter["skipped_hibernating_npcs"]):
                 sk_slow = [
                     f"{sp.get('name')} (@ {sp.get('location')})"
@@ -46870,35 +54071,45 @@ class CampaignDatabase:
                     )
 
             npc_groups_list = state.get("npc_groups") or []
-            lines.append("\n### [Collective NPC Groups, Hordes, Herds, Flocks & Swarms (SUB-27 Singular Decision Units)]")
-            if not npc_groups_list:
-                lines.append("  - (No collective NPC groups currently active. Co-located NPCs like a horde of zombies, herd of cows, or flock of geese can be grouped to make a singular movement or action decision.)")
-            else:
-                for grp in npc_groups_list:
-                    members_l = grp.get("member_names") or []
-                    members_txt = ", ".join(str(m) for m in members_l[:10]) or "Unnamed collective units"
-                    hib_g = " [HIBERNATING]" if grp.get("is_hibernating") else ""
-                    g_act = (
-                        grp.get("current_activity")
-                        or grp.get("current_ongoing_action")
-                        or grp.get("shared_goal_or_behavior")
-                        or "Moving as a unit"
-                    )
-                    g_sim_occ = sim_occ_by_actor.get(str(grp.get("group_name") or "").strip().lower()) or sim_occ_by_actor.get(str(grp.get("group_key") or "").strip().lower())
-                    g_sim_badge = " [SIMULTANEOUS COLLECTIVE ACTION OCCURRING THIS TURN — NARRATE LIVE OCCURRENCE NOW!]" if g_sim_occ else ""
-                    lines.append(
-                        f"  - **{grp['group_name']}** (`{grp['group_key']}` | Type: {grp.get('collective_type', 'group')} | "
-                        f"Tier: {grp.get('sim_tier', 'Active')}{hib_g}{g_sim_badge} | Count: {int(grp.get('member_count') or grp.get('unit_count') or len(members_l) or 1)} | "
-                        f"Location: {grp.get('location', 'Unspecified')} | Disposition: {grp.get('disposition', 'Neutral')}): "
-                        f"Members=[{members_txt}] | Ongoing Activity: {g_act}"
-                    )
+            if npc_groups_list or not compact_sync_mode:
+                lines.append("\n### [Collective NPC Groups, Hordes, Herds, Flocks & Swarms (SUB-27 Singular Decision Units)]")
+                if not npc_groups_list:
+                    lines.append("  - (No collective NPC groups currently active. Co-located NPCs like a horde of zombies, herd of cows, or flock of geese can be grouped to make a singular movement or action decision.)")
+                else:
+                    for grp in npc_groups_list:
+                        members_l = grp.get("member_names") or []
+                        members_txt = ", ".join(str(m) for m in members_l[:10]) or "Unnamed collective units"
+                        hib_g = " [HIBERNATING]" if grp.get("is_hibernating") else ""
+                        g_act = (
+                            grp.get("current_activity")
+                            or grp.get("current_ongoing_action")
+                            or grp.get("shared_goal_or_behavior")
+                            or "Moving as a unit"
+                        )
+                        g_sim_occ = sim_occ_by_actor.get(str(grp.get("group_name") or "").strip().lower()) or sim_occ_by_actor.get(str(grp.get("group_key") or "").strip().lower())
+                        g_sim_badge = " [SIMULTANEOUS COLLECTIVE ACTION OCCURRING THIS TURN — NARRATE LIVE OCCURRENCE NOW!]" if g_sim_occ else ""
+                        lines.append(
+                            f"  - **{grp['group_name']}** (`{grp['group_key']}` | Type: {grp.get('collective_type', 'group')} | "
+                            f"Tier: {grp.get('sim_tier', 'Active')}{hib_g}{g_sim_badge} | Count: {int(grp.get('member_count') or grp.get('unit_count') or len(members_l) or 1)} | "
+                            f"Location: {grp.get('location', 'Unspecified')} | Disposition: {grp.get('disposition', 'Neutral')}): "
+                            f"Members=[{members_txt}] | Ongoing Activity: {g_act}"
+                        )
 
             timed_conds = state.get("character_timed_conditions") or []
             if timed_conds:
                 lines.append("\n" + format_character_timed_conditions_block(timed_conds, current_location=cur_pc_loc))
 
+            anat_body_parts = state.get("character_body_parts") or {}
+            if anat_body_parts:
+                anat_block = format_character_anatomical_health_prompt_block(
+                    anat_body_parts,
+                    current_location=cur_pc_loc,
+                )
+                if anat_block:
+                    lines.append("\n" + anat_block)
+
             tact_orders = state.get("tactical_preparedness_orders") or []
-            if tact_orders:
+            if tact_orders and not compact_sync_mode:
                 lines.append("\n" + format_tactical_preparedness_and_reflexes_block(tact_orders))
 
         # 2. [MODULE: ATLAS]
@@ -46912,7 +54123,7 @@ class CampaignDatabase:
                     )
                 )
             scene_ms_atlas = state.get("scene_milestones") or self.get_scene_milestones(campaign_id=cid)
-            if scene_ms_atlas:
+            if scene_ms_atlas and not compact_sync_mode:
                 lines.append(
                     format_scene_milestones_prompt_block(
                         scene_ms_atlas, current_location=cur_pc_loc
@@ -46923,28 +54134,55 @@ class CampaignDatabase:
                     "  * [SUB-28 SIMULTANEOUS ATLAS NOTE]: Any location status/description changes caused by the queued "
                     "`SIMULTANEOUS NPC & WORLD EVENT ACTIONS OCCURRING THIS TURN` are happening LIVE right now during this turn—narrate the active event/action causing the change in real time, NEVER just the post-event aftermath!"
                 )
-            for loc in state["locations"]:
-                lines.append(f"- **{loc['name']}** [{loc['region']} - {loc['status']}]: {loc['description']}")
+            all_locs = list(state.get("locations") or [])
+            max_loc_detail = 22 if compact_sync_mode else 36
+            if len(all_locs) > max_loc_detail:
+                near_locs: List[Dict[str, Any]] = []
+                far_locs: List[Dict[str, Any]] = []
+                for loc in all_locs:
+                    ln_low = str(loc.get("name") or "").strip().lower()
+                    if ln_low in one_hop_locs_low or (ln_low and ln_low in filter_text_low) or loc.get("is_destroyed") or loc.get("is_flooded"):
+                        near_locs.append(loc)
+                    else:
+                        far_locs.append(loc)
+                kept_loc_slots = max(0, max_loc_detail - len(near_locs))
+                shown_locs = near_locs + far_locs[:kept_loc_slots]
+                omitted_locs = far_locs[kept_loc_slots:]
+                for loc in shown_locs:
+                    raw_desc_l = annotate_or_scrub_superseded_horror_prose(str(loc.get("description") or ""), evolved_epoch_ctx)
+                    desc_l = _clip(raw_desc_l, 220) if compact_sync_mode else raw_desc_l
+                    lines.append(f"- **{loc['name']}** [{loc['region']} - {loc['status']}]: {desc_l}")
+                if omitted_locs:
+                    lines.append(
+                        "- **[DISTANT KNOWN LOCATIONS]**: "
+                        + ", ".join(f"{ol['name']} ({ol['status']})" for ol in omitted_locs[:45])
+                    )
+            else:
+                for loc in all_locs:
+                    raw_desc_l = annotate_or_scrub_superseded_horror_prose(str(loc.get("description") or ""), evolved_epoch_ctx)
+                    desc_l = _clip(raw_desc_l, 220) if compact_sync_mode else raw_desc_l
+                    lines.append(f"- **{loc['name']}** [{loc['region']} - {loc['status']}]: {desc_l}")
 
         # 3. [MODULE: REGISTRY]
         if "REGISTRY" in active_modules:
             lines.append("\n## [MODULE: REGISTRY] (Inventory, Assets, Active Equipment States & Credits Grouped by Container Scope)")
             eq_devs = state.get("equipment_devices") or []
-            lines.append("### [Active & Tracked Equipment / Devices (SUB-22 Persistent Activation & Per-Turn Effects)]")
-            if not eq_devs:
-                lines.append("  - (No active or stateful equipment devices registered yet. When jammers, flashlights, beacons, chainsaws, lawnmowers, fans, speakers, or jukeboxes are used, track them in `equipment_devices`!)")
-            else:
-                for eq in eq_devs:
-                    act_badge = "ON [REAPPLYING EFFECT EVERY TURN]" if eq.get("is_active") else f"OFF (Reason: {eq.get('disabled_reason') or 'Switched Off'})"
-                    pwr_s = str(eq.get("power_source") or "Battery")
-                    chg_s = f"{float(eq.get('charge_or_fuel_pct') or 0.0):.0f}% ({pwr_s}, -{float(eq.get('drain_rate_per_hour') or 0.0):.1f}%/hr)" if pwr_s in ("Battery", "Fuel") else pwr_s
-                    params_obj = eq.get("parameters") or {}
-                    params_txt = ", ".join(f"{k}={v}" for k, v in params_obj.items()) if isinstance(params_obj, dict) and params_obj else "default"
-                    lines.append(
-                        f"  - **{eq['device_name']}** ({eq.get('device_type', 'Device')} @ {eq.get('holder_or_location', 'Player_Inventory')} | "
-                        f"State: **{act_badge}** | Power: {chg_s} | Condition: {eq.get('condition_status', 'Intact')} | "
-                        f"Params: [{params_txt}]): {eq.get('active_turn_effect', '')}"
-                    )
+            if eq_devs or not compact_sync_mode:
+                lines.append("### [Active & Tracked Equipment / Devices (SUB-22 Persistent Activation & Per-Turn Effects)]")
+                if not eq_devs:
+                    lines.append("  - (No active or stateful equipment devices registered yet. When jammers, flashlights, beacons, chainsaws, lawnmowers, fans, speakers, or jukeboxes are used, track them in `equipment_devices`!)")
+                else:
+                    for eq in eq_devs:
+                        act_badge = "ON [REAPPLYING EFFECT EVERY TURN]" if eq.get("is_active") else f"OFF (Reason: {eq.get('disabled_reason') or 'Switched Off'})"
+                        pwr_s = str(eq.get("power_source") or "Battery")
+                        chg_s = f"{float(eq.get('charge_or_fuel_pct') or 0.0):.0f}% ({pwr_s}, -{float(eq.get('drain_rate_per_hour') or 0.0):.1f}%/hr)" if pwr_s in ("Battery", "Fuel") else pwr_s
+                        params_obj = eq.get("parameters") or {}
+                        params_txt = ", ".join(f"{k}={v}" for k, v in params_obj.items()) if isinstance(params_obj, dict) and params_obj else "default"
+                        lines.append(
+                            f"  - **{eq['device_name']}** ({eq.get('device_type', 'Device')} @ {eq.get('holder_or_location', 'Player_Inventory')} | "
+                            f"State: **{act_badge}** | Power: {chg_s} | Condition: {eq.get('condition_status', 'Intact')} | "
+                            f"Params: [{params_txt}]): {eq.get('active_turn_effect', '')}"
+                        )
             ongoing_acts = state.get("ongoing_actions") or []
             last_ongoing_rec = getattr(self, "_last_ongoing_reconciliation", None) or {}
             lines.append(
@@ -46978,32 +54216,34 @@ class CampaignDatabase:
                 else:
                     for it in bucket:
                         qc_tag = " [QUEST-CRITICAL EVIDENCE]" if it.get("is_quest_critical") else ""
+                        it_desc = _clip(str(it.get("description") or ""), 180) if compact_sync_mode else str(it.get("description") or "")
                         lines.append(
                             f"  - **{it['name']}** (x{it['quantity']}, {it['category']} | "
-                            f"At: {it['holder_or_location']} | Status: {it['status']}){qc_tag}: {it['description']}"
+                            f"At: {it['holder_or_location']} | Status: {it['status']}){qc_tag}: {it_desc}"
                         )
 
         # 4. [MODULE: CHRONOS] (3-Tier Memory: Cold Storage World Bible + Epochs + Active Memory 10-20 Events)
         if "CHRONOS" in active_modules:
             lines.append("\n## [MODULE: CHRONOS] (3-Tier Chronological Memory: Cold Storage + Epochs + Active Memory)")
-            lines.append("### Tier 3 (Cold Storage — 'World Bible' of Settled Facts, Low Detail / Static)")
-            if not state.get("cold_storage_facts"):
-                lines.append("- (No settled Cold Storage World Bible facts recorded yet.)")
-            else:
-                for cf in state["cold_storage_facts"]:
-                    lines.append(f"- **[{cf['fact_tag']}]**: {cf['settled_fact']}")
+            if not compact_sync_mode:
+                lines.append("### Tier 3 (Cold Storage — 'World Bible' of Settled Facts, Low Detail / Static)")
+                if not state.get("cold_storage_facts"):
+                    lines.append("- (No settled Cold Storage World Bible facts recorded yet.)")
+                else:
+                    for cf in state["cold_storage_facts"]:
+                        lines.append(f"- **[{cf['fact_tag']}]**: {cf['settled_fact']}")
 
-            lines.append("### Tier 2 (Epoch Summaries — Compressed Past Arcs, Medium Detail)")
-            if not state["campaign_epochs"]:
-                lines.append("- (No compressed epochs yet; early campaign events are in Active Memory below.)")
-            else:
-                for ep in state["campaign_epochs"]:
-                    lines.append(
-                        f"- **Epoch #{ep['epoch_number']}: {ep['title']}** (Events {ep['event_range']}): {ep['summary']}"
-                    )
+                lines.append("### Tier 2 (Epoch Summaries — Compressed Past Arcs, Medium Detail)")
+                if not state["campaign_epochs"]:
+                    lines.append("- (No compressed epochs yet; early campaign events are in Active Memory below.)")
+                else:
+                    for ep in state["campaign_epochs"]:
+                        lines.append(
+                            f"- **Epoch #{ep['epoch_number']}: {ep['title']}** (Events {ep['event_range']}): {ep['summary']}"
+                        )
 
-            max_ev_turn_age = _safe_int(cfg.get("max_event_display_turn_age", 12), 12)
-            clamped_window = max(10, min(20, window_size))
+            max_ev_turn_age = _safe_int(cfg.get("max_event_display_turn_age", 6 if compact_sync_mode else 12), 12)
+            clamped_window = 6 if compact_sync_mode else max(10, min(20, window_size))
             sliding_events = filter_and_stamp_chronos_events_by_turn_age(
                 events=state["events"],
                 current_turn=cur_turn_num,
@@ -47321,10 +54561,10 @@ def _coerce_str_list_field(val: Any) -> List[str]:
 
 def _coerce_deep_game_analysis_outcome_dict(data: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Session #22 Resilient Field-by-Field Coercion for `DeepGameAnalysisOutcome`:
-    Ensures non-strict field types from Ollama/Gemma (e.g. a string where `List[str]` is expected,
-    or a dict/list where `str` is expected, or boolean strings like `'true'`) never trigger a
-    Pydantic `ValidationError` that discards the entire parsed JSON dictionary.
+    Session #22 & #55 Resilient Field-by-Field Coercion for `DeepGameAnalysisOutcome`:
+    Ensures non-strict field types or alias keys emitted by Ollama/Gemma (including `advice_for_user`,
+    `coding_llm_patch_spec`, `systematic_category_recommendations`, `introspection`, `db_findings`,
+    `immediate_fixes`, etc.) are preserved cleanly without dropping LLM analysis findings.
     """
     raw_cont = data.get("continue_examination", False)
     if isinstance(raw_cont, str):
@@ -47334,31 +54574,54 @@ def _coerce_deep_game_analysis_outcome_dict(data: Dict[str, Any]) -> Dict[str, A
 
     return {
         "octopus_direct_speech": _coerce_str_field(
-            data.get("octopus_direct_speech") or data.get("direct_speech") or data.get("speech")
+            data.get("octopus_direct_speech")
+            or data.get("direct_speech")
+            or data.get("octopus_speech")
+            or data.get("speech")
         ),
         "workstation_screen_telemetry": _coerce_str_list_field(
             data.get("workstation_screen_telemetry") or data.get("screen_telemetry")
         ),
         "query_answered": _coerce_str_field(
-            data.get("query_answered") or data.get("answer") or data.get("summary")
+            data.get("query_answered") or data.get("answer") or data.get("summary") or data.get("diagnosis")
         ),
         "harness_and_db_introspection": _coerce_str_field(
-            data.get("harness_and_db_introspection") or data.get("harness_introspection") or data.get("db_introspection")
+            data.get("harness_and_db_introspection")
+            or data.get("harness_introspection")
+            or data.get("db_introspection")
+            or data.get("introspection")
+            or data.get("db_findings")
         ),
         "narrative_vs_db_consistency": _coerce_str_field(
-            data.get("narrative_vs_db_consistency") or data.get("consistency_findings") or data.get("consistency")
+            data.get("narrative_vs_db_consistency")
+            or data.get("consistency_findings")
+            or data.get("consistency")
+            or data.get("findings")
         ),
         "broader_problem_category": _coerce_str_field(
-            data.get("broader_problem_category") or data.get("problem_category") or data.get("category")
+            data.get("broader_problem_category")
+            or data.get("problem_category")
+            or data.get("category")
         ),
         "systematic_architectural_recommendations": _coerce_str_list_field(
-            data.get("systematic_architectural_recommendations") or data.get("systematic_recommendations") or data.get("systemic_fixes")
+            data.get("systematic_architectural_recommendations")
+            or data.get("systematic_category_recommendations")
+            or data.get("systematic_recommendations")
+            or data.get("systemic_recommendations")
+            or data.get("systemic_fixes")
         ),
         "actionable_advice_and_feedback": _coerce_str_list_field(
-            data.get("actionable_advice_and_feedback") or data.get("immediate_fixes") or data.get("advice")
+            data.get("actionable_advice_and_feedback")
+            or data.get("advice_for_user")
+            or data.get("immediate_fixes")
+            or data.get("immediate_fix_recommendations")
+            or data.get("advice")
         ),
         "coding_llm_patch_specification": _coerce_str_field(
-            data.get("coding_llm_patch_specification") or data.get("patch_specification") or data.get("patch_spec")
+            data.get("coding_llm_patch_specification")
+            or data.get("coding_llm_patch_spec")
+            or data.get("patch_specification")
+            or data.get("patch_spec")
         ),
         "continue_examination": cont_bool,
         "next_examination_focus": _coerce_str_field(
@@ -47704,6 +54967,32 @@ def ensure_screenplay_director_narrative(
     return synthesized
 
 
+def _coerce_scheduled_world_event_dict(ev_raw: Any) -> Dict[str, Any]:
+    if not isinstance(ev_raw, dict):
+        return {}
+    coerced = dict(ev_raw)
+    for k_str, fb in (
+        ("event_name", "Ambient World Shift"),
+        ("duration_type", "One-Off"),
+        ("trigger_time_24h", "12:00"),
+        ("affected_locations", "Global"),
+        ("affected_entities", "None"),
+        ("preconditions", "None"),
+        ("description_and_consequences", ""),
+    ):
+        val = coerced.get(k_str)
+        if isinstance(val, (list, tuple, set)):
+            coerced[k_str] = ", ".join(str(x).strip() for x in val if str(x).strip()) or fb
+        elif isinstance(val, dict):
+            coerced[k_str] = json.dumps(val, ensure_ascii=False)
+        elif val is None:
+            coerced[k_str] = fb
+        else:
+            coerced[k_str] = str(val).strip() or fb
+    coerced["remaining_duration_hours"] = max(0.0, _safe_float(coerced.get("remaining_duration_hours"), 0.0))
+    return coerced
+
+
 def parse_pydantic_schema_resilient(raw_text: str, schema_cls: Any) -> Any:
     """Resiliently parses any Pydantic schema from Gemini or Ollama output."""
     schema_name = getattr(schema_cls, "__name__", "")
@@ -47719,6 +55008,15 @@ def parse_pydantic_schema_resilient(raw_text: str, schema_cls: Any) -> Any:
             return schema_cls()
     if not isinstance(data, dict):
         return schema_cls()
+    if schema_name == "DailyWorldEventSchedulePayload" and isinstance(data.get("scheduled_events"), list):
+        data = dict(data)
+        data["scheduled_events"] = [
+            _coerce_scheduled_world_event_dict(item)
+            for item in data["scheduled_events"]
+            if isinstance(item, dict)
+        ]
+    elif schema_name == "ScheduledWorldEventSeed":
+        data = _coerce_scheduled_world_event_dict(data)
     try:
         return _validate_pydantic_model(schema_cls, data)
     except Exception:
@@ -47762,6 +55060,42 @@ def parse_campaign_state_payload_resilient(
     for lf in list_schema_map:
         if data.get(lf) is None or not isinstance(data.get(lf), list):
             data[lf] = []
+
+    norm_sub_mems: List[Dict[str, Any]] = []
+    for sm in data.get("subconscious_memories", []):
+        if isinstance(sm, dict):
+            m_tag = str(sm.get("memory_tag") or sm.get("tag") or sm.get("key") or sm.get("title") or "").strip()
+            m_ins = str(
+                sm.get("insight")
+                or sm.get("summary")
+                or sm.get("observation")
+                or sm.get("memory")
+                or sm.get("note")
+                or sm.get("description")
+                or ""
+            ).strip()
+            if m_ins and not m_tag:
+                m_tag = re.sub(r"[^a-z0-9_]+", "_", m_ins.lower()).strip("_")[:48] or "subconscious_note"
+            if m_tag and m_ins:
+                norm_sub_mems.append({"memory_tag": m_tag, "insight": m_ins})
+    data["subconscious_memories"] = norm_sub_mems
+
+    norm_contams: List[Dict[str, Any]] = []
+    for ct_d in data.get("contaminants", []):
+        if isinstance(ct_d, dict):
+            c_copy = dict(ct_d)
+            if c_copy.get("coverage_level") is None and c_copy.get("coverage") is not None:
+                c_copy["coverage_level"] = _safe_int(c_copy.get("coverage"), 25)
+            else:
+                c_copy["coverage_level"] = _safe_int(c_copy.get("coverage_level"), 25)
+            c_copy["target_surface"] = str(c_copy.get("target_surface") or c_copy.get("surface") or "Clothing").strip() or "Clothing"
+            c_copy["target_type"] = str(c_copy.get("target_type") or "Body_Part").strip() or "Body_Part"
+            c_copy["contaminant_name"] = str(c_copy.get("contaminant_name") or c_copy.get("name") or "").strip()
+            c_copy["biohazard_level"] = str(c_copy.get("biohazard_level") or "Harmless").strip() or "Harmless"
+            c_copy["effects_and_risks"] = str(c_copy.get("effects_and_risks") or "").strip()
+            if c_copy["contaminant_name"]:
+                norm_contams.append(c_copy)
+    data["contaminants"] = norm_contams
 
     wc_extra_attrs: Dict[str, Any] = {}
     if isinstance(data.get("world_clock"), dict):
@@ -49234,7 +56568,7 @@ class CampaignGeminiEngine:
             return []
 
         prefer_prov = "ollama" if self.is_ollama_active() else "gemini"
-        if not force_all_active and not self.pool_manager.has_active_pool_hosts(prefer_prov):
+        if not self.is_ollama_active() and not self.client and not self.pool_manager.has_active_pool_hosts(prefer_prov):
             return []
 
         bounded_turn_hours = max(0.02, float(player_turn_elapsed_hours or getattr(self.db, "last_hours_advanced", 0.08) or 0.08))
@@ -49547,6 +56881,45 @@ class CampaignGeminiEngine:
         due_events = self.db.get_due_scheduled_world_events(wc.get("time_24h", "08:00"))
         if not due_events:
             return []
+        try:
+            st_ev_chk = self.db.export_full_state()
+            camp_ev_chk = st_ev_chk.get("campaign") or {}
+            ep_ev_chk = detect_evolved_world_epoch_state(
+                world_setting=camp_ev_chk.get("world_setting") or "",
+                world_state=st_ev_chk.get("world_state") or [],
+                existing_epochs=st_ev_chk.get("campaign_epochs") or [],
+                existing_milestones=st_ev_chk.get("scene_milestones") or [],
+                locations=st_ev_chk.get("locations") or [],
+            )
+            ant_nm_ev = str(camp_ev_chk.get("antagonist_name") or "").strip()
+            ant_pr_ev = next(
+                (
+                    pr for pr in (st_ev_chk.get("people") or [])
+                    if isinstance(pr, dict) and (
+                        (ant_nm_ev and str(pr.get("name") or "").strip().lower() == ant_nm_ev.lower())
+                        or "antagonist" in str(pr.get("role") or "").lower()
+                    )
+                ),
+                None,
+            )
+            ant_ev_chk = classify_antagonist_neutralization_state(
+                status_text=camp_ev_chk.get("antagonist_status") or "Active",
+                person_row=ant_pr_ev,
+            )
+            surviving_due = []
+            for dev in due_events:
+                if is_incompatible_pre_epoch_horror_event(dev, epoch_info=ep_ev_chk, antag_info=ant_ev_chk, antagonist_name=ant_nm_ev):
+                    self.db.delete_scheduled_world_event(int(dev["sched_event_id"]))
+                    log_model_task(
+                        f"  [World Event Epoch/Antagonist Gate] Purged obsolete scheduled event '{dev.get('event_name')}' (superseded by active epoch or neutralized antagonist)."
+                    )
+                else:
+                    surviving_due.append(dev)
+            due_events = surviving_due
+            if not due_events:
+                return []
+        except Exception:
+            pass
 
         waves = analyze_world_event_causality_batches(due_events)
         applied_summaries: List[str] = []
@@ -49760,14 +57133,32 @@ class CampaignGeminiEngine:
 
         antag_name = str(camp.get("antagonist_name") or "").strip()
         antag_stat_raw = str(camp.get("antagonist_status") or "Active").strip()
-        if antag_stat_raw.upper() in (
-            "DECEASED", "DEAD", "DEFEATED", "RECYCLED", "NEUTRALIZED",
-            "ELIMINATED", "DISABLED", "PERMANENTLY_DISABLED", "BEFRIENDED", "INACTIVE",
-        ):
+        antag_person_row = None
+        try:
+            for pr in (self.db.get_people() if hasattr(self.db, "get_people") else (self.db.export_full_state().get("people") or [])):
+                if isinstance(pr, dict) and (
+                    (antag_name and str(pr.get("name") or "").strip().lower() == antag_name.lower())
+                    or "antagonist" in str(pr.get("role") or "").lower()
+                ):
+                    antag_person_row = pr
+                    break
+        except Exception:
+            antag_person_row = None
+        antag_neut = classify_antagonist_neutralization_state(
+            status_text=antag_stat_raw,
+            person_row=antag_person_row,
+        )
+        if antag_neut["is_permanently_eliminated"]:
             return (
                 "[POSTURE: DECEASED_OR_NEUTRALIZED]\n"
-                f"PRIMARY ANTAGONIST {antag_stat_raw.upper()}: {antag_name or 'The Rival'} has been permanently defeated/eliminated "
-                f"(`antagonist_status = '{antag_stat_raw.upper()}'`). Do NOT generate any hostile actions, plots, or threats from them."
+                f"PRIMARY ANTAGONIST {antag_neut['canonical_status']}: {antag_name or 'Primary Antagonist'} has been permanently defeated/eliminated "
+                f"(`antagonist_status = '{antag_neut['canonical_status']}'`). Do NOT generate any hostile actions, plots, or threats from them."
+            )
+        if antag_neut["is_incapacitated"]:
+            return (
+                "[POSTURE: INCAPACITATED_OR_CONTAINED]\n"
+                f"PRIMARY ANTAGONIST INCAPACITATED / CONTAINED (`{antag_neut['canonical_status']}`): {antag_name or 'Primary Antagonist'} is non-lethally neutralized "
+                "and incapable of acting, plotting, attacking, or reverting the world state. Do NOT generate hostile antagonist actions this turn."
             )
         antag_est = is_antagonist_name_established(antag_name, camp.get("antagonist_established"))
         diff_str = str(camp.get("difficulty") or "Standard")
@@ -50482,6 +57873,179 @@ class CampaignGeminiEngine:
         )
         return strip_leaked_json(resp.text or "")
 
+    def run_genie_omniscient_valuation_turns(self, traveler: Dict[str, Any]) -> Dict[str, str]:
+        """
+        Spends multiple sequential LLM turns inspecting the entire database with full omniscience
+        to determine what the human player or player character values most, crafting a difficult
+        trade costing something truly precious in exchange for ONE wish strictly free of
+        intentional unexpected side effects.
+        """
+        meta = parse_traveler_metadata_json(traveler.get("metadata_json"))
+        if meta.get("precious_price_proposal") and not meta.get("needs_revaluation"):
+            return {
+                "precious_price_proposal": str(meta.get("precious_price_proposal") or ""),
+                "valuation_reasoning": str(meta.get("valuation_reasoning") or ""),
+            }
+        dossier = self.db.gather_omniscient_database_dossier_for_traveler()
+        pass1_resp = self._execute_with_policy(
+            call_type="genie_omniscient_pass_1",
+            contents=(
+                "=== FULL MULTIVERSE & CAMPAIGN DATABASE DOSSIER (OMNISCIENT GENIE TURN 1/2) ===\n"
+                f"{dossier}\n\n"
+                "Analyze both the HUMAN PLAYER's cross-campaign patterns/attachments AND the active "
+                "PLAYER CHARACTER's deepest attachments, cherished relationships, irreplaceable items, "
+                "memories, skills, or ambitions. List the top 3 things that are TRULY PRECIOUS to the "
+                "player or player character and explain why losing each would be an agonizing choice."
+            ),
+            config_args={
+                "system_instruction": (
+                    "You are an omniscient Disguised Genie surveying the entire persistent database across worlds. "
+                    "Be perceptive, fair, and deeply analytical."
+                ),
+                "temperature": 0.4,
+            },
+        )
+        pass1_analysis = (pass1_resp.text or "").strip()
+
+        pass2_resp = self._execute_with_policy(
+            call_type="genie_omniscient_pass_2",
+            contents=(
+                f"=== GENIE VALUATION TURN 1 FINDINGS ===\n{pass1_analysis}\n\n"
+                f"=== GENIE IDENTITY ===\nName: {traveler.get('name')}\nDescription: {traveler.get('description')}\n\n"
+                "Now complete Turn 2/2: Choose the SINGLE most poignant, genuinely difficult price—something truly "
+                "precious to either the human player or the player character—to demand in exchange for granting "
+                "EXACTLY ONE WISH. State clearly:\n"
+                "1. PRECIOUS_PRICE: <one concise sentence naming the exact precious sacrifice/trade demanded>\n"
+                "2. GUARANTEE: The granted wish will be fulfilled honestly and completely FREE of any intentional "
+                "unexpected side effects, monkey's-paw twists, or malicious literalism."
+            ),
+            config_args={
+                "system_instruction": (
+                    "You are an omniscient Genie finalizing a solemn, high-stakes trade. Never twist wishes; "
+                    "your difficulty lies solely in the steep, genuinely precious price demanded up front."
+                ),
+                "temperature": 0.45,
+            },
+        )
+        pass2_text = (pass2_resp.text or "").strip()
+        price_line = pass2_text
+        for ln in pass2_text.splitlines():
+            if "PRECIOUS_PRICE:" in ln:
+                price_line = ln.split("PRECIOUS_PRICE:", 1)[1].strip()
+                break
+        meta["valuation_reasoning"] = _clip(pass1_analysis, 1200)
+        meta["precious_price_proposal"] = _clip(price_line, 500)
+        meta["needs_revaluation"] = False
+        self.db.update_multiverse_traveler_metadata(str(traveler.get("name") or ""), meta)
+        return {
+            "precious_price_proposal": meta["precious_price_proposal"],
+            "valuation_reasoning": meta["valuation_reasoning"],
+        }
+
+    def maybe_run_succubus_background_db_probe(self, force: bool = False) -> Optional[Dict[str, str]]:
+        """
+        When a `succubus_incubus` traveler exists in the multiverse, occasionally explores random
+        parts of the database using an LLM turn to infer the HUMAN PLAYER's preferences (explicitly
+        the player, NOT merely the current player character) so its local disguise and temptation
+        are tailored precisely to the player.
+        """
+        mv_rows = self.db.get_multiverse_npcs()
+        succubi = [r for r in mv_rows if str(r.get("archetype_key") or "") == "succubus_incubus"]
+        if not succubi:
+            return None
+        target = random.choice(succubi)
+        meta = parse_traveler_metadata_json(target.get("metadata_json"))
+        if not force and random.random() >= 0.035:
+            return None
+        random_db_slice = self.db.sample_random_db_slices_for_succubus()
+        if not random_db_slice.strip():
+            return None
+        prior_prefs = str(meta.get("inferred_player_preferences") or "None deduced yet.")
+        resp = self._execute_with_policy(
+            call_type="succubus_preference_probe",
+            contents=(
+                f"=== PRIOR DEDUCED HUMAN PLAYER PREFERENCES ===\n{prior_prefs}\n\n"
+                f"=== RANDOMLY SAMPLED DATABASE SLICES ACROSS CAMPAIGNS & TURNS ===\n{random_db_slice}\n\n"
+                "Deduce what the HUMAN PLAYER (behind the keyboard—judging from their prompts, conversational "
+                "choices, aesthetics, humor, recurring character/companion interests, and pacing preferences, "
+                "NOT merely the current PC's surface backstory) finds most magnetic, intriguing, or tempting.\n"
+                "Return two concise lines:\n"
+                "PLAYER_PREFERENCES: <summary of the human player's inferred tastes & hooks>\n"
+                "TAILORED_LOCAL_DISGUISE: <a local persona, look, demeanor, and opening temptation angle tailored to the player>"
+            ),
+            config_args={
+                "system_instruction": (
+                    "You are an interdimensional Succubus/Incubus quietly studying random fragments of the multiverse "
+                    "database between turns to tailor your local disguise to the human player's true preferences."
+                ),
+                "temperature": 0.55,
+            },
+        )
+        txt = (resp.text or "").strip()
+        prefs_out = prior_prefs
+        disguise_out = str(meta.get("tailored_local_disguise") or "")
+        for ln in txt.splitlines():
+            if "PLAYER_PREFERENCES:" in ln:
+                prefs_out = ln.split("PLAYER_PREFERENCES:", 1)[1].strip()
+            elif "TAILORED_LOCAL_DISGUISE:" in ln:
+                disguise_out = ln.split("TAILORED_LOCAL_DISGUISE:", 1)[1].strip()
+        meta["inferred_player_preferences"] = _clip(prefs_out or txt, 700)
+        if disguise_out:
+            meta["tailored_local_disguise"] = _clip(disguise_out, 500)
+        meta["probes_completed"] = _safe_int(meta.get("probes_completed"), 0) + 1
+        self.db.update_multiverse_traveler_metadata(str(target.get("name") or ""), meta)
+        return {
+            "traveler_name": str(target.get("name") or ""),
+            "inferred_player_preferences": meta["inferred_player_preferences"],
+            "tailored_local_disguise": meta.get("tailored_local_disguise", ""),
+        }
+
+    def evaluate_and_prepare_multiverse_traveler_turn(
+        self,
+        user_prompt: str,
+        pending_occurrences: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
+        """
+        Evaluates whether an interdimensional traveler encounter, archetype trigger (Diogenes barrel,
+        Wild Hunt Brutal/Hardcore hunt, Cosmic Jokester dire-rescue, Disguised Genie valuation,
+        Succubus player-tailored temptation, Sly Devil unbidden persuasion, Confused Bum >5-worlds
+        familiarity), or subtle seek-hint rumor occurs on this turn.
+        """
+        enc_ctx = self.db.select_or_trigger_multiverse_traveler_for_turn(
+            user_prompt=user_prompt,
+            pending_occurrences=pending_occurrences or [],
+        )
+        self._last_multiverse_turn_context = enc_ctx
+        if not enc_ctx:
+            return ""
+        if enc_ctx.get("mode") == "rumor_hint":
+            return str(enc_ctx.get("prompt_directive") or "")
+
+        mv = enc_ctx.get("traveler") or {}
+        arch_key = str(mv.get("archetype_key") or "")
+        meta = parse_traveler_metadata_json(mv.get("metadata_json"))
+
+        # Multi-turn omniscient DB valuation when Disguised Genie is revealed or bargaining
+        if arch_key == "disguised_genie" and enc_ctx.get("genie_revealed_or_bargaining"):
+            try:
+                val_res = self.run_genie_omniscient_valuation_turns(mv)
+                enc_ctx["genie_precious_price"] = val_res.get("precious_price_proposal", "")
+                enc_ctx["genie_valuation_reasoning"] = val_res.get("valuation_reasoning", "")
+            except Exception:
+                pass
+
+        # Ensure Succubus/Incubus has probed the DB for human-player preferences before appearing
+        if arch_key == "succubus_incubus" and not meta.get("inferred_player_preferences"):
+            try:
+                probe_res = self.maybe_run_succubus_background_db_probe(force=True)
+                if probe_res:
+                    enc_ctx["succubus_player_prefs"] = probe_res.get("inferred_player_preferences", "")
+                    enc_ctx["succubus_disguise"] = probe_res.get("tailored_local_disguise", "")
+            except Exception:
+                pass
+
+        return format_active_multiverse_traveler_turn_directive(enc_ctx)
+
     def generate_turn_or_research(self, user_prompt: str, call_type: str = "play") -> str:
         enable_search = self.settings.get("search", "on").lower() == "on"
         audio_enabled = self.settings.get("audio", "on").lower() == "on"
@@ -50684,19 +58248,22 @@ class CampaignGeminiEngine:
             "     * **`Standard`**: Not difficult. The player character and allies often have the advantage; the antagonist makes tactical and strategic mistakes; escape hints are provided in difficult situations (not guaranteed on the first try); no game-assisted *deus ex machina*.\n"
             "     * **`Brutal`**: Fair challenge. The player character and allies are evenly matched against opposition; the antagonist operates mostly to the best of their abilities with only occasional mistakes; hints are subtle; no *deus ex machina*.\n"
             "     * **`Hardcore`**: Simulates the world with uncompromising accuracy and realism without shaping situations to accommodate the player (attacking harmless civilians yields realistically easy combat followed by realistic security consequences). The antagonist is maximally competent, makes no deliberate mistakes, and becomes angered and relentless for an extended period if the player becomes a clear threat or annoyance. **CRITICAL HARDCORE FAIRNESS RULE**: Even if a realistic situation would likely result in instant death, NEVER create an inescapable instant-death outcome without warning — for any hidden lethal threat (like a distant hostile sniper), always give a subtle ambiguous diegetic early-warning cue first (e.g., *\"There's some movement on a distant rooftop, must be some construction workers.\"*, *\"There's a rustle in the nearby bushes, a squirrel maybe?\"*, or *\"There's distant glint on the mountaintop, some skiers with tin foil hats perhaps?\"*).\n"
-            "11b. AUTHORITATIVE HUD & CLOCK TAG (`[HUD_SYNC]`): Near the very end of every play turn (right before `[SCENE_VISUAL]`), "
+            "11b. AUTHORITATIVE HUD & CLOCK TAG (`[HUD_SYNC]` — UNAMBIGUOUS STATE-CHANGE FORMAT): Near the very end of every play turn (right before `[SCENE_VISUAL]`), "
             "emit ONE `[HUD_SYNC: ...]` line stating the exact updated clock, location, and physiological meters after this turn's events "
-            "(remember `energy` & `willpower`: 100=Full/Peak, 0=Collapse; all other needs: 0=Sated/Clean/Rested, 100=Critical; `+hours` reflects ONLY the player's action duration):\n"
+            "(remember `energy` & `willpower`: 100=Full/Peak, 0=Collapse; all other needs: 0=Sated/Clean/Rested, 100=Critical; `+hours` reflects ONLY the player's action duration). "
+            "UNAMBIGUOUS METER RULE: Use `metric=<0-100>` ONLY for the final resulting absolute meter level (e.g. `energy=97`), OR use `delta_metric=<+N/-N>` for a relative change (e.g. `delta_energy=-1`). NEVER write `energy=1` when you mean subtracting 1 from energy!\n"
             "   `[HUD_SYNC: time=HH:MM | +hours=0.08 | day=<Weekday> | date=<Date> | loc=<Exact Sub-Location/Room, e.g. Michael's Office or Doug's Desk> | present=<Comma-separated NPCs physically in this exact room right now, or None> | energy=<0-100> | hunger=<0-100> | thirst=<0-100> | sleep_debt=<0-100> | bladder=<0-100> | solids=<0-100> | bathroom=<0-100> | libido=<0-100> | warmth=<0-100> | social=<0-100> | pain=<0-100> | willpower=<0-100>]`\n"
         )
 
         if call_type == "play":
             rules_block += (
-                "12. SYNCHRONOUS VERIFICATION DELTA (`[STATE_DELTA]`): At the end of the narrative turn (right before "
+                "12. SYNCHRONOUS VERIFICATION DELTA (`[STATE_DELTA]` — UNAMBIGUOUS `SET` vs `DELTA` FORMAT): At the end of the narrative turn (right before "
                 "`[SCENE_VISUAL]`), you MUST emit a concise `[STATE_DELTA: ...]` tag listing every concrete change to "
-                "`[ACTORS]`, `[ATLAS]`, `[REGISTRY]`, or `[CHRONOS]` separated by pipes `|` "
-                "(e.g., `[STATE_DELTA: [+] REGISTRY: Irene wears boots | [-] REGISTRY: Boots (loft) | [~] ACTORS: Viktor busy 2.0h]`). "
-                "This bridges the Narrative and the Database Registry so they never desync!\n"
+                "`[ACTORS]`, `[ATLAS]`, `[REGISTRY]`, `[BIO]`, or `[CHRONOS]` separated by pipes `|` "
+                "(e.g., `[STATE_DELTA: [+] REGISTRY: Irene wears boots | [-] REGISTRY: Boots (loft) | [~] ACTORS: Viktor busy 2.0h | [DELTA] BIO: delta_energy=-1 (energy=97)]`). "
+                "CRITICAL: For any biological meter change (`energy`, `willpower`, `hunger`, `thirst`, `sleep_debt`, `pain`, `filth`, `libido`, `bladder`, `solids`), "
+                "ALWAYS distinguish relative adjustments from absolute values by writing `delta_<metric>=<+N/-N>` for relative changes (e.g., `delta_energy=-1`) "
+                "and `<metric>=<0-100>` for the resulting absolute meter level (e.g., `energy=97`). NEVER emit ambiguous shorthand like `[-] energy: 1`!\n"
             )
         if self.is_vision_model_enabled() and call_type == "play":
             rules_block += (
@@ -50866,7 +58433,11 @@ class CampaignGeminiEngine:
                     elapsed_hours=0.08,
                     bio_needs=cur_bn_oa,
                 )
-                if preview_oa.get("completed_actions"):
+                if (
+                    preview_oa.get("completed_actions")
+                    or preview_oa.get("discontinued_actions")
+                    or preview_oa.get("spurious_sleeping_purged")
+                ):
                     self.db.save_ongoing_actions(
                         active_actions=preview_oa["active_actions"],
                         discontinued_actions=preview_oa["discontinued_actions"],
@@ -50992,10 +58563,23 @@ class CampaignGeminiEngine:
             except Exception:
                 tactical_pre_outcome_directive = ""
 
+        multiverse_traveler_directive = ""
+        self._last_multiverse_turn_context = None
+        if call_type == "play":
+            try:
+                mv_dir = self.evaluate_and_prepare_multiverse_traveler_turn(
+                    user_prompt=user_prompt,
+                    pending_occurrences=pending_sim_occs,
+                )
+                if mv_dir:
+                    multiverse_traveler_directive = "\n\n" + mv_dir + "\n"
+            except Exception:
+                multiverse_traveler_directive = ""
+
         if self.active_cache_name:
             config_args["cached_content"] = self.active_cache_name
             prompt_payload = (
-                f"{rules_block}{difficulty_tier_directive}{scene_milestones_directive}{bio_resolution_first_directive}{pre_turn_continuity_directive}{completed_transitions_directive}{simultaneous_occurrences_directive}{tactical_pre_outcome_directive}\n"
+                f"{rules_block}{difficulty_tier_directive}{scene_milestones_directive}{bio_resolution_first_directive}{pre_turn_continuity_directive}{completed_transitions_directive}{simultaneous_occurrences_directive}{tactical_pre_outcome_directive}{multiverse_traveler_directive}\n"
                 f"=== PLAYER INPUT ===\n{user_prompt}"
             )
         else:
@@ -51005,7 +58589,7 @@ class CampaignGeminiEngine:
                 + rules_block
             )
             prompt_payload = (
-                f"{db_context}{difficulty_tier_directive}{scene_milestones_directive}{bio_resolution_first_directive}{pre_turn_continuity_directive}{completed_transitions_directive}{simultaneous_occurrences_directive}{tactical_pre_outcome_directive}\n\n"
+                f"{db_context}{difficulty_tier_directive}{scene_milestones_directive}{bio_resolution_first_directive}{pre_turn_continuity_directive}{completed_transitions_directive}{simultaneous_occurrences_directive}{tactical_pre_outcome_directive}{multiverse_traveler_directive}\n\n"
                 f"=== PLAYER INPUT ===\n{user_prompt}"
             )
 
@@ -51057,11 +58641,13 @@ class CampaignGeminiEngine:
         if "CHRONOS" not in target_modules:
             target_modules.append("CHRONOS")
         self.db._prune_skipped_actors_for_llm = True
+        self.db._compact_sync_context_mode = True
         self.db._sync_transcript_filter_text = clean_transcript
         try:
             current_context = self.db.format_modular_context_prompt(modules=target_modules)
         finally:
             self.db._prune_skipped_actors_for_llm = False
+            self.db._compact_sync_context_mode = False
             self.db._sync_transcript_filter_text = ""
         libido_note = (
             "`libido` (adjusting for attractive sightings/touch vs. repulsive behavior), "
@@ -51218,6 +58804,32 @@ class CampaignGeminiEngine:
             else:
                 payload.bio_needs.washed_or_bathed_this_turn = True
                 payload.bio_needs.filth = 0
+
+        # Session #44 Deterministic Unambiguous Bio-State Delta Reconciliation:
+        # If `[HUD_SYNC]` or `[STATE_DELTA]` emitted a relative adjustment token (e.g. `[-] energy: 1` or `delta_energy=-1`),
+        # `extract_inline_hud_sync(narrative_text)` captures `delta_<metric> = -1`. Apply that relative delta against
+        # `self.db.get_bio_needs()` so the State-Sync LLM can never misinterpret `[-] energy: 1` as setting `energy = 1`!
+        try:
+            hud_sync_parsed = extract_inline_hud_sync(narrative_text)
+            if hud_sync_parsed:
+                base_bn = self.db.get_bio_needs() or {}
+                for m_key in (
+                    "energy", "willpower", "hunger", "thirst", "sleep_debt",
+                    "bladder", "solids", "bathroom", "libido", "warmth",
+                    "social", "pain", "filth", "adrenaline",
+                ):
+                    d_key = f"delta_{m_key}"
+                    if d_key in hud_sync_parsed and m_key not in hud_sync_parsed:
+                        base_v = _safe_int(base_bn.get(m_key), 85 if m_key in ("energy", "willpower") else 10)
+                        delta_v = int(hud_sync_parsed[d_key])
+                        upper_b = 100 if m_key in ("energy", "willpower", "adrenaline", "filth") else 500
+                        resolved_v = max(0, min(upper_b, base_v + delta_v))
+                        if payload.bio_needs is None:
+                            payload.bio_needs = BioNeedsUpdate(**{m_key: resolved_v})
+                        else:
+                            setattr(payload.bio_needs, m_key, resolved_v)
+        except Exception:
+            pass
         return payload
 
     def run_llm_deep_audit_and_repair(self, apply_repairs: bool = True) -> StateAuditAndRepairReport:
@@ -51901,19 +59513,20 @@ class CampaignGeminiEngine:
             "grumble, or make a fourth-wall comment about the part they're playing or the overall scene (`objected_to_order=True`), "
             "but they MUST ULTIMATELY FOLLOW THE PLAYER'S ORDERS and perform the scene as commanded!\n"
             "3. UNATTACHED / FREE-AGENT CHARACTERS (`is_unattached: true`, not attached to any specific world): "
-            "They treat the player's summon or direction as a mere REQUEST, not a binding command. Furthermore, even if not "
-            "explicitly summoned, an unattached character from `UNATTACHED FREE-AGENT & MULTIVERSE POOL` may arrive UNBIDDEN on set "
-            "(`unbidden_visitor_cameo`)—perhaps to watch from the sidelines with popcorn, perhaps to photobomb a dramatic "
-            "camera shot, or just to make a wry remark about the production!\n"
+            "Interdimensional travelers ONLY appear in `/screenplay` once the player has established rapport or respect with them "
+            "(e.g. worthy adversary, curious subject, or friend). Once unlocked, they treat the player's summon or direction as a "
+            "mere REQUEST, not a binding command. Only characters listed in `ELIGIBLE UNBIDDEN VISITORS` may arrive UNBIDDEN on set "
+            "(`unbidden_visitor_cameo`). Confused reincarnating bums (`confused_bum`) NEVER appear unbidden in `/screenplay` and "
+            "retain zero memory or recognition of the player.\n"
             "4. MEMORY ASYMMETRY ON THE MOVIE SET:\n"
             "   - ACTING NPCs REMEMBER NOTHING: World-attached acting NPCs (`is_unattached: false`) have their memories of "
             "the soundstage wiped the moment the cameras stop rolling; they retain ZERO memory of `/screenplay` in canon.\n"
             "   - THE SUBCONSCIOUS ALWAYS REMEMBERS: Populate `subconscious_observation` with a sharp psychological or meta-narrative "
             "insight from the player's Subconscious observing this take (persisted to `subconscious_memories`).\n"
-            "   - MULTIVERSE NPCs REMEMBER IF THEY WERE WATCHING: If any Multiverse / Unattached NPC was on set watching, "
-            "photobombing, or participating (either in `SUMMONED CAST` with `is_unattached: true` or arriving unbidden in "
-            "`unbidden_visitor_cameo`), record their name -> their memory of watching this shoot in `watching_multiverse_memories`. "
-            "Multiverse NPCs who were NOT watching do not appear in `watching_multiverse_memories`.\n"
+            "   - MULTIVERSE NPCs REMEMBER IF THEY WERE WATCHING (EXCEPT `confused_bum`): If an unlocked Multiverse / Unattached NPC "
+            "with cross-world memory was on set watching, photobombing, or participating, record their name -> their memory of watching "
+            "this shoot in `watching_multiverse_memories`. Multiverse NPCs who were NOT watching (or who have `remembers_player_across_worlds: false`) "
+            "do not appear in `watching_multiverse_memories`.\n"
             f"5. DEDICATED MOVIE SET ASSISTANT (`{assistant_name}`, Female): She is always at the player's side by the "
             "director's monitor. In `assistant_director_critique` (and spoken in `director_narrative` with "
             f"`[VOICE: Clara Vance | Female]`), she expresses her honest personal opinion on the scene and offers "
@@ -51928,6 +59541,10 @@ class CampaignGeminiEngine:
             "present-tense action lines, centered UPPERCASE character names, parentheticals for objections/delivery, and dialogue)."
         )
 
+        eligible_unbidden_pool = [
+            u for u in unattached_pool if can_traveler_appear_unbidden_in_screenplay(u)
+        ]
+
         prompt = (
             f"=== CURRENT MOVIE SET CONFIGURATION ===\n"
             f"- Set Title: {set_state.get('set_title')}\n"
@@ -51940,8 +59557,8 @@ class CampaignGeminiEngine:
             f"{json.dumps(available_backdrops[:25], indent=2, default=str, ensure_ascii=False)}\n\n"
             f"=== AVAILABLE WORLD-BOUND CHARACTERS ACROSS ALL WORLDS (SUMMONABLE BY NAME IN PROMPT) ===\n"
             f"{json.dumps(available_world_cast[:35], indent=2, default=str, ensure_ascii=False)}\n\n"
-            f"=== UNATTACHED FREE-AGENT & MULTIVERSE POOL (CAN ARRIVE UNBIDDEN TO WATCH / PHOTOBOMB / COMMENT & WILL REMEMBER IF WATCHING) ===\n"
-            f"{json.dumps(unattached_pool[:15], indent=2, default=str, ensure_ascii=False)}\n\n"
+            f"=== ELIGIBLE UNBIDDEN VISITORS (RAPPORT-UNLOCKED MULTIVERSE & FREE AGENTS WHO MAY ARRIVE UNBIDDEN) ===\n"
+            f"{json.dumps(eligible_unbidden_pool[:15], indent=2, default=str, ensure_ascii=False)}\n\n"
             f"=== PREVIOUS TAKES / TURNS ON THIS SET ===\n"
             f"{json.dumps(prior_takes, indent=2, default=str, ensure_ascii=False)}\n\n"
             f"=== PLAYER PROMPT / DIRECTORIAL TURN INPUT ===\n"
@@ -52141,7 +59758,13 @@ class CampaignGeminiEngine:
         addressed_items = self.db.get_addressed_analysis_items(campaign_id=cid, include_codebase_addressed=True)
         active_routing = self.get_effective_model_summary()
         full_state["active_model_routing"] = active_routing
-        full_state["position_debug_logs"] = self.db.get_position_debug_logs_db(campaign_id=cid, limit=250)
+        full_state["position_debug_logs"] = self.db.get_position_debug_logs_db(
+            campaign_id=cid,
+            limit=250,
+            current_version_only=True,
+            current_app_version=cur_app_version,
+            deduplicate=True,
+        )
         screens = build_analysis_pseudoworld_telemetry_screens(full_state, model_summary=active_routing)
 
         settings_map = full_state.get("settings") or self.db.load_settings() or {}
@@ -52274,10 +59897,17 @@ class CampaignGeminiEngine:
             )
 
             prior_passes_summary = "\n".join(iteration_trace) if iteration_trace else "(Initial pass — no prior iterations yet)"
+            live_diag = build_query_targeted_live_db_diagnostics(
+                query_text=effective_query,
+                full_state=full_state,
+                selected_domains=selected_domains,
+            )
 
             prompt = (
                 f"=== /ANALYSIS MULTI-ITERATION EXAMINATION PASS #{iteration_idx} OF {eff_max_iterations} ===\n"
-                f"USER QUERY: {effective_query}\n"
+                f"USER QUERY (PRIMARY MANDATORY TARGET — DO NOT IGNORE OR WANDER OFF): {effective_query}\n"
+                f"=== PRE-COMPUTED DETERMINISTIC QUERY-FOCUS & LIVE DB ANOMALY BRIEF ===\n"
+                f"{live_diag['anomaly_brief']}\n\n"
                 f"CURRENT PASS FOCUS: {next_focus_note or 'Initial root-cause & broader problem category identification'}\n"
                 f"DATA DOMAINS INJECTED IN THIS PASS: {json.dumps(selected_domains)}\n"
                 f"ALREADY EXAMINED DOMAINS ({len(examined_domains)}/{len(ANALYSIS_AVAILABLE_DATA_DOMAINS)}): {json.dumps(examined_domains)}\n"
@@ -52287,10 +59917,14 @@ class CampaignGeminiEngine:
                 f"=== ACCUMULATED MULTI-ITERATION EXAMINATION TRACE ===\n{prior_passes_summary}\n\n"
                 f"=== OCTO-CAM WORKSTATION SCREEN TELEMETRY ===\n{json.dumps(screens, indent=2, default=str)}\n\n"
                 f"=== HARNESS ARCHITECTURE & TABLE METRICS ===\n{json.dumps(harness_manifest, indent=2, default=str)}\n\n"
-                f"=== ACTIVE CAMPAIGN & WORLD CLOCK ===\n{json.dumps({'campaign': camp, 'world_clock': wc, 'bio_needs': full_state.get('bio_needs')}, indent=2, default=str)}\n\n"
+                f"=== ACTIVE CAMPAIGN & WORLD CLOCK ===\n"
+                f"{json.dumps({'campaign': camp, 'world_clock': wc, 'current_location': full_state.get('current_location') or _coerce_world_state_mapping(full_state.get('world_state')).get('current_location')}, indent=2, default=str)}\n\n"
                 f"=== FULL DATA SLICES FOR THIS ITERATION ({', '.join(selected_domains)}) ===\n"
                 f"{json.dumps(domain_payload, indent=2, default=str)}\n\n"
-                f"=== ITERATION CONTROL DIRECTIVE ===\n"
+                f"=== ITERATION CONTROL & STRICT QUERY-LOCK DIRECTIVE ===\n"
+                f"- CRITICAL: Populate the exact JSON schema keys `harness_and_db_introspection`, `narrative_vs_db_consistency`, `broader_problem_category`, `actionable_advice_and_feedback`, `systematic_architectural_recommendations`, and `coding_llm_patch_specification`. Every bullet MUST directly diagnose and solve `USER QUERY`: `{effective_query}` using concrete Python functions, MariaDB tables/columns, and deterministic invariants.\n"
+                f"- DO NOT mention unrelated rooms, characters, coordinates, or biological needs that are not implicated by `USER QUERY`.\n"
+                f"- STRICT BAN ON STORY/PROSE COACHING: NEVER output creative-writing advice, emotional/sensory prose tips, or unrelated past bug topics.\n"
                 f"- If you need to examine any of the REMAINING UNEXAMINED DOMAINS ({', '.join(remaining_domains) or 'NONE — all domains examined; set continue_examination = False'}) "
                 f"and `iteration_idx < {eff_max_iterations}`, set `continue_examination = True`, "
                 f"populate `requested_data_domains` with unexamined domains, and specify `next_examination_focus`.\n"
@@ -52309,22 +59943,17 @@ class CampaignGeminiEngine:
                 },
             )
             step_outcome = parse_pydantic_schema_resilient(resp.text, DeepGameAnalysisOutcome)
-            # Session #22 Deterministic Live-Catalog Fallback Enrichment:
-            # If the LLM response omitted or left `harness_and_db_introspection` / `narrative_vs_db_consistency`
-            # blank on this pass, synthesize concrete domain telemetry from `domain_payload` so `/analysis`
-            # never falls back to generic one-line placeholder text.
             if not (step_outcome.harness_and_db_introspection or "").strip():
                 step_outcome.harness_and_db_introspection = (
-                    f"Examined {', '.join(selected_domains)} tables and harness state for '{_clip(effective_query, 100)}'."
+                    f"Inspected live MariaDB slices across {', '.join(selected_domains)} for query '{_clip(effective_query, 100)}': "
+                    f"{live_diag['anomaly_brief']}"
                 )
             else:
                 step_outcome.harness_and_db_introspection = clean_verbose_slice_dump_from_introspection(
                     step_outcome.harness_and_db_introspection
                 )
             if not (step_outcome.narrative_vs_db_consistency or "").strip():
-                step_outcome.narrative_vs_db_consistency = (
-                    f"Cross-checked narrative turn history against {', '.join(selected_domains)} tables."
-                )
+                step_outcome.narrative_vs_db_consistency = live_diag["consistency_summary"]
             iteration_outcomes.append(step_outcome)
 
             step_cat = (step_outcome.broader_problem_category or "").strip()
@@ -53334,15 +60963,20 @@ class InteractiveCampaignShell:
         print("-" * 78)
 
         if self.engine and (state["events"] or state["world_state"]):
+            recap_text = ""
             try:
                 recap_text = self.engine.generate_startup_recap()
-                wait_key = cfg.get("wait_for_key", "on").lower() == "on"
-                self.audio.compile_and_play_turn(recap_text, scene_window=self.scene_window, wait_for_keypress=wait_key)
             except Exception as e:
                 print(f"  [Offline Local Digest: {e}]")
                 for ev in state["events"][-3:]:
                     print(f"  * {ev['title']} ({ev['location']}): {ev['summary']}")
                 print()
+            if recap_text:
+                wait_key = cfg.get("wait_for_key", "on").lower() == "on"
+                try:
+                    self.audio.compile_and_play_turn(recap_text, scene_window=self.scene_window, wait_for_keypress=wait_key)
+                except Exception:
+                    print(f"\n{strip_director_cues(recap_text)}\n")
 
         recent_turns = self.db.get_recent_turns(limit=limit)
         if recent_turns:
@@ -53503,7 +61137,7 @@ class InteractiveCampaignShell:
                     self.enter_screenplay_mode(quiet_banner=True)
                 q_name = " ".join(args[1:]).strip().lower()
                 found_actor = None
-                for c in roster["world_attached_cast"] + roster["unattached_cast"]:
+                for c in roster["unattached_cast"] + roster["world_attached_cast"]:
                     if q_name == c["name"].lower() or q_name in c["name"].lower():
                         found_actor = dict(c)
                         break
@@ -55548,15 +63182,20 @@ class InteractiveCampaignShell:
 
             bn = self.db.get_bio_needs()
             sit_needs = self.db.get_situational_needs()
-            print("\n--- Core Biological Drives (0=Sated/Clean, 60+=Polite Nudge, 85+=Rude ALL-CAPS Demand) ---")
-            core_keys = ["hunger", "thirst", "warmth", "social", "bathroom", "filth"]
+            contams = self.db.get_surface_contaminants()
+            print("\n--- Core Biological Drives (0=Sated/Clean, 60+=Polite Nudge, 85+=Rude ALL-CAPS Demand, >100=Willpower Crisis) ---")
+            core_keys = ["hunger", "thirst", "bladder", "solids", "warmth", "social", "filth"]
             if libido_on:
                 core_keys.append("libido")
             for k in core_keys:
-                v = int(bn[k])
-                bar = "#" * (v // 5) + "." * (20 - (v // 5))
-                status = "CRITICAL!" if v >= 85 else ("SERIOUS" if v >= 60 else "OK")
-                print(f"  {k.capitalize():<12} [{bar}] {v:>3}/100  ({status})")
+                v = int(bn.get(k, 0))
+                bar_fill = min(20, max(0, v // 5))
+                bar = "#" * bar_fill + "." * (20 - bar_fill)
+                status = "OVERFLOW!" if v > 100 else ("CRITICAL!" if v >= 85 else ("SERIOUS" if v >= 60 else "OK"))
+                extra_note = ""
+                if k == "filth":
+                    extra_note = f" | Feeling: {bn.get('hygiene_word') or 'Clean'} | Contaminants: {len(contams)}"
+                print(f"  {k.capitalize():<12} [{bar}] {v:>3}/100  ({status}{extra_note})")
             if not libido_on:
                 print("  Libido       [EXCLUDED BY CONTENT SAFETY SETTING]")
 
@@ -55574,9 +63213,14 @@ class InteractiveCampaignShell:
             print("\n--- Energy, Sleep, Pain, Adrenaline & Willpower ---")
             for k in ("energy", "sleep_debt", "pain", "adrenaline", "willpower"):
                 v = int(bn[k])
-                bar = "#" * (v // 5) + "." * (20 - (v // 5))
+                bar_fill = min(20, max(0, v // 5))
+                bar = "#" * bar_fill + "." * (20 - bar_fill)
                 print(f"  {k.capitalize():<12} [{bar}] {v:>3}/100")
-            print(f"  Calories     : ~{bn['calories_kcal']} kcal\n")
+
+            print("\n--- Nutritional Status (Calories, Macronutrients & Micronutrients — Live Metabolic Tracking) ---")
+            print(f"  Calories     : ~{bn['calories_kcal']} kcal")
+            print(f"  Macros       : {bn.get('macro_balance') or 'Protein: optimal, Carbs: optimal, Fats: optimal, Fiber: optimal'}")
+            print(f"  Micros       : {bn.get('micro_status') or 'Vitamin C: normal, Iron: normal, Electrolytes: normal, Caffeine: 0mg'}\n")
 
         elif cmd in ("/hygiene", "/clean"):
             if args and args[0].lower() == "clean":
@@ -55601,7 +63245,7 @@ class InteractiveCampaignShell:
                     )
             print()
 
-        elif cmd in ("/health", "/medical"):
+        elif cmd == "/medical" or (cmd == "/health" and (not args or args[0].lower() in ("raw", "nutrition", "vitals"))):
             show_raw = bool(args and args[0].lower() == "raw")
             has_med = self.db.character_has_medical_or_nutrition_expertise()
             bn = self.db.get_bio_needs()
@@ -56655,22 +64299,10 @@ class InteractiveCampaignShell:
                     "the_core",
                     "equipment",
                 ):
-                    if fk in (
-                        "sanctuary",
-                        "vesperas_sanctuary",
-                        "vespera_sanctuary",
-                        "teleport",
-                        "teleporting",
-                        "core",
-                        "the_core",
-                        "equipment",
-                    ):
-                        default_room = "Vespera's Sanctuary"
-                    elif fk in ("concourse", "central_concourse", "rubberband", "rubber_band", "rubber_banding"):
-                        default_room = "Central Concourse"
-                    else:
-                        default_room = "Mortimer's Quarters"
+                    default_room = self.db.get_current_location() or "Starting Area"
                     q_target = fv or default_room
+                    camp_fx = self.db.get_active_campaign_meta() or {}
+                    pc_nm_fx = camp_fx.get("character_name") or "Protagonist"
                     q_fix = self.db.set_protagonist_location_authoritative(
                         q_target,
                         sync_companions=True,
@@ -56680,10 +64312,10 @@ class InteractiveCampaignShell:
                     ) or {}
                     print(
                         f"[+] Reconciled Protagonist Spatial Anchor, Post-Lifecycle Drift & Multi-Sector Equipment Consolidation:\n"
-                        f"    Authoritative Location : {q_fix.get('location_name', q_target)} (Loc ID: {q_fix.get('location_id', 204)})\n"
-                        f"    Spatial Anchor Tag     : {q_fix.get('spatial_anchor_tag', 'LOC204_VESPERAS_SANCTUARY_HARMONY')}\n"
-                        f"    Synced Companions      : {', '.join(q_fix.get('synced_companions') or ['Elena'])}\n"
-                        f"    Consolidated Equipment : {q_fix.get('consolidated_equipment_count', 0)} device(s) -> 'Mortimer Kramer'\n"
+                        f"    Authoritative Location : {q_fix.get('location_name', q_target)} (Loc ID: {q_fix.get('location_id', 0)})\n"
+                        f"    Spatial Anchor Tag     : {q_fix.get('spatial_anchor_tag', 'ACTIVE_ANCHOR')}\n"
+                        f"    Synced Companions      : {', '.join(q_fix.get('synced_companions') or []) or 'None'}\n"
+                        f"    Consolidated Equipment : {q_fix.get('consolidated_equipment_count', 0)} device(s) -> '{pc_nm_fx}'\n"
                         f"    Purged Ongoing Transits: {q_fix.get('purged_ongoing_transits', 0)}"
                     )
                 elif hasattr(BioNeedsUpdate, fk) and (not fv or fv.lstrip("-").isdigit()):
@@ -56899,6 +64531,150 @@ class InteractiveCampaignShell:
                         f"    TTL         : {rec.get('turns_remaining', DEFAULT_TACTICAL_ORDER_TTL_TURNS)}/{rec.get('ttl_turns', DEFAULT_TACTICAL_ORDER_TTL_TURNS)} turns (expires turn #{rec.get('expires_at_turn')})\n"
                         f"    Compliance  : {rec['compliance_status']} ({rec['compliance_reason']})"
                     )
+
+        elif cmd in ("/health", "/anatomy", "/bodyparts", "/treat"):
+            sub = args[0].lower() if args else "status"
+            rest = " ".join(args[1:]).strip() if len(args) > 1 else ""
+            cid_h = self.db.get_active_campaign_id()
+            self.db.ensure_character_body_parts_initialized(campaign_id=cid_h)
+            all_bp_map = self.db.get_all_characters_body_parts_map(campaign_id=cid_h)
+            pc_nm_h = (
+                self.db.get_protagonist_name(cid_h)
+                or str((self.db.get_active_campaign_meta(cid_h) or {}).get("character_name") or "").strip()
+                or "Protagonist"
+            )
+
+            if sub in ("treat", "apply", "medicate") or (cmd == "/treat" and args):
+                raw_tr = " ".join(args).strip() if cmd == "/treat" and sub not in ("treat", "apply", "medicate") else rest
+                if "|" in raw_tr:
+                    parts_tr = [x.strip() for x in raw_tr.split("|")]
+                    c_target = parts_tr[0] or pc_nm_h
+                    tr_desc = parts_tr[1] if len(parts_tr) >= 2 and parts_tr[1] else "field medical dressing and stabilization"
+                    part_filter = [p.strip().lower().replace(" ", "_") for p in parts_tr[2].split(",") if p.strip()] if len(parts_tr) >= 3 else None
+                else:
+                    known_chars_h = sorted(
+                        set(list(all_bp_map.keys()) + [pc_nm_h]),
+                        key=lambda nm: -len(nm),
+                    )
+                    c_target = pc_nm_h
+                    rem_tr = raw_tr
+                    low_tr = raw_tr.lower()
+                    for cand_c in known_chars_h:
+                        c_low_nm = cand_c.strip().lower()
+                        if c_low_nm and (low_tr == c_low_nm or low_tr.startswith(c_low_nm + " ")):
+                            c_target = cand_c
+                            rem_tr = raw_tr[len(cand_c):].strip()
+                            break
+                    canonical_bp_keys = (
+                        "left_shoulder", "right_shoulder", "left_arm", "right_arm",
+                        "left_hand", "right_hand", "left_leg", "right_leg",
+                        "left_foot", "right_foot", "back_spine", "abdomen",
+                        "pelvis", "chest", "torso", "neck", "head",
+                    )
+                    matched_bps: List[str] = []
+                    rem_low_norm = rem_tr.lower()
+                    for bpk in canonical_bp_keys:
+                        bpk_space = bpk.replace("_", " ")
+                        if re.search(rf"\b(?:{re.escape(bpk)}|{re.escape(bpk_space)})\b", rem_low_norm):
+                            mapped_bp = "chest" if bpk == "torso" else bpk
+                            if mapped_bp not in matched_bps:
+                                matched_bps.append(mapped_bp)
+                            rem_tr = re.sub(
+                                rf"\b(?:{re.escape(bpk)}|{re.escape(bpk_space)})\b",
+                                "",
+                                rem_tr,
+                                flags=re.IGNORECASE,
+                            ).strip(" ,;-")
+                    part_filter = matched_bps if matched_bps else None
+                    tr_desc = rem_tr.strip() or raw_tr.strip() or "field medical dressing and stabilization"
+                cur_prof = self.db.get_character_body_parts(c_target, campaign_id=cid_h)
+                applied = apply_medical_treatment_to_character_body_parts(
+                    cur_prof,
+                    treatment_description=tr_desc,
+                    target_part_keys=part_filter,
+                    medic_skill_proficiency=95.0,
+                    current_turn=max(1, self.db.get_current_turn_number(cid_h)),
+                    character_name=c_target,
+                )
+                eval_after = self.db.upsert_character_body_parts(c_target, applied["body_parts"], campaign_id=cid_h)
+                print(
+                    f"[+] Applied Medical Treatment to '{c_target}' ({tr_desc}):\n"
+                    f"    Treated Body Parts : {', '.join(applied.get('treated_parts') or ['(no damaged parts matched)'])}\n"
+                    f"    Anatomical Status  : {eval_after.get('overall_anatomical_status')}\n"
+                    f"    Active Impairments : {', '.join(eval_after.get('active_impairments') or ['None'])}"
+                )
+            elif sub in ("damage", "injure", "hurt") and "|" in rest:
+                parts_d = [x.strip() for x in rest.split("|")]
+                c_target = parts_d[0] or pc_nm_h
+                p_key = parts_d[1].lower() if len(parts_d) > 1 else "left_arm"
+                dmg_amt = _safe_float(parts_d[2], 35.0) if len(parts_d) > 2 else 35.0
+                dmg_tp = parts_d[3].lower() if len(parts_d) > 3 else "laceration_bleeding"
+                cur_prof = self.db.get_character_body_parts(c_target, campaign_id=cid_h)
+                inf = inflict_anatomical_body_part_damage(
+                    cur_prof,
+                    part_key=p_key,
+                    damage_amount=dmg_amt,
+                    damage_type=dmg_tp,
+                    character_name=c_target,
+                )
+                eval_after = self.db.upsert_character_body_parts(c_target, inf["body_parts"], campaign_id=cid_h)
+                print(
+                    f"[+] Inflicted Anatomical Damage on '{c_target}' -> {p_key} (-{dmg_amt:.1f}%, type={dmg_tp}):\n"
+                    f"    Status      : {eval_after.get('overall_anatomical_status')}\n"
+                    f"    Impairments : {', '.join(eval_after.get('active_impairments') or ['None'])}"
+                )
+            elif sub in ("tick", "recover"):
+                hrs_t = _safe_float(rest, 1.0) if rest else 1.0
+                for c_nm, c_prof in all_bp_map.items():
+                    t_res = tick_character_body_parts_recovery_and_mortality(
+                        c_prof,
+                        elapsed_hours=hrs_t,
+                        turns_elapsed=1,
+                        character_name=c_nm,
+                    )
+                    self.db.upsert_character_body_parts(c_nm, t_res["body_parts"], campaign_id=cid_h)
+                    for al in (t_res.get("alerts") or []):
+                        print(f"  {al}")
+                print(f"[+] Advanced anatomical body-part recovery & vital-organ mortality countdowns by +{hrs_t:.2f}h.")
+            else:
+                filter_char = " ".join(args).strip().lower() if (args and sub not in ("status", "list", "all")) else ""
+                print("\n" + "=" * 78)
+                print("  ANATOMICAL BODY-PART HEALTH, DAMAGE TYPES, IMPAIRMENTS & VITAL ORGANS")
+                print("=" * 78)
+                for c_nm, c_prof in all_bp_map.items():
+                    if filter_char and filter_char not in c_nm.lower():
+                        continue
+                    ev = compute_anatomical_abilities_and_impairments(c_prof, character_name=c_nm)
+                    print(
+                        f"\n  * {c_nm} — Overall Status: {ev['overall_anatomical_status']} "
+                        f"(Alive={ev['is_alive']} | Dying={ev['is_dying']} | Lowest Vital={ev['lowest_vital_health_pct']:.1f}%)"
+                    )
+                    if ev["vital_mortality_countdowns"]:
+                        for vc in ev["vital_mortality_countdowns"]:
+                            print(
+                                f"    [!] VITAL ORGAN DISABLED: {vc['display_name']} (0.0% | {vc['damage_type']}) -> "
+                                f"{vc['mortality_turns_remaining']} turn(s) remaining before death!"
+                            )
+                    if ev["active_impairments"]:
+                        print(f"    Functional Impairments: {' | '.join(ev['active_impairments'])}")
+                    for spec in ANATOMICAL_BODY_PART_CATALOG:
+                        pk = spec["part_key"]
+                        p = c_prof.get(pk) or {}
+                        hp = float(p.get("health_pct", 100.0))
+                        if hp < 100.0 or not filter_char:
+                            vital_tag = " [VITAL]" if p.get("is_vital_for_life") else ""
+                            stab_tag = "STABILIZED" if p.get("is_stabilized", True) else "UNTREATED/BLEEDING"
+                            tr_tag = f" | Treatment: {p.get('active_treatment')} (Floor: {float(p.get('recovery_floor_pct') or 0.0):.1f}%)" if p.get("active_treatment") else ""
+                            print(
+                                f"      - {p.get('display_name', pk):<22}{vital_tag:<8}: {hp:5.1f}% [{p.get('severity_tier', 'Healthy')}] "
+                                f"| Damage: {p.get('damage_type', 'none')} | {stab_tag}{tr_tag}"
+                            )
+                print("\n  Commands:")
+                print("    /health [CharacterName]")
+                print("    /health treat <Character> | <Treatment Description> [| <part_key1,part_key2>]")
+                print("    /health damage <Character> | <part_key> | <damage_pct> | <damage_type>")
+                print("    /health tick [hours]")
+                print("=" * 78 + "\n")
 
         elif cmd == "/conditions":
             sub = args[0].lower() if args else "status"
@@ -57505,6 +65281,25 @@ class InteractiveCampaignShell:
                 print(f"  * {oe['entity_name']} ({oe['entity_type']} @ {oe['location']}): {oe['growth_stage']} | Moisture={oe['moisture_level']:.0f}% | Spoil={oe['spoilage_pct']:.0f}% | Decay={oe['decay_pct']:.0f}%")
             print()
 
+        elif cmd in ("/travelers", "/multiverse"):
+            mvs = self.db.get_multiverse_npcs()
+            kills = _safe_int(self.db.load_settings().get("multiverse_traveler_kills", "0"), 0)
+            print(f"\n--- Multiverse Whispers & Interdimensional Travelers ({len(mvs)}/{MAX_MULTIVERSE_TRAVELERS} Active | Traveler Kills={kills}) ---")
+            if not mvs:
+                print("  (No interdimensional echoes detected yet.)")
+            for idx_mv, mv in enumerate(mvs, 1):
+                unlocked = is_traveler_unlocked_for_screenplay(mv)
+                sightings = _safe_int(mv.get("sightings_count"), 0)
+                rapport = str(mv.get("rapport_status") or "unmet")
+                hint_txt = str(mv.get("seek_hint") or "Rumored to drift along improbable crossroads.").strip()
+                if sightings > 0 or unlocked:
+                    sp_tag = " [/screenplay UNLOCKED]" if unlocked else " [/screenplay LOCKED — Needs Rapport/Respect]"
+                    print(f"  {idx_mv}. {mv['name']} | Power: {mv.get('power_tier', 'unknown')} | Rapport: {rapport}{sp_tag} | Sightings: {sightings}")
+                    print(f"     Rumor / Seek Hint: {hint_txt}")
+                else:
+                    print(f"  {idx_mv}. [Unmet Multiverse Echo #{idx_mv}] | Rumor / Seek Hint: {hint_txt}")
+            print()
+
         elif cmd == "/map":
             cid = self.db.get_active_campaign_id()
             st = self.db.export_full_state()
@@ -57825,6 +65620,34 @@ class InteractiveCampaignShell:
                             print(f"  {t_al}")
                     except Exception as e:
                         log_model_task(f"  [Tactical Preparedness TTL Notice] Skipped ({e}).")
+
+                    # 4g. Session #40: Reconcile & Tick Anatomical Body-Part Health, Damage-Type Medical Treatments & Vital-Organ Mortality Countdowns
+                    try:
+                        anat_hrs = max(0.05, float(getattr(self.db, "last_hours_advanced", 0.20) or 0.20))
+                        anat_alerts = self.db.reconcile_and_tick_character_anatomical_health_on_turn(
+                            player_input=player_input,
+                            raw_narrative=clean_narrative,
+                            elapsed_hours=anat_hrs,
+                        )
+                        for a_al in anat_alerts:
+                            print(f"  {a_al}")
+                    except Exception as e:
+                        log_model_task(f"  [Anatomical Body-Part Health Notice] Skipped ({e}).")
+
+                    # 4h. Session #52: Reconcile Multiverse Traveler Sightings, Rapport, Kills, Archetype Outcomes & Occasional Succubus DB Probe
+                    try:
+                        mv_alerts = self.db.reconcile_multiverse_traveler_turn_outcomes(
+                            player_input=player_input,
+                            raw_narrative=clean_narrative,
+                            active_encounter_ctx=getattr(self.engine, "_last_multiverse_turn_context", None),
+                            campaign_id=self.db.get_active_campaign_id(),
+                        )
+                        for mv_al in mv_alerts:
+                            print(f"  {mv_al}")
+                        if hasattr(self.engine, "maybe_run_succubus_background_db_probe"):
+                            self.engine.maybe_run_succubus_background_db_probe()
+                    except Exception as e:
+                        log_model_task(f"  [Multiverse Traveler Notice] Skipped ({e}).")
 
                     self.db._turn_allowed_filth_delta = 0
 
@@ -58164,15 +65987,41 @@ class InteractiveCampaignShell:
         set_st = self.db.get_or_create_active_screenplay_set()
         roster = self.db.gather_all_worlds_cast_and_backdrops()
         all_known_actors = list(roster.get("world_attached_cast", [])) + list(roster.get("unattached_cast", []))
+        all_mv_rows = self.db.get_multiverse_npcs()
+        locked_mv_names_low: Dict[str, str] = {}
+        no_unbidden_mv_names_low: Set[str] = set()
+        for mv_r in all_mv_rows:
+            mv_nm = str(mv_r.get("name") or "").strip()
+            if not mv_nm:
+                continue
+            if not is_traveler_unlocked_for_screenplay(mv_r):
+                locked_mv_names_low[mv_nm.lower()] = mv_nm
+                for sep_tok in (" the ", " of ", " from ", " on "):
+                    if sep_tok in mv_nm.lower():
+                        b_mk = mv_nm.lower().split(sep_tok, 1)[0].strip()
+                        if len(b_mk) >= 3:
+                            locked_mv_names_low[b_mk] = mv_nm
+            if not can_traveler_appear_unbidden_in_screenplay(mv_r):
+                no_unbidden_mv_names_low.add(mv_nm.lower())
 
         # Detect any natural-language individual actor dismissals in the player's directive first
-        summoned = list(set_st.get("summoned_cast") or [])
+        summoned = [
+            a for a in list(set_st.get("summoned_cast") or [])
+            if str(a.get("name") or "").strip().lower() not in locked_mv_names_low
+        ]
         pre_dismissed_names = detect_natural_language_screenplay_dismissals(directive, summoned)
         pre_dismissed_lower = {n.lower() for n in pre_dismissed_names}
 
-        # Pre-detect any known characters explicitly named in the player's free-text prompt (excluding dismissed ones)
+        # Pre-detect any known characters explicitly named in the player's free-text prompt (excluding dismissed or rapport-locked travelers)
         summoned_lower = {str(a.get("name") or "").lower() for a in summoned}
         dir_lower = directive.lower()
+        for l_key, full_mv_nm in locked_mv_names_low.items():
+            if len(l_key) >= 4 and l_key in dir_lower:
+                print(
+                    f"  [SOUNDSTAGE RAPPORT GATE]: Interdimensional traveler '{full_mv_nm}' has not yet established "
+                    "rapport or respect with you in-world and declines to appear on the /screenplay soundstage."
+                )
+                break
         pre_summoned_notes: List[str] = []
         for candidate in all_known_actors:
             c_name = str(candidate.get("name") or "").strip()
@@ -58181,6 +66030,7 @@ class InteractiveCampaignShell:
                 and len(c_name) >= 3
                 and c_name.lower() not in summoned_lower
                 and c_name.lower() not in pre_dismissed_lower
+                and c_name.lower() not in locked_mv_names_low
                 and c_name.lower() in dir_lower
             ):
                 summoned.append(dict(candidate))
@@ -58194,6 +66044,12 @@ class InteractiveCampaignShell:
 
         with TURN_SPINNER.active("Rolling cameras on the Multiverse Movie Set"):
             outcome = self.engine.run_screenplay_movie_set_direction(directive, set_st, roster)
+        # Scrub any unbidden cameo from rapport-locked travelers or confused_bum
+        raw_cameo_txt = str(getattr(outcome, "unbidden_visitor_cameo", "") or "").strip()
+        if raw_cameo_txt:
+            cameo_low = raw_cameo_txt.lower()
+            if any(k in cameo_low for k in locked_mv_names_low) or any(k in cameo_low for k in no_unbidden_mv_names_low):
+                outcome.unbidden_visitor_cameo = ""
         ensure_screenplay_director_narrative(outcome, set_state=set_st, directive=directive)
 
         # Apply any dynamic backdrop change resolved from the player's prompt (existing world or brand-new scene)
@@ -58215,7 +66071,7 @@ class InteractiveCampaignShell:
         _, matched_to_dismiss = dismiss_screenplay_actors_from_cast(summoned, combined_dismiss_queries)
         dismissed_canon_lower = {str(a.get("name") or "").lower() for a in matched_to_dismiss} | {q.lower() for q in combined_dismiss_queries}
 
-        # Auto-summon any newly summoned characters or performing actors from outcome (unless they are being dismissed)
+        # Auto-summon any newly summoned characters or performing actors from outcome (unless dismissed or rapport-locked)
         newly_requested = list(getattr(outcome, "newly_summoned_characters", []) or [])
         for beat in getattr(outcome, "actor_beats", []) or []:
             b_name = (getattr(beat, "character_name", "") or "").strip()
@@ -58224,7 +66080,12 @@ class InteractiveCampaignShell:
 
         for req_name in newly_requested:
             rq_clean = str(req_name or "").strip()
-            if not rq_clean or rq_clean.lower() in summoned_lower or rq_clean.lower() in dismissed_canon_lower:
+            if (
+                not rq_clean
+                or rq_clean.lower() in summoned_lower
+                or rq_clean.lower() in dismissed_canon_lower
+                or rq_clean.lower() in locked_mv_names_low
+            ):
                 continue
             found_actor = None
             for c in all_known_actors:
@@ -58247,7 +66108,11 @@ class InteractiveCampaignShell:
                     "origin_world": "Unattached / Custom Summon" if is_unatt else (set_st.get("source_world_label") or "Multiverse Soundstage"),
                     "is_unattached": is_unatt,
                 }
-            if found_actor["name"].lower() not in summoned_lower and found_actor["name"].lower() not in dismissed_canon_lower:
+            if (
+                found_actor["name"].lower() not in summoned_lower
+                and found_actor["name"].lower() not in dismissed_canon_lower
+                and found_actor["name"].lower() not in locked_mv_names_low
+            ):
                 summoned.append(found_actor)
                 summoned_lower.add(found_actor["name"].lower())
                 if found_actor.get("is_unattached"):
