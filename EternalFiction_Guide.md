@@ -4,7 +4,7 @@
 
 ## 1. Quick Steps to Setup and Run
 
-`EternalFiction.py` is a single-file, MariaDB-backed, multi-campaign narrative RPG and biomedical/world simulation engine featuring a Subconscious inner-voice narrator, 3-tier autonomous off-screen NPC simulation across Gemini and LAN Ollama host/model pools, procedural audio/TTS voice synthesis, and live scene visualization.
+`EternalFiction` is a modular, class-based, MariaDB-backed, multi-campaign narrative RPG and biomedical/world simulation engine organized into 12 Systems and 40 Subsystem modules (`eternal_fiction/`), featuring a Subconscious inner-voice narrator, 3-tier autonomous off-screen NPC simulation across Gemini and LAN Ollama host/model pools, procedural audio/TTS voice synthesis, and live scene visualization. Extract `EternalFiction_Package.zip` to run the split `eternal_fiction/` package directly (`python3 -m eternal_fiction` or `python3 run_eternal_fiction.py`), or run the included `./combine_standalone.sh` shell script whenever you want to assemble a single-file standalone `EternalFiction.py`.
 
 ### Step 1: Install System & Python Dependencies
 
@@ -86,17 +86,26 @@ Example `~/.EternalFiction.json` (automatically generated and synced via `/setti
 > - When `ollama_vision_enabled` is `on` and `ollama_image_model` is set to `x/flux2-klein:9b` (or even if an older config still says `x/flux-klein:9b`), the engine queries `/api/tags` across your configured Ollama hosts, locks exclusively onto the confirmed installed model tag (`x/flux2-klein:9b`) without falling back to uninstalled aliases, and calls `/api/generate` with `"stream": true` first so Ollama's `imagegen` runner streams NDJSON progress chunks and delivers the base64 `"image"` payload reliably.
 > - **Handling `HTTP 400: image generation models are not currently supported` (Strict Self-Hosted Separation)**: Although `ollama pull x/flux2-klein:9b` downloads the model from Ollama's registry on all platforms, standard/Linux and recent Ollama server binaries explicitly reject `imagegen` capability models at runtime on `/api/generate` (Ollama's experimental MLX `imagegen` runner was only enabled in select macOS preview builds). When the engine detects this HTTP 400 response, it activates a **session circuit-breaker** (so it never hammers your Ollama server with repeated 400 requests on subsequent turns), maintains **strict separation between self-hosted and cloud resources** (never silently falling back to cloud Gemini APIs when Ollama mode is active), and supports routing scene images to a dedicated self-hosted LAN `"image_host"` in `~/.EternalFiction.json` (supporting OpenAI-compatible `/v1/images/generations` and Stable Diffusion WebUI/Forge `/sdapi/v1/txt2img`).
 
-### Step 4: Launch the Engine
+### Step 4: Extract & Launch the Engine (or Combine into Standalone `EternalFiction.py`)
 
 ```bash
+unzip EternalFiction_Package.zip -d EternalFiction
+cd EternalFiction
+
+# Run the split modular package directly:
+python3 -m eternal_fiction
+# (or: python3 run_eternal_fiction.py)
+
+# Optional: Combine all 40 subsystem modules into a single standalone EternalFiction.py:
+./combine_standalone.sh
 python3 EternalFiction.py
 ```
 
-Useful CLI startup flags:
-- `python3 EternalFiction.py` — Launch the interactive shell, verify MariaDB tables, play the startup recap, and enter the game loop.
-- `python3 EternalFiction.py --new-game` — Jump straight into the interactive New Campaign & Character Creation Wizard.
-- `python3 EternalFiction.py --campaign <id>` — Load a specific saved campaign ID immediately.
-- `python3 EternalFiction.py --no-audio` — Run in text-only silent mode without initializing audio/TTS.
+Useful CLI startup flags (supported identically by `python3 -m eternal_fiction`, `python3 run_eternal_fiction.py`, and combined `python3 EternalFiction.py`):
+- `(no flags)` — Launch the interactive shell, verify MariaDB tables, play the startup recap, and enter the game loop.
+- `--new-game` — Jump straight into the interactive New Campaign & Character Creation Wizard.
+- `--campaign <id>` — Load a specific saved campaign ID immediately.
+- `--no-audio` — Run in text-only silent mode without initializing audio/TTS.
 
 Once inside the prompt (`[Character@Location HH:MM]>`), type natural-language actions to play, or use slash commands such as `/newgame`, `/help`, `/guide`, `/equipment`, `/characters`, `/needs`, `/hygiene`, `/health`, `/skills`, `/memories`, `/security`, `/plans`, `/lifecycle`, `/screenplay`, `/analysis`, `/world`, or `/audit`.
 
@@ -138,10 +147,9 @@ Running `/newgame` launches an interactive step-by-step creation wizard that bui
 > Meanwhile, because the hallway is owned by `Aurelian Directorate` (`access_policy: Restricted_Personnel_Only`), a Directorate patrol spots the trespass (`minor_offense: trespass`) and issues an official **Warning (`Warning_Issued`)**: *"Halt! Maintenance Corridor 4B is restricted. Step back into the public concourse immediately."*
 >
 > **Turn 2 — Player**: `I apologize to the guard, step back into the Central Concourse to comply, and sit quietly at the noodle kiosk sipping hot ginger tea to calm my nerves.`
-> **Engine / Subconscious**: Complying with the warning de-escalates `Aurelian Directorate` security back to `Calm_Patrol`. As Mortimer sits in a quiet moment (`narrative_pacing: breathing_room`) and tastes the **ginger** and smells **cedar steam**, the **Associative Memory Graph** evaluates outgoing edges stochastically using **$P(\text{activate}) = w^2$** (where weight $w \in [0, 1]$ squared is the activation probability, so heavier links are much more likely to fire without being deterministic):
-> `[ASSOCIATIVE MEMORY EVOKED BY TASTE: 'GINGER', SMELL: 'CEDAR SMOKE' | Stochastic P(activate)=w²]`
-> `Primary Node [grandmother_hearth | Strength 88/100 PERMANENT | Stamp: 2142-11-01 19:00 | Turn #1 | Loop #1]: Eating warm ginger porridge beside the cedar hearth -> Linked via [taste+smell | w=0.89, P(w²)=0.792, roll=0.412 ACTIVATED] -> Node [station_blackout_tea | Strength 66/100]: Sharing emergency ginger tea with Elena during the Sector 4 reactor blackout.`
-> Mortimer remembers Elena's warning about the auxiliary vent shaft—giving him a clean, non-trespass route into the Data Annex.
+> **Engine / Subconscious**: Complying with the warning de-escalates `Aurelian Directorate` security back to `Calm_Patrol`. As Mortimer sits in a quiet moment (`narrative_pacing: breathing_room`) and tastes the **ginger** and smells **cedar steam**, the **Associative & 3-Layer Memory Graph** evaluates outgoing edges stochastically ($P(\text{activate}) = w^2$) up to his recall-bounded upper limit (`5` activated impressions for an average person) and weaves the triggered memories seamlessly into the narrative as stray thoughts—never dumping raw node-activation chains:
+> *"The scent of cedar smoke and the taste of ginger stir a fleeting stray thought of eating warm ginger porridge beside the cedar hearth while rain drummed on the shutters, carrying with it a passing echo of sharing emergency ginger tea with Elena in the cold concourse during the Sector 4 reactor blackout."*
+> That passing stray thought reminds Mortimer of Elena's remark about the auxiliary vent shaft—giving him a clean, non-trespass route into the Data Annex.
 
 ---
 
@@ -262,7 +270,9 @@ Below is the complete architectural reference for all 23 simulation subsystems a
   - Triggered memory nodes do **not** deterministically always follow only the strongest links. While heavier edge weights make connected nodes much more likely to fire, there are no deterministic guarantees: each candidate associative edge with weight $w \in [0, 1]$ activates independently with probability:
     $$P(\text{activate}) = w^2$$
     For example, an edge with weight $w = 0.90$ has an $81.0\%$ chance ($0.90^2 = 0.81$) of firing, an edge with $w = 0.70$ has a $49.0\%$ chance ($0.70^2 = 0.49$), and a subtler link with $w = 0.40$ still has a $16.0\%$ chance ($0.40^2 = 0.16$) of sparking an unexpected memory association while a heavier link may occasionally be bypassed (`bypassed_edges`).
-  - When a primary memory is evoked, all stochastically activated neighbor nodes (plus up to two hops via $P = w_1^2 \cdot w_2^2$) **combine their contents simultaneously** into a composite recall injection.
+  - **Recall-Bounded Upper Limit (`5` for an Average Person) & Stray-Thought Narrative Weaving**:
+    - Total activated nodes across both the associative graph and 3-layer LTM concept graph are strictly capped by the character's memory recall (`max_activated_nodes = 5` for an average person; `1..4` when memory is poor or impaired by fatigue, trauma, or intoxication; `6..12` with keen/eidetic memory, focus nootropics, or magic; `>= 20` under a hyper-mentat trance).
+    - Triggered memories are **never** printed as raw node-activation chains (`Primary Node [...] -> Linked via [...]`); instead, they are woven organically into the story prose as natural stray thoughts, fleeting sensory echoes, or quiet gut intuitions.
 - **Four Evocation Modes**:
   1. **Sensory / Situational / Event Evocation**: Encountering a sight, smell, taste, texture, situation, or person in the current scene scores matching memory nodes and triggers stochastic $P = w^2$ traversal.
   2. **Spontaneous Quiet-Moment Recall (`/memories quiet`)**: During calm/downtime turns (`narrative_pacing == 'breathing_room'`), candidate seed memories are weighted stochastically and traversed via $P(\text{activate}) = w^2$.
@@ -609,3 +619,38 @@ Below is the complete architectural reference for all 23 simulation subsystems a
        - *"There's some movement on a distant rooftop, must be some construction workers."*
        - *"There's a rustle in the nearby bushes, a squirrel maybe?"*
        - *"There's distant glint on the mountaintop, some skiers with tin foil hats perhaps?"*
+
+### 3.35 Autonomous NPC Independent Lives, Off-Hours/Weekend Routines, Need Satisfaction & Combat-to-Peaceful Promotion (`SUB-34` — `NPCLifeAndRoutineSystem`, `npc_life_routines`)
+- **Complex Independent Lives vs. Ephemeral Combat Spawns (`classify_npc_life_tier`)**:
+  - Named, recurring, civilian, coworker, companion, and socially established NPCs default to **`life_tier = 'complex'`**, maintaining their own residence (`home_location`), daytime workplace/post (`work_or_duty_location`), preferred leisure venues, personal ambitions, multi-day projects, and occasional vacations in MariaDB (`npc_life_routines`).
+  - Generic hostile-only encounters spawned purely for combat (bandits, ambushers, raiders, monsters) default to **`life_tier = 'combat_ephemeral'`** so combat encounters incur zero off-hours schedule overhead.
+- **Combat-to-Peaceful Life Promotion (`promote_combat_npc_to_independent_life`, `promote_peaceful_combat_npcs_on_turn`)**:
+  - Whenever a `combat_ephemeral` NPC is rendered peaceful—through negotiation, truce, parley, surrender, or capture-and-release—they automatically promote to **`complex`** and infer an independent residence, livelihood, daily schedule, and personal ambitions.
+- **LLM-Inferred Background-Aware Daily, Off-Hours, Weekend & Vacation Routines (`infer_or_update_npc_life_routine_llm`, `evaluate_npc_scheduled_routine_state`)**:
+  - Rather than remaining frozen outside a workplace or parking lot from 5 PM until 3 AM, autonomous NPCs transition across realistic daily windows (`morning_prep`, `work_or_duty`, `commute_and_meal`, `evening_leisure_or_ambition`, `night_sleep`) and weekend/off-hours windows (`weekend_project_or_leisure`, `vacation_away`) inferred by the LLM from each NPC's background, personality, budget, and setting.
+  - Off-screen clock advances (`tick_offscreen_npc_life_routines_on_clock_advance`) relocate off-duty NPCs home or to leisure/vacation venues and satisfy hunger, thirst, hygiene, social, and sleep needs overnight.
+
+### 3.36 Anticipatory Interdimensional Interloper Cross-World Anomaly Gate (`SUB-35` — `multiverse_player_anomaly_ledger`)
+- **Strictly Zero Awareness in the Player's First World (`distinct_worlds_started >= 2`)**:
+  - The Interdimensional Interloper cannot notice the player character during the player's first campaign world (`distinct_worlds_started < 2` strictly locks `noticed_pc = False` and `awareness_score = 0`).
+- **Out-of-Place Cross-World Anomaly Pattern Requirement (`evaluate_interloper_cross_world_notice_gate`, `detect_out_of_place_world_anomalies`)**:
+  - Even after starting a second (or later) world, mundane in-setting actions never alert the Interloper. Noticing requires actions **noticeably out of place for the current world** recorded in `multiverse_player_anomaly_ledger`:
+    1. **`otherworldly_knowledge`**: Speaking about or acting upon knowledge, people, or events originating from another world.
+    2. **`cross_world_item`**: Bringing, wielding, or trading physical items or currency from another world.
+    3. **`grand_action_signature`**: Repeating signature grand-scale feats or systemic disruptions across multiple distinct worlds (`distinct_worlds_for_signature >= 2`).
+
+### 3.37 Split-Stage LLM Game-State Delta Extraction Pipeline (`SUB-36` — `StructuredTurnExtractionPipeline`, `GeminiTurnDeltaExtractionMixin`)
+- **Dedicated Structured Semantic Extraction Replacing Fragile Regex (`run_structured_turn_delta_extraction`)**:
+  - Post-narrative state synchronization runs a dedicated schema-constrained LLM extraction pass producing `TurnChronosAndActivityDelta`, `TurnTacticalContingencyDelta`, and `TurnSpatialRoutineAnomalyDelta` prior to `CampaignStatePayload` reconciliation.
+- **Automatic Context-Size Stage Splitting (`SPLIT_EXTRACTION_CONTEXT_CHAR_THRESHOLD = 3200`)**:
+  - Compact turns (`< 3,200` chars) execute a single unified `CombinedTurnSemanticDelta` pass; larger multi-paragraph or multi-scene contexts (`>= 3,200` chars) automatically split into three focused parallel sub-stages (Chronos/Activities, Tactical Contingencies, and Spatial/Peaceful-NPC/Anomaly Deltas) to preserve extraction accuracy without context dilution.
+- **Multi-Activity Chronos Decomposition & Strict Tactical Contingency Filtering**:
+  - Sequential activities (`lifting weights` + `swimming` + `jumping rope`) sum realistically while `parallel_background` activities (`listening to a whole podcast` while exercising) overlap via `max(sequential_sum, parallel_max)` instead of collapsing compound workouts into 3 minutes.
+  - Ordinary `if/else` thoughts (conversational plans, shopping choices, weather remarks, work schedules) are explicitly rejected from `SUB-32` tactical triggers unless grounded in genuine `combat`, `stealth_ambush`, `security_breach`, or `acute_hazard` threats.
+
+### 3.38 Dedicated `LocationManager` Subsystem: Collision Disambiguation, Local-Object Lock & Physics Feasibility (`SUB-37` — `LocationManager`)
+- **Global Location Registry, Duplicate Merging & Confusable Room Differentiation (`register_or_disambiguate_location`, `reconcile_and_deduplicate_location_catalog`)**:
+  - Checks every newly introduced location name against all existing campaign locations. Genuinely identical duplicate rows (e.g., minor punctuation/article variants at the same site) are **merged** cleanly, whereas distinct rooms sharing generic nouns (`Office`, `Desk`, `Computer`, `Kitchen`, `Bedroom`, `Lobby`, `Parking Lot`) are **differentiated** with their parent building/owner qualifier (e.g., `Home Condo — Study Desk` vs. `Regional Workplace — Bullpen Desk`).
+- **Local-Object Interaction Lock & Physics-Bounded Transition Feasibility (`resolve_local_object_interaction_lock`, `evaluate_transition_feasibility`)**:
+  - Interacting with a ubiquitous local fixture (`computer`, `laptop`, `phone`, `bed`, `fridge`, `tv`, `shower`) without explicit cross-site travel locks resolution to the character's current building/site—preventing a condo computer interaction from teleporting the character 3 miles away to a workplace office computer.
+  - Enforces speed-and-time feasibility (`distance / elapsed_hours <= max_mode_speed`) so characters bound by ordinary physics cannot instantaneously jump miles across town without elapsed transit time or an explicit non-physical `teleport_or_portal` capability, while remaining 100% compatible with `run_synapse_anchor_protocol` and off-hours `npc_life_routines` destinations.

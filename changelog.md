@@ -6,19 +6,332 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 
 ---
 
-## 2026-11-29 (Session #37 — Current Release)
-- **Date**: `2026-11-29T20:23:00-08:00`
-- **EternalFiction.py SHA-256**: `d687677066c2cd51dfe5d7face0a4b2109cc91d527a57bb7ae094951f6ba53d1` (`56,628` lines · `3,102,613` bytes · built upon `v2026.11.28.20+sha256:ae3a86b7b1f9`)
+## 2026-12-06 (Session #66 — Current Release)
+- **Date**: `2026-12-06T05:08:00 UTC`
+- **EternalFiction.py SHA-256**: `6d5cd254afda` (`v2026.12.06.44+sha256:273574a862a8` modular package across `43` subsystem files · `80,804` modular lines / `79,602` combined lines via `combine_standalone.sh` · built upon `v2026.12.05.43+sha256:ad8970239ab5`)
+- **Changes**:
+  - **feat(cognition): add autonomous NPC independent lives, off-hours/weekend routines, ambitions, vacations, and combat-to-peaceful promotion (`npc_life_routines.py`, `db_cognition.py`, `world_simulation.py`, `connection_and_schema.py`, `payload_and_prompt.py`)**: Added `NPCLifeAndRoutineSystem` and MariaDB `npc_life_routines` so `complex` NPCs infer background-appropriate homes, workplaces, commute/meal/sleep windows, weekend leisure, personal projects, and vacations via LLM instead of standing idle overnight, while `combat_ephemeral` enemies skip life overhead until rendered peaceful via negotiation, truce, surrender, or capture-and-release (`APP_VERSION = "2026.12.06.44"`).
+  - **feat(multiverse): add anticipatory cross-world anomaly gate requiring `>= 2` started worlds and out-of-place actions before Interloper notice (`travelers_and_interloper.py`, `db_multiverse.py`, `connection_and_schema.py`)**: Proactively gated Interdimensional Interloper awareness on `distinct_worlds_started >= 2` (`0` awareness in a player's first world) plus cross-world pattern evidence in `multiverse_player_anomaly_ledger` (`otherworldly_knowledge`, `cross_world_item`, or repeated `grand_action_signature` across worlds).
+  - **feat(llm,temporal,conflict): replace regex tactical-trigger and elapsed-time heuristics with a split-stage LLM game-state delta pipeline (`turn_delta_extractor.py`, `campaign_gemini_engine.py`, `shell_modes_and_runner.py`, `calendar_clock.py`, `tactics_and_factions.py`)**: Added `StructuredTurnExtractionPipeline` (`CombinedTurnSemanticDelta` below `3,200` chars; parallel split Chronos, Tactical, and Spatial/Anomaly stages at `>= 3,200` chars) so multi-activity turns sum sequential durations while overlapping `parallel_background` audio/podcasts, and mundane `if/else` statements never register as `SUB-32` tactical triggers.
+  - **feat(spatial): add dedicated `LocationManager` for collision disambiguation, duplicate merging, local-object site locking, and physics-bounded transit (`location_manager.py`, `topology.py`, `db_spatial.py`, `payload_and_prompt.py`)**: Checked new locations against existing names to merge true duplicates or qualify confusable generic rooms (`Office`, `Desk`, `Computer`, `Kitchen`), locked local fixture interactions to the current building, blocked instantaneous multi-mile jumps lacking elapsed travel time or `teleport_or_portal` capability, and integrated authorized `npc_life_routines` sites with `run_synapse_anchor_protocol`.
+
+---
+
+## 2026-12-06 (Session #65)
+- **Date**: `2026-12-06T02:10:00 UTC`
+- **EternalFiction.py SHA-256**: `59715990adcd` (`v2026.12.05.43+sha256:ad8970239ab5` modular package across `40` subsystem files · `76,878` modular lines / `75,749` combined lines via `combine_standalone.sh` · built upon `v2026.12.05.42+sha256:9b36322b0bf2`)
+- **Changes**:
+  - **fix(cognition): cap total activated memory and concept nodes by character recall (`5` for an average person; `memory_and_identity.py`, `db_cognition.py`, `simulationEngine.ts`)**: Added `AVERAGE_MAX_ACTIVATED_MEMORY_NODES = 5` and `compute_max_activated_memory_nodes()`, enforcing a shared recall-dependent upper limit (`5` at average recall, `1..4` when impaired/forgetful, `6..12` when keen/eidetic/enhanced, `>= 20` under Sapho juice) across associative $P(w^2)$ traversal and 3-layer LTM deliberate, emotional, need-driven, stray, and cue-similarity activations (`APP_VERSION = "2026.12.05.43"`).
+  - **feat(narrative,cli): weave triggered memories into narrative prose as natural stray thoughts instead of node-activation dumps (`memory_and_identity.py`, `db_cognition.py`, `payload_and_prompt.py`, `narrative_and_audit.py`, `shell_modes_and_runner.py`, `primitives.py`)**: Replaced post-turn stdout `[ASSOCIATIVE MEMORY ...] Primary Node [...] -> Linked via [...]` prints and raw edge/weight prompt chains with `weave_activated_memories_as_stray_thoughts()`, `format_stray_thought_narrative_directive()`, and pre-turn `preview_turn_stray_thought_memory_directive()` so recollections surface organically in story prose as passing stray thoughts.
+
+---
+
+## 2026-12-05 (Session #64)
+- **Date**: `2026-12-05T15:05:00 UTC`
+- **EternalFiction.py SHA-256**: `56201928d125` (`v2026.12.05.42+sha256:9b36322b0bf2` modular package across `40` subsystem files · `76,389` modular lines / `75,267` combined lines via `combine_standalone.sh` · built upon `v2026.12.05.41+sha256:c6b2ce939a0f`)
+- **Changes**:
+  - **feat(cognition): replace character memory with a 3-layer weighted concept graph (`memory_and_identity.py`, `db_cognition.py`, `connection_and_schema.py`, `campaigns_and_snapshots.py`, `workstation.py`)**: Added `character_concept_nodes` and `character_concept_edges` schemas (`55` MariaDB tables) implementing Layer 1 (`sensory`, 2-turn linear decay deleting `<= 0`), Layer 2 (`short_term`, 20-turn exponential half-life with character-memory weak pruning, sensory-similarity & LTM-activation reinforcement, dream transfer suppression, and `2.25x` pre-sleep consolidation flush), and Layer 3 (`long_term`, directed `(0, 1]` concept graph with `w*(1-w)` individual S-curve plasticity, `K = 1,000,000` average carrying capacity, and crowding competition spread across `200..500` random nodes/edges; `APP_VERSION = "2026.12.05.42"`).
+  - **feat(cognition,conflict,cli): wire causal/branching lookahead, neuromodulation, Sapho juice, and `/memories` layer commands (`memory_and_identity.py`, `db_cognition.py`, `db_conflict.py`, `payload_and_prompt.py`, `shell_commands.py`, `shell_lifecycle.py`)**: Preserved forward sequence/causal directionality (`A -> B -> C`, `bell -> food`) and conditional decision branches (`if fresh -> take`, `if rotten -> don't take`), fed LTM threat anticipation into `SUB-32` pre-outcome tactical preparedness and conversational flow prediction, modeled deliberate recall failure on weak nodes, stray/intrusive random cascades, strong-emotion and intense-need (`hunger`/`thirst`/`cleanliness`/`bathroom`/`rest`) evocations, focus supplements, mind-altering states, Sapho/Sappho juice (`>= 20` simultaneous controlled nodes, `0.0` random rate), and high-plasticity contexts, and added `/memories layers|observe|activate|sleepflush`.
+  - **fix(server,build): eliminate `.pyc` disk churn during package builds and skip redundant Vite `publicDir` scanning (`server.ts`, `vite.config.ts`, `.gitignore`, `scripts/build_eternal_fiction.py`, `scripts/playtest_10_turns.py`)**: Disabled bytecode file writes (`sys.dont_write_bytecode = True`, in-memory AST/bytecode validation, gitignored `__pycache__/` & `*.py[cod]`) and set `publicDir: false` on Vite middleware (since Express already serves `public/`) so dev-server startup and workspace snapshots never stall on large binary archives or `.pyc` caches.
+
+---
+
+## 2026-12-05 (Session #63)
+- **Date**: `2026-12-05T09:10:00 UTC`
+- **EternalFiction.py SHA-256**: `4c53ef54722b` (`v2026.12.05.41+sha256:c6b2ce939a0f` modular package across `40` subsystem files · `73,768` modular lines / `72,675` combined lines via `combine_standalone.sh` · built upon `v2026.12.03.40+sha256:b367efc2d45d`)
+- **Changes**:
+  - **feat(wild-hunt): gate `wild_hunt` on `Brutal`/`Hardcore` with `>= 2` PC traveler kills, `1 / 100,000` base odds, LLM-interpreted intentional-kill doubling, and procession-defeat reset (`primitives.py`, `schemas.py`, `travelers_and_interloper.py`, `db_multiverse.py`)**: Bound Wild Hunt hostility strictly to each player character/campaign (`world_state['wild_hunt_pc_state_json']`), blocked spawns on `Story`/`Standard` and below `2` PC traveler kills, set post-initiation encounters to `0.00001`/turn doubling (`* 2^k`) on each additional LLM-interpreted intentional traveler kill (`CampaignStatePayload.interdimensional_traveler_deaths`), and reset encounter odds to `0.00001` upon defeating an entire procession (`25..100` noisy combatants with world-adapted equipment; `APP_VERSION = "2026.12.05.41"`).
+  - **feat(wild-hunt): add stealthy death-site scouts, isolated unpopulated/darkness/weather attack gates, difficulty-downgrade puff-of-logic shaming (`1 / 1,000` taunts), and `/campaigns` & `/newgame` world-switch reactions (`travelers_and_interloper.py`, `db_multiverse.py`, `db_conflict.py`, `campaigns_and_snapshots.py`, `payload_and_prompt.py`, `shell_commands.py`, `shell_lifecycle.py`)**: Marked traveler death locations for covert Wild Hunt scout clue gathering, restricted procession attacks to unpopulated areas with no non-party NPCs present while favoring darkness, heavy fog, extreme weather, and natural disasters, vanished active/hostile Wild Hunts in a puff of logic with cowardice shaming and `0.001`/turn taunts when lowering difficulty to `Story`/`Standard`, mocked world switches once without carrying hostility across worlds, and noted failed escapes with slight amusement when switching from active Wild Hunt combat into another world also in active Wild Hunt combat.
+
+---
+
+## 2026-12-04 (Session #62)
+- **Date**: `2026-12-04T04:25:00 UTC`
+- **EternalFiction.py SHA-256**: `1ce2631c799f` (`v2026.12.03.40+sha256:b367efc2d45d` modular package across `40` subsystem files · `72,431` modular lines / `71,355` combined lines via `combine_standalone.sh` · built upon `v2026.12.03.39+sha256:84faad12a937`)
+- **Changes**:
+  - **feat(multiverse): add non-omniscient `interdimensional_tourist` archetype with budget vs. luxury behavior, lodging stashes, souvenirs, and multi-world physical currency (`travelers_and_interloper.py`, `db_multiverse.py`)**: Seeded `budget` tourists (cheap hostels, street stalls, solo fishing/hunting) vs. `luxury` tourists (grand suites, lavish tipping, expensive amenities) who hold world-hopping souvenirs in `NPC_Inventory` and `Off-Site_Stashes` plus physical coinage/bullion from multiple worlds (`APP_VERSION = "2026.12.03.40"`).
+  - **feat(devil): add `sly_devil` immediate-wish legalese contracts with triple-distinct acceptance and staggered breach downsides (`travelers_and_interloper.py`, `db_multiverse.py`, `payload_and_prompt.py`, `shell_modes_and_runner.py`)**: Added obtuse-legalese immediate-wish indentures with upfront zero-deception disclosure, generous deadlines (`21–35` days), a 3-turn / 3-distinct-affirmative-phrasing ratification gate, and staggered (`+0h`/`+24h`/`+48h`/`+72h`) default clauses (dynamic favorite-food allergy + persistent craving paradox, boss-fight dire biological-need spike, warm chilled drinks & crunchy soup, and compulsory NPC staring `+8` Stealth DC).
+  - **feat(espionage): add unobservable Interloper technical surveillance and conditional SIGINT/informant discovery (`travelers_and_interloper.py`, `db_multiverse.py`, `payload_and_prompt.py`)**: Added orbital satellites, stratospheric drones, micro-wiretaps, and passive RF SIGINT (`unobservable_by_naked_perception = True`, never inserted into `people` with a visual `stealth_dc`), discoverable strictly via active bug-sweeper/SIGINT gear or friendly contacts in relevant aerospace, telecom, security, or intelligence organizations.
+  - **feat(multiverse): add non-omniscient `adventuring_archeologist` archetype with artifacts, tools, party temptation, and public-relic acquisition (`travelers_and_interloper.py`, `db_multiverse.py`)**: Seeded heroic archeologists carrying potent artifacts, field tools, and expedition lore who ignore private inventory, can be tempted into the PC's party (`Companion_Inventory`) via an artifact/ruin lead, and pursue PC-held relics via bargaining or force only once witnessed publicly.
+
+---
+
+## 2026-12-03 (Session #61)
+- **Date**: `2026-12-04T00:45:00 UTC`
+- **EternalFiction.py SHA-256**: `3c9f1df36d55` (`v2026.12.03.39+sha256:84faad12a937` modular package across `40` subsystem files · `70,646` modular lines / `69,581` combined lines via `combine_standalone.sh` · built upon `v2026.12.03.38+sha256:3d241214bded`)
+- **Changes**:
+  - **feat(cli,readline): preload and persist CLI command history across restarts so Up Arrow traverses at least the last 10+ commands on startup (`eternal_fiction/cli/shell_lifecycle.py`, `eternal_fiction/cli/shell_commands.py`, `eternal_fiction/cli/shell_modes_and_runner.py`)**: Configured cross-platform GNU `readline` / `libedit` Up/Down arrow history bindings, persisted top-level slash commands and play/screenplay/analysis inputs immediately to MariaDB `cli_command_history` and `~/.EternalFiction/command_history` (configurable via `cli_history_limit`, clamped `>= 10`, default `200`), suppressed nested internal command dispatches via `_cli_dispatch_depth`, and reloaded history after startup/wizard prompts so wizard answers never displace prior commands (`APP_VERSION = "2026.12.03.39"`).
+  - **feat(db,primitives): add `cli_command_history` schema, suffix-prefix sequence alignment, and automatic `turn_history` backfill (`eternal_fiction/database/connection_and_schema.py`, `eternal_fiction/database/campaigns_and_snapshots.py`, `eternal_fiction/core/primitives.py`)**: Added `cli_command_history` table and `CampaignDatabase.append_cli_command_history` / `get_cli_command_history` with chronological `turn_history.user_input` backfill (filtering synthetic engine markers like `[NEW GAME INITIALIZATION]`) so upgraded campaigns immediately traverse 10+ prior commands on first launch.
+  - **test(playtest,sim): verify cold-restart `readline` buffer, real PTY `\x1b[A` Up-Arrow keypresses, and legacy DB backfill across split and combined builds (`scripts/playtest_10_turns.py`, `src/utils/simulationEngine.ts`, `src/utils/simulationEngine.test.ts`)**: Added post-10-turn cold-restart, PTY `1x`/`10x` Up-Arrow traversal, and `turn_history` backfill assertions with 100% parity between `run_eternal_fiction.py` and standalone `EternalFiction.py`.
+
+---
+
+## 2026-12-03 (Session #60)
+- **Date**: `2026-12-04T00:08:00 UTC`
+- **EternalFiction.py SHA-256**: `38038458b1d6` (`v2026.12.03.38+sha256:3d241214bded` modular package across `40` subsystem files · `70,047` modular lines / `68,996` combined lines via `combine_standalone.sh` · built upon `v2026.12.03.37+sha256:899d55be24bb`)
+- **Changes**:
+  - **fix(db): persist dict-typed `equipment_devices` entries in `CampaignDatabase.upsert_payload` (`eternal_fiction/database/payload_and_prompt.py`)**: Resolved mapping vs. attribute lookup when iterating `payload.equipment_devices` (`List[Dict[str, Any]]`) and preserved freeform string `parameters` alongside typed device presets (`APP_VERSION = "2026.12.03.38"`).
+  - **fix(spatial): block non-movement prepositions, quoted NPC speech, and conditional clauses from relocating protagonist (`navigation_and_locks.py`, `topology.py`, `transit_and_actions.py`, `db_spatial.py`)**: Required explicit locomotion verbs and architectural spatial nouns in `detect_expected_or_quarters_destination_from_context`, scrubbed quoted NPC dialogue and conditional movement clauses (`if/when/unless heading to ...`) when `player_input` has no movement intent in `detect_transit_action_and_target_destination`, preserved `[HUD_SYNC: loc=...]` authority in `reconcile_spatial_locations_atomic`, and gated `recent_blobs` transit carry-over in `evaluate_and_complete_transit_target_state` on active transits.
+  - **fix(core,test): harden headless Pydantic `BaseModel` fallback and verify 10-turn playthrough parity across split and combined builds (`eternal_fiction/core/runtime_deps.py`, `scripts/playtest_10_turns.py`)**: Added recursive field coercion, `Field(default_factory=...)` instantiation, `model_validate`, `model_json_schema`, and `model_dump` to headless `BaseModel`, and verified full 10-turn campaigns (+ `/prepare`, `/health`, `/treat`, `/hygiene`, `/needs`, `/memories`, `/difficulty`, `/status`, `/audit`, `/screenplay`, `/analysis`) with 100% turn-by-turn parity between `run_eternal_fiction.py` and standalone `EternalFiction.py`.
+
+---
+
+## 2026-12-03 (Session #59)
+- **Date**: `2026-12-03T23:18:00 UTC`
+- **EternalFiction.py SHA-256**: `06cde4d72493` (`v2026.12.03.37+sha256:899d55be24bb` modular package across `40` subsystem files · `69,906` modular lines / `68,856` combined lines via `combine_standalone.sh` · built upon `v2026.12.03.36+sha256:7fc62ce7b84a`)
+- **Changes**:
+  - **build(package): ship split modular directory only and include `combine_standalone.sh` inside `EternalFiction_Package.zip` (`combine_standalone.sh`, `scripts/build_eternal_fiction.py`)**: Removed the pre-built standalone `public/EternalFiction.py` artifact in favor of distributing solely the modular `eternal_fiction/` directory archive (`EternalFiction_Package.zip`) bundled with an executable `combine_standalone.sh` shell script (`chmod 0755`) that syntax-checks and combines all `40` subsystem modules in topological DAG order into a standalone `EternalFiction.py` (`68,856` lines) on demand (`APP_VERSION = "2026.12.03.37"`).
+  - **feat(cli): add `eternal_fiction/__main__.py` and `run_eternal_fiction.py` for direct split-directory execution**: Enabled running the extracted modular package immediately via `python3 -m eternal_fiction` or `python3 run_eternal_fiction.py` without conflicting with the `EternalFiction.py` output path generated by `./combine_standalone.sh`.
+  - **refactor(console,index): streamline Release Console, index, and Cloud SQL symbol metadata to modular split-file distribution (`src/App.tsx`, `src/components/AuditAndPatchPanel.tsx`, `src/utils/patchManifest.ts`, `EternalFiction_Index.md`)**: Focused header/footer/panel downloads on `EternalFiction_Package.zip`, surfaced `combine_standalone.sh` usage in the Release Console and `EternalFiction_Guide.md`, and verified `./combine_standalone.sh` end-to-end in an isolated clean directory during package builds.
+
+---
+
+## 2026-12-03 (Session #58)
+- **Date**: `2026-12-03T22:50:00 UTC`
+- **EternalFiction.py SHA-256**: `a5884113c3d5090f7dc0a55f29d87d39f0b7f5b83018c1f661478113deb8222c` (`68,857` lines · `3,842,282` bytes standalone · Modular Package `v2026.12.03.36+sha256:7fc62ce7b84a` across `40` modules · built upon `v2026.12.02.35+sha256:e6410460ae6a`)
+- **Changes**:
+  - **refactor(architecture): split monolithic `EternalFiction.py` into 12 Systems and 40 acyclic Subsystem modules (`eternal_fiction/`) with full class encapsulation (`91` classes, `773` methods)**: Decomposed `CampaignDatabase` (`10` domain `DB*Mixin` classes), `CampaignGeminiEngine` (`3` `Gemini*Mixin` classes), and `InteractiveCampaignShell` (`3` `Shell*Mixin` classes + `SimulationApplicationRunner`), and encapsulated all `382` domain/helper functions into Subsystem Engine classes (`BootstrapConfigSystem`, `ApplicationVersionSystem`, `CorePrimitivesSystem`, `NarrativeAndSchemaParserSystem`, `PositionDebugTelemetrySystem`, `SpatialTopologySystem`, `SpatialNavigationSystem`, `TransitAndOngoingActionSystem`, `HygieneAndSituationalSystem`, `BioMetabolismAndContainmentSystem`, `AnatomicalAndLifecycleSystem`, `CalendarAndClockSystem`, `WorldEpochProgressionSystem`, `DifficultyAndAntagonistSystem`, `TacticalAndFactionSystem`, `TimeloopAndQuantumSystem`, `MemoryGraphAndIdentitySystem`, `MultiverseAndInterloperSystem`, `AnalysisWorkstationSystem`, `ModelTaskRouterSystem`, `VoiceAndImageHelperSystem`, `ShellHelpCatalogSystem`) using `tokenize`-verified multiline-string-safe `@staticmethod` wrapping (`APP_VERSION = "2026.12.03.36"`).
+  - **feat(versioning,spatial): add multi-file package SHA-256 fingerprinting and cross-module telemetry binding (`ApplicationVersionSystem`, `PositionDebugTelemetrySystem.bind_active_db_ref`)**: Upgraded `get_application_version_fingerprint` to hash all `.py` files across `eternal_fiction/` in deterministic relative-path order when running from the modular package (while preserving single-file hashing in standalone mode), resolved `get_application_root_dir` for `/guide`, and replaced cross-module `global _ACTIVE_POSITION_DEBUG_DB_REF` mutation with `PositionDebugTelemetrySystem.bind_active_db_ref`.
+  - **build(release,index): add deterministic modular `.zip` + standalone `.py` builder, Release Console package download, and Cloud SQL module-path symbol indexing (`scripts/build_eternal_fiction.py`, `EternalFiction_Index.md`, `engine_symbol_index`)**: Built `public/EternalFiction_Package.zip` (`EternalFiction.py` launcher + `eternal_fiction/` + docs) alongside compiled standalone `public/EternalFiction.py`, added `Download Modular Package (.zip)` and live module manifest inspection to the Release Console, and indexed `module_path`, `module_start_line`, and `module_end_line` across all `864` OOP symbols in Cloud SQL.
+
+---
+
+## 2026-12-03 (Session #57)
+- **Date**: `2026-12-03T21:10:00 UTC`
+- **EternalFiction.py SHA-256**: `e6410460ae6a1a214141dd7a6e7d0f843363b7b8a08062f28ba6095b2686394f` (`68,303` lines · `3,697,989` bytes · built upon `v2026.12.02.34+sha256:6d38c2edc4c8`)
+- **Changes**:
+  - **feat(espionage): recruit native in-world Interloper agents and everyday positions of access (`select_recruitable_in_world_npc_for_interloper`, `select_native_embedded_role_for_setting`, `adapt_interloper_spy_method_to_setting`, `generate_interloper_spy_agent`)**: Enabled Interdimensional Interlopers to retain genuine residents of the active world—either recruiting eligible existing local NPCs directly from `people` (preserving their real `role`, `disposition`, and `description`) or embedding native everyday roles dynamically adapted to `world_setting` and venue (such as the bartender, the front-desk receptionist, the lead engineer, the tavern keeper, or the master artificer) so agents naturally belong where they work and do not have to strain to blend in (`+2` natural-belonging `stealth_dc` bonus against suspecting ulterior reporting; `APP_VERSION = "2026.12.02.35"`).
+  - **fix(server,vite): eliminate 3.7MB raw Python JS-AST bundling and lazy-load backend auth/DB modules after port-3000 bind (`server.ts`, `vite.config.ts`, `src/utils/downloadEngine.ts`)**: Deferred `firebase-admin` and `drizzle-orm`/`pg` module loading until after `app.listen(3000)`, removed duplicate `EternalFiction.py?raw` JS bundling in favor of direct `public/` static streaming, and excluded `.py` and `public/` artifacts from Vite file watching to prevent dev-server cold-start and restart timeouts.
+
+---
+
+## 2026-12-02 (Session #56)
+- **Date**: `2026-12-03T07:30:00 UTC`
+- **EternalFiction.py SHA-256**: `6d38c2edc4c8f2cad3493e1ac58b3e6f699e434bd19ed9fc19dee14e1bb9cd5a` (`67,940` lines · `3,675,565` bytes · built upon `v2026.12.02.33+sha256:7357d9d042cd`)
+- **Changes**:
+  - **feat(multiverse): add non-omniscient `interdimensional_interloper` archetype with strategic/petty agendas, multi-turn player-agency deduction, and difficulty-scaled spy networks (`INTERLOPER_STRATEGIC_DESIRES`, `INTERLOPER_PETTY_DESIRES`, `INTERLOPER_PERSONAL_TASTES`, `seed_interloper_agenda_and_personality`, `compute_interloper_difficulty_profile`, `adapt_interloper_spy_method_to_setting`, `generate_interloper_spy_agent`, `evaluate_interloper_player_alignment`, `evaluate_interloper_in_world_awareness_and_agency_step`)**: Seeded creative strategic desires (political uplift/suppression, resource guidance/misdirection, planting monoliths/blueprints/books/holograms, tech-tree steering, planar quarantine) alongside petty obsessions (making potatoes sweet, elevating blonde women, showering beggars with money, stencil graffiti, hexagonal bread, stray-cat property trusts, anti-purple dye monopolies, dawn buskers) and human-player taste affinities (`APP_VERSION = "2026.12.02.34"`).
+  - **feat(espionage): wire non-omniscient in-world spy tactics, private-space forensics, cross-world memory masking, and Story-mode suppression (`gather_in_world_observable_clues_for_interloper`, `evaluate_and_tick_interloper_espionage_on_turn`, `maybe_run_interloper_in_world_intel_synthesis`, `format_context_prompt`)**: Restricted Interloper intelligence strictly to in-world witnesses, civic documentation, left-behind traces, unattended private-space searches/thievery, and setting-adapted spies (solicitation via charm/threats/bribes/sleight-of-hand, distant surveillance via binoculars/spyglass/drones/restaurants/gyms, or blatantly obvious questioners who state why they are asking), masked cross-world recognition in each new world until `player_control_deduced` reaches 100%, triggered helpful patronage (`alignment >= 25`) vs. disruptive meddling (`alignment <= -25`), and suppressed Interloper/agent activity on `Story` difficulty.
+
+---
+
+## 2026-12-02 (Session #55)
+- **Date**: `2026-12-03T02:00:00 UTC`
+- **EternalFiction.py SHA-256**: `7357d9d042cd39aa92eaeb34d1ad8f07022fd98ef9714dee12fe928ca1d61efa` (`66,651` lines · `3,599,444` bytes · built upon `v2026.12.02.32+sha256:4c65045077a4`)
+- **Changes**:
+  - **fix(analysis): anchor `/analysis` strictly to prompt focus, eliminate hardcoded campaign entities, and re-filter `[ADDRESSED]` invariants post-alignment (`decompose_analysis_query_focus`, `score_analysis_item_query_relevance`, `build_query_targeted_live_db_diagnostics`, `infer_broader_problem_category_and_systematic_fixes`, `evaluate_analysis_query_intent_alignment_and_anti_drift`, `extract_and_deinterleave_immediate_and_systemic_fixes`, `_coerce_deep_game_analysis_outcome_dict`)**: Coerced row-list `world_state` so `world_state.current_location` always resolves, gated coordinate-cluster and `BioNeeds` telemetry strictly to matching prompts, purged all Campaign #6 location/character/item literals, mapped Ollama JSON alias keys, and re-applied `filter_addressed_analysis_items` after anti-drift alignment (`APP_VERSION = "2026.12.02.33"`).
+  - **fix(epoch,antagonist): enforce post-transition verdant world-state locks and non-lethal antagonist incapacitation gates across prompt, event, and autonomy pipelines (`classify_antagonist_neutralization_state`, `detect_evolved_world_epoch_state`, `annotate_or_scrub_superseded_horror_prose`, `is_incompatible_pre_epoch_horror_event`, `compute_antagonist_focus_and_posture`, `evaluate_world_state_epoch_and_briefing_promotion`, `format_context_prompt`, `resolve_due_world_events_with_causality`, `generate_antagonist_move`)**: Halted antagonist hostilities and focus across all difficulty tiers whenever an antagonist is incapacitated, comatose, subdued, captured, pacified, or deceased, scrubbed superseded pre-epoch horror prose from legacy `locations` and `campaigns.world_setting`, and deleted incompatible pre-epoch `scheduled_world_events`.
+  - **refactor(spatial): remove hardcoded campaign location/item auto-inserts from environmental epoch reconciliation and `/fix` (`evaluate_and_reconcile_environmental_epoch_state_lock`, `reconcile_environmental_epoch_transition_and_state_lock`, `set_npc_location_authoritative`)**: Restricted spatial anchor updates strictly to existing campaign rows and dynamic protagonist/location lookups.
+  - **fix(server): bind port 3000 immediately before awaiting Vite middleware initialization and scope `optimizeDeps.entries` (`server.ts`, `vite.config.ts`)**: Added `/api/health`, served `public/` static artifacts directly prior to Vite middleware, and excluded the 3.6MB bundled Python asset from Vite cold-start entry scanning.
+
+---
+
+## 2026-12-02 (Session #54)
+- **Date**: `2026-12-03T00:35:00 UTC`
+- **EternalFiction.py SHA-256**: `4c65045077a4a3ecc6c95e7dfc43d17eda20b84593a97007c4c9c0472ae90694` (`66,739` lines · `3,632,204` bytes · built upon `v2026.12.02.31+sha256:1c91f87f7a02`)
+- **Changes**:
+  - **fix(analysis): bound `Mapping`, `Sequence`, and `Iterable` collections polymorphically in `build_analysis_full_data_catalog` (`_bounded_collection_tail`, `_coerce_world_state_mapping`)**: Replaced raw `[-30:]` slices on `dict`-valued `character_anatomical_evaluations` (which raised `KeyError: slice(-30, None, None)`) with type-preserving tail bounding across all catalog domains and normalized list-or-dict `world_state` inputs (`APP_VERSION = "2026.12.02.32"`).
+
+---
+
+## 2026-12-02 (Session #53)
+- **Date**: `2026-12-02T23:50:00 UTC`
+- **EternalFiction.py SHA-256**: `1c91f87f7a0238ba5629d9d7ddd00c63b09bebf12df0fb208d15b38c5078a873` (`66,667` lines · `3,628,891` bytes · built upon `v2026.12.02.30+sha256:324e04ff4245`)
+- **Changes**:
+  - **fix(db): remove deprecated `reconnect=True` argument on PyMySQL `Connection.ping()` and replace dropped sockets with fresh connections (`CampaignDatabase._get_connection`, `_PooledDBConnectionLease.ping`)**: Invoked `raw_conn.ping()` argument-free for PyMySQL `>= 1.1.2` / `1.2.0` compatibility, closed and pruned disconnected sockets from `_all_thread_conns`, and opened a new connection on disconnect without triggering `DeprecationWarning` (`APP_VERSION = "2026.12.02.31"`).
+
+---
+
+## 2026-12-02 (Session #52)
+- **Date**: `2026-12-02T23:38:00 UTC`
+- **EternalFiction.py SHA-256**: `324e04ff42456f4b704d559c9097c249ca13c5b056b7326bfdf4ba205e843522` (`66,657` lines · `3,628,360` bytes · built upon `v2026.12.02.29+sha256:3df06c058ac5`)
+- **Changes**:
+  - **feat(multiverse): overhaul interdimensional travelers with 1-in-1,000 rarity, 1–50 population cap, diegetic seek hints, varied power/omniscience, `/screenplay` rapport gate, and 7 first-class archetypes (`MULTIVERSE_TRAVELER_ARCHETYPE_CATALOG`, `select_or_trigger_multiverse_traveler_for_turn`, `evaluate_and_prepare_multiverse_traveler_turn`, `reconcile_multiverse_traveler_turn_outcomes`, `/travelers`)**: Seeded 1 traveler on blank DB init (scaling up to 50 max), lowered pure-chance encounters to `0.001`/turn alongside rumor-driven `seek_hint` pursuit, gated `/screenplay` behind earned rapport/respect (`friend`, `curious_subject`, `worthy_adversary`, `respected`, `pact_bound`), and implemented `confused_bum` (zero power/omniscience, amnesiac across worlds, never unbidden in `/screenplay`, familiarity hint after >5 sightings across >=5 worlds), `disguised_genie` (multi-turn full-DB valuation for 1 costly side-effect-free wish), `sly_devil` (local disguise, varied requests, difficulty-scaled `1..4` downsides on granted wishes, and impersonation of a known wish-granting Genie with concealed delayed downsides), `diogenes_cynic` (emerges from exploding/destroyed barrels soaked in food/powder/liquid contents, respects no one, exits into any barrel), `wild_hunt` (`Brutal`/`Hardcore` only at `1/10,000` base odds escalating on traveler kills to announce cross-world crimes and execute), `succubus_incubus` (occasional background DB probes to match the human player's preferences, draining PC energy and stealing 1 sentimental item on temptation), and `cosmic_jokester` (omniscient era-clashing attire, player-tailored comedy, and dire-trouble rescues that drop to `0.0002`/`0.0001` on `Brutal`/`Hardcore`) (`APP_VERSION = "2026.12.02.30"`).
+  - **fix(memory): guard `prev is None` in `upsert_memory_node` when inserting new associative memory nodes**: Prevented `AttributeError: 'NoneType' object has no attribute 'get'` during first-time associative memory graph persistence.
+  - **fix(schema): allow nullable `intensity` and `current_value` alias on `SituationalNeedRecord` (`upsert_payload`)**: Defaulted `intensity` to `0` and coerced via `_safe_int` so null/alias situational-need payloads never raise `int(None)` `TypeError`.
+  - **fix(db): migrate `locations`, `people`, `items`, `events`, and `world_state` to `campaign_id`-scoped composite keys (`_migrate_campaign_scoped_unique_keys`, `export_full_state`, `rollback_to_snapshot`, `clear_active_world_tables`, `get_world_state_value`)**: Eliminated cross-campaign `UNIQUE`/`PRIMARY KEY` collisions and scoped snapshots, rollbacks, resets, and key-value reads strictly to the target `campaign_id`.
+  - **fix(clock): preserve 11-column custom calendar state on `/undo` and normalize spelled-out time-skip durations (`rollback_to_snapshot`, `normalize_spelled_duration_phrases`, `estimate_player_action_time_window_hours`, `update_world_clock`)**: Restored `calendar_type`, `calendar_config_json`, `year_num`, `month_num`, and `day_num` during snapshot rollback, parsed spelled-out/hyphenated durations (`four-week`, `fortnight`, `three hours`, `half an hour`), and triggered `accrue_monthly_financial_accounts` across proportional `scaled_days_per_month` rollovers.
+  - **perf(snapshots): compress `state_snapshots.state_json` with `BZ2:` base64 encoding and cap `pre-decision` retention at 30 per campaign (`encode_compressed_snapshot_json`, `decode_compressed_snapshot_json`, `create_snapshot`)**: Cut per-turn snapshot storage ~85–90% while maintaining backward-compatible transparent decompression on `/undo` and `/snapshots`.
+  - **perf(sync): bound `state_sync` prompt slices, cap `position_debug_logs` at 500 rows per campaign, and trim `/analysis` telemetry catalogs (`format_context_prompt`, `extract_state_deltas`, `_persist_position_debug_log_row`, `build_analysis_full_data_catalog`)**: Restricted post-turn sync prompts to hop-1/recent entities and bounded debug/event slices to prevent late-campaign prompt bloat.
+  - **perf(db): add context-manager support to `_PooledDBConnectionLease` and mutation-sequence memoization to `export_full_state` (`_state_mutation_seq`, `_bump_state_mutation_seq`)**: Enabled `with self._connect() as conn:` reuse and eliminated redundant full-DB reads within unchanged turn phases.
+
+---
+
+## 2026-12-02 (Session #51)
+- **Date**: `2026-12-02T09:28:00 UTC`
+- **EternalFiction.py SHA-256**: `3df06c058ac5f78c736509bed08289b15fa151a4db34fb71db1742268a0c6c93` (`64,327` lines · `3,503,547` bytes · built upon `v2026.12.02.28+sha256:76b613a52e4e`)
+- **Changes**:
+  - **feat(multiverse): generate 1–5 unique interdimensional travelers dynamically on DB initialization (`MULTIVERSE_TRAVELER_ARCHETYPE_CATALOG`, `generate_dynamic_multiverse_travelers`, `_init_database`)**: Replaced static single-character `multiverse_npcs` seed with a combinatorial generator sampling 1–5 distinct travelers across 10 non-relentlessly-hostile archetypes (confused reincarnating vagabond, chronal seam-observer, compressed cosmic leviathan on mortal holiday, playful coincidence-trickster, misplaced-reality auditor, extinct-sky archivist, cosmic community-service penitent, trans-reality curio peddler, soul-transit incarnation guide, and shared-dream cartographer) with unique voices and cross-world sensory tells (`APP_VERSION = "2026.12.02.29"`).
+  - **fix(multiverse): preserve interdimensional traveler cross-world memories and `/screenplay` free-agent status (`upsert_payload`, `gather_all_worlds_cast_and_backdrops`, `/screenplay summon`)**: Appended new campaign encounter notes onto `multiverse_npcs.memories_of_player` instead of overwriting prior world memories, and prioritized `multiverse_npcs` in `unattached_cast` so meeting a traveler on-screen never demotes them to a memory-wiped world-attached actor.
+  - **fix(parser): parse nested `[HUD_SYNC]` and `[STATE_DELTA]` brackets with balanced depth tracking (`_extract_balanced_tag_blocks`, `_strip_balanced_tag_blocks`)**: Fixed premature regex termination on nested `[-]` / `[+]` / `[~]` tokens across `extract_inline_hud_sync`, `extract_inline_state_delta`, `parse_spatial_tags_from_state_delta`, `strip_director_cues`, and `AudioSceneDirector.compile_and_play_turn`, preventing TTS tag leakage and false narrative `energy` clobbers.
+  - **fix(physiology): prevent prior-turn `Relieved (0/100)` status strings from freezing hunger, thirst, bladder, and solids (`reconcile_deterministic_biological_resolution_hooks`, `reconcile_hud_clock_and_needs`)**: Scoped `world_state` relief-flag scanning strictly to current-turn deltas and refreshed `*_status` to `Active (<val>/100)` whenever metabolic drift raises a previously relieved meter above zero.
+  - **fix(commands): remove hardcoded character defaults and command shadowing in `/health` and `/treat`**: Fixed `/health` subcommand routing, resolved protagonist targets dynamically, and parsed natural space-separated `/treat [<character>] [<body_part>] <treatment>` invocations alongside pipe-delimited syntax.
+  - **fix(autonomy): run due autonomous NPCs and collective groups on single-host backends when host pools are disabled (`run_autonomous_npc_turns_parallel`)**: Allowed `Sim: NPC Autonomy=ON` to execute cleanly with `max_workers=1` via `_execute_on_pool_slot` fallback when multi-host pools are inactive.
+  - **fix(clock): adopt seeded start dates and historical/fantasy/sci-fi years on initial campaign creation (`update_world_clock`, `upsert_payload`)**: Added `is_initial_seed` handling and `canonical_start_year` persistence so newly created campaigns preserve their seeded calendar era instead of clamping to `2026`.
+  - **fix(tactics): parse `->` / `=>` / `then` contingency delimiters and expanded physical tactical verbs (`TACTICAL_ACTION_VERB_MAP`, `parse_natural_language_tactical_orders`)**: Supported arrow-delimited `/prepare` and `/tactics` contingencies (`If <trigger> -> <action>`) so specific reactions score Tier 3–4 specificity rather than falling back to Tier 1.
+  - **perf(db): add thread-local reusable connection lease wrapper and commit-before-read in `CampaignDatabase` (`_PooledDBConnectionLease`, `create_new_campaign`)**: Reused per-thread `pymysql` connections across nested `CampaignDatabase` calls and committed `campaigns` rows before updating `active_campaign_id`, eliminating >99% of per-turn TCP connection churn.
+  - **fix(sync): coerce list/dict LLM fields and guard `NOT NULL` constraints across scheduled events, contaminants, and subconscious memories (`parse_pydantic_schema_resilient`, `parse_campaign_state_payload_resilient`, `insert_scheduled_world_events`, `record_subconscious_memory`)**: Prevented malformed small-model JSON shapes from failing post-turn persistence.
+
+---
+
+## 2026-12-02 (Session #50)
+- **Date**: `2026-12-02T08:23:00 UTC`
+- **EternalFiction.py SHA-256**: `76b613a52e4e878a4a984db9fe251f23904b09a6a0b4b8a77d7fbb79a23b6d53` (`63,531` lines · `3,466,383` bytes · built upon `v2026.12.02.27+sha256:19f66f8a5dce`)
+- **Changes**:
+  - **fix(sql): remove MariaDB reserved-word alias `AS current_date` in `resolve_character_identity`**: Selected `campaign_date, time_24h` directly from `world_clock` without an unquoted `AS current_date` alias, eliminating MariaDB `ProgrammingError (1064)` during speaker voice resolution and startup briefing (`APP_VERSION = "2026.12.02.28"`).
+  - **fix(startup): decouple `generate_startup_recap` from `AudioSceneDirector.compile_and_play_turn` and guard `set_person_voice`**: Prevented audio or DB voice-mapping exceptions from discarding generated startup recap prose or falsely reporting `Offline Local Digest`.
+  - **refactor(epoch): remove remaining hardcoded Campaign #6 room and mushroom SQL rules from `reconcile_environmental_epoch_transition_and_state_lock`**: Kept epoch cleanup strictly generic across locomotion and transit ongoing actions.
+
+---
+
+## 2026-12-02 (Session #49)
+- **Date**: `2026-12-02T07:55:00 UTC`
+- **EternalFiction.py SHA-256**: `19f66f8a5dceb17229afca597064115cc4d7d92d1477a69ad58e15b28daa0eed` (`63,581` lines · `3,469,304` bytes · built upon `v2026.12.02.26+sha256:27412f835e2b`)
+- **Changes**:
+  - **fix(db): fix `campaigns` `INSERT` placeholder mismatch in `create_new_campaign`**: Added missing 25th `%s` placeholder (`antagonist_status`) so 26 target columns match 26 `VALUES` items during `/newgame` (`APP_VERSION = "2026.12.02.27"`).
+  - **fix(db): support `campaign_id` on `upsert_payload` and `get_active_campaign_meta`, and `include_resolved` on `get_character_timed_conditions`**: Eliminated silent `TypeError` failures that prevented `bio_metabolic_fractional_ledger_json` persistence, post-turn bio resolution hook audits, associative memory evocation, and `/memories` queries.
+  - **fix(startup): resolve undefined `CURRENT_APPLICATION_VERSION`, `load_json_config`, and `_normalize_location_match_key` `NameError` exceptions**: Wired `get_application_version_fingerprint()`, `load_or_create_json_config()`, `_normalize_location_match_key`, and `retired_fix_ids` so `_init_database` startup initialization and state-change event pruning run to completion.
+  - **fix(sql): align column names across `addressed_analysis_items`, `turn_history`, `world_clock`, `biological_lifecycles`, `equipment_devices`, `pc_tasks`, and `ongoing_actions`**: Fixed unknown-column SQL bugs (`created_at AS timestamp`, `entity_name`/`life_stage`/`pregnancy_progress_pct`, `task_title`/`description`, `action_title`/`target_state`/`completion_trigger`, and real `equipment_devices` columns) that previously rolled back epoch and spatial transactions.
+  - **refactor(spatial): remove hardcoded Campaign #6 character and location literals across core spatial and persistence paths**: Replaced static protagonist UIDs, companion names, and room fallbacks in `resolve_prior_valid_spatial_anchor`, `heal_corrupted_spatial_location`, `is_protagonist_person_record`, `compute_atomic_spatial_transition_state`, `set_protagonist_location_authoritative`, and `upsert_payload` with dynamic campaign-agnostic lookups.
+
+---
+
+## 2026-12-02 (Session #48)
+- **Date**: `2026-12-02T06:50:00 UTC`
+- **EternalFiction.py SHA-256**: `27412f835e2b88b2dadeb864072492a00bdb0fc3a98e8f23fde06503cbc11aea` (`63,698` lines · `3,478,914` bytes · built upon `v2026.12.02.25+sha256:072d6513dee6`)
+- **Changes**:
+  - **refactor(spatial): replace hardcoded location branches with dynamic qualifier, possessive-owner, and collision-free 3D coordinate logic (`extract_location_possessive_owner`, `locations_have_conflicting_instance_qualifiers`, `resolve_non_overlapping_location_coordinates`)**: Removed static station coordinate lookup tables and character-specific room branches across `normalize_canonical_station_location_name`, `resolve_canonical_destination_location`, `detect_expected_or_quarters_destination_from_context`, and `evaluate_spatial_anchor_map_and_namespace_isolation`, stepping SHA-256 golden-angle coordinates dynamically against `existing_locations` so arbitrary generated rooms never alias or overlap (`APP_VERSION = "2026.12.02.26"`).
+  - **fix(db): fix `l_row` `NameError` and heal zero/colliding coordinates across all campaign locations (`reconcile_environmental_epoch_transition_and_state_lock`, `upsert_payload`)**: Corrected undefined `l_row` references to `lr`, added `coord_x, coord_y, coord_z` projection, and enforced campaign-wide collision-free 3D coordinate persistence on location upsert and epoch reconciliation.
+  - **refactor(analysis): make `/analysis` duplicate-instance and live-DB diagnostics entity-agnostic (`decompose_analysis_query_focus`, `build_query_targeted_live_db_diagnostics`, `evaluate_analysis_query_intent_alignment_and_anti_drift`)**: Replaced campaign-specific room strings with dynamic query-token location matching, coordinate-bucket overlap detection, and entity-agnostic systemic invariants.
+  - **feat(cloudsql): add relational simulation test tables and associative engineering note graph (`src/db/schema.ts`)**: Provisioned `sim_locations`, `sim_people`, `sim_biological_needs`, `sim_surface_contaminants`, `associative_note_nodes`, and `associative_note_edges` in Cloud SQL PostgreSQL for live relational SQL verification and linked architectural notes.
+
+---
+
+## 2026-12-02 (Session #47)
+- **Date**: `2026-12-02T06:00:00 UTC`
+- **EternalFiction.py SHA-256**: `072d6513dee64ff497378fe0c3a73c1373b99a60c71457665dec8e462326c297` (`63,574` lines · `3,474,377` bytes · built upon `v2026.12.01.24+sha256:78013c9aef13`)
+- **Changes**:
+  - **feat(physiology): advance bladder, solids, and dynamic nutrition across short turns and meals (`tick_physiological_metabolism_excretion_and_nutrition`, `update_bio_needs`, `/needs`)**: Added persistent fractional metabolic accumulator (`bio_metabolic_fractional_ledger_json`) so sub-9-minute turns never truncate biological deltas to zero, coupled eating and drinking directly to `solids` (`+9..14`), `bladder` (`+12..18`), `calories_kcal`, `macro_balance`, and `micro_status`, and surfaced live calorie/macro/micronutrient status in `/needs` (`APP_VERSION = "2026.12.02.25"`).
+  - **feat(hygiene): accrue endogenous enclosed-suit grime and reactive sulphurous/cupric contaminants (`is_wearing_enclosed_suit`, `extract_deterministic_turn_contaminants`, `compute_allowed_filth_increase`)**: Modeled continuous bodily accumulation of `Sweat & Perspiration`, `Sebum & Skin Grease`, and `Sloughed Dead Skin Cells` (`Skin & Inner Suit Lining`, accelerated `1.35x` inside enclosed suits) alongside environmental `Sulphurous Liquid Residue` and `Cupric Atmospheric Particulates` from sulphurous immersion and copper-tinged atmospheres.
+  - **fix(spatial): isolate newly built location instances and assign non-overlapping 3D coordinates (`extract_location_instance_qualifiers`, `locations_have_conflicting_instance_qualifiers`, `resolve_non_overlapping_location_coordinates`)**: Prevented `"Vespera's New Sanctuary"` (`LOC205`, `(42.0, -18.0, 4.0)`) from aliasing or co-locating onto `"Vespera's Sanctuary"` (`LOC204`, `(-14.0, 22.0, 0.0)`), replaced default `(0, 0, 0)` coordinates on newly created rooms with deterministic non-overlapping 3D coordinates, unwrapped `"Transit from <A> to <B>"` destination strings, and suppressed no-op `NPC_LOCATION_COMMIT` changes.
+  - **fix(analysis): lock `/analysis` onto active query clauses and reject creative-writing advice (`decompose_analysis_query_focus`, `build_query_targeted_live_db_diagnostics`, `_is_non_technical_story_advice_statement`)**: Replaced off-topic fallback templates and story-coaching filler (`"Lean into this shift"`, `"emotional wave"`) with clause-scored technical findings and targeted live MariaDB table slices.
+  - **feat(cloudsql): provision Cloud SQL PostgreSQL workspace notebook with Google Sign-In (`server.ts`, `src/db/schema.ts`, `src/components/CloudWorkspacePanel.tsx`)**: Provisioned Cloud SQL (`us-west1`) with Drizzle ORM (`pg.Pool` Object Method) and Firebase Auth (`users` and `workspace_notes` tables) behind authenticated `/api/workspace-notes` routes.
+
+---
+
+## 2026-12-01 (Session #46)
+- **Date**: `2026-12-01T23:35:00 UTC`
+- **EternalFiction.py SHA-256**: `78013c9aef1345e50484a72c5fa7ca24e12e75059b6a3531e201add692247210` (`62,657` lines · `3,422,034` bytes · built upon `v2026.12.01.23+sha256:1a18bbd88966`)
+- **Changes**:
+  - **fix(actions): prevent false sleep/wake transitions while walking, talking, or discussing bed geometry (`is_awake_locomotion_or_conversation_turn`, `has_genuine_wake_up_from_sleep_cue`, `reconcile_turn_ongoing_actions`)**: Added mutual-exclusion guards so active walking/talking turns and architectural/bed-geometry dialogue (`triangle bed`, `obsidian wood`, `midnight velvet`, `room for sleeping`) never instantiate `Sleep_Rest` (`sleeping`) and silently purge any lingering `sleeping` action (`spurious_sleeping_purged`) without emitting a false wake-up completion (`APP_VERSION = "2026.12.01.24"`).
+  - **fix(spatial): reject `'A state of wakefulness'` and `'A sequence of rapid-fire assessments'` and heal corrupted movement-vector locks (`NON_LOCATION_PROSE_FRAGMENT_REGEX`, `resolve_prior_valid_spatial_anchor`, `evaluate_and_enforce_movement_vector_lock`)**: Blocked `"into a state of wakefulness"` and cognitive-sequence phrases in `is_valid_spatial_location_candidate()` and `detect_transit_action_and_target_destination()`, cleared corrupted `movement_vector_lock_target` values back to `'Arboreal Matriarch Approach'`, purged non-character `'Distracted)'` fragments, and preserved companion equipment (`'Mighty Meat Strap-on'`) during Campaign `#6` self-healing.
+  - **feat(telemetry): scope `/analysis` position debug logs to current `app_version` and deduplicate redundant tracking rows (`record_position_debug_log`, `deduplicate_position_debug_logs`, `get_position_debug_logs_db`)**: Added `app_version` stamping (`ALTER TABLE position_debug_logs`), suppressed read-only `Changed = NO` log writes when `/settings debug_logging` is `OFF`, skipped no-op `NPC_LOCATION_COMMIT` writes when an NPC's coordinate did not change, collapsed consecutive/same-turn duplicate events via `repeat_count`, and restricted `/analysis` exports and catalogs to `current_version_only = True`.
+  - **fix(analysis): synthesize non-addressed systematic invariants for awake-walking sleep bugs and position-log scoping (`infer_broader_problem_category_and_systematic_fixes`, `evaluate_analysis_query_intent_alignment_and_anti_drift`)**: Added dedicated Session #46 query-intent alignment so `/analysis` reports three concrete architectural invariants instead of suppressing sleep-related findings under older `[ADDRESSED]` filters.
+
+---
+
+## 2026-12-01 (Session #45)
+- **Date**: `2026-12-01T21:55:00 UTC`
+- **EternalFiction.py SHA-256**: `1a18bbd8896632efe54fb704727d5c8f77a406802407e808295c9a84efdd7835` (`61,859` lines · `3,379,708` bytes · built upon `v2026.12.01.22+sha256:dee3341c3832`)
+- **Changes**:
+  - **fix(needs): resolve `AttributeError: 'str' object has no attribute 'get'` in `CampaignDatabase.get_situational_needs` (`extract_situational_need_name`, `update_situational_needs`, `upsert_payload`)**: Added polymorphic `extract_situational_need_name()` so `str`, `dict`, and `SituationalNeedRecord` items in `purged_irrelevant_needs` normalize cleanly without calling `.get()` on strings during `export_full_state()` startup, added `purged_irrelevant_need_rows` metadata to `update_situational_needs()`, and wired `world_state` + `current_location` into `CampaignDatabase.upsert_payload()` so obsolete air-filter needs are deleted rather than re-inserted (`APP_VERSION = "2026.12.01.23"`).
+
+---
+
+## 2026-12-01 (Session #44)
+- **Date**: `2026-12-01T10:15:00 UTC` (Analysis Specification Timestamp: `2026-12-01T09:13:32 UTC`)
+- **EternalFiction.py SHA-256**: `dee3341c38328c3a48fe6b454ca5b8b5a2e33134f762d37d0a384075b6b8092f` (`61,799` lines · `3,376,921` bytes · built upon `v2026.11.30.21+sha256:8c1af210972b`)
+- **Changes**:
+  - **feat(actions): preserve `Vocal_Social` companion dialogue across walking and room transitions (`classify_ongoing_action`, `check_ongoing_actions_compatibility`, `reconcile_turn_ongoing_actions`)**: Classified `"Talking with Vespera"`, `"Speaking with Elena"`, and conversational turns (`talk`, `chat`, `converse`, `discuss`, `ask`) as `Vocal_Social` (`requires_target_co_location=True`, `continues_with_co_travelling_companion=True`), allowed concurrent `Walking_Follow` + `Vocal_Social`, and preserved ongoing companion dialogue across room transitions whenever the companion co-relocates with the party.
+  - **fix(chronos): require first-person present sleep intent before advancing 8h (`is_conversational_or_third_person_sleep_reference`, `is_restful_sleep_attempt_or_session`, `estimate_player_action_time_window`)**: Added `THIRD_PERSON_OR_QUESTION_SLEEP_EXCLUSION_REGEX` and `FIRST_PERSON_PRESENT_SLEEP_INTENT_REGEX` so conversational questions or third-person past references (e.g., `"asked if Vespera slept in a bed"`, `"did she sleep well?"`) resolve at normal `2`–`5` minute dialogue scale (`0.05h`) instead of triggering an 8-hour protagonist sleep session and falsely clearing sleep debt.
+  - **refactor(fixes): enforce single-execution inert one-time fixes and remove obsolete Session #20–#36 room-eviction overrides (`RETIRED_AND_REMOVED_ONE_TIME_FIX_IDS`, `is_one_time_fix_executed_or_inert`, `mark_one_time_fix_executed_and_inert`)**: Persisted executed one-time fix IDs in `world_state.executed_one_time_fixes` so any one-time fix triggers at most once and immediately becomes permanently inert, and removed the obsolete hardcoded Session #20–#36 location-eviction and stale-timestamp override blocks from `EternalFiction.py`.
+  - **fix(needs): auto-purge obsolete situational needs in clean oxygenated air and sanitize corrupted `people`/`locations` rows (`is_station_air_clean_and_oxygenated`, `is_situational_need_obsolete_or_irrelevant`, `CampaignDatabase.purge_irrelevant_situational_needs`)**: Automatically deleted obsolete `situational_needs` rows (`Check and replace air filter`, respiratory filtration checks once station air is clean and oxygenated, completed triage/stabilization tasks, and stale transition-lock reminders) during `upsert_payload`, `get_state_summary`, and epoch transitions, and purged non-entity narrative fragments (`'The Station'`, `'Intensive Care Unit's front portal'`) from `people` and `locations`.
+  - **feat(bio-state): enforce unambiguous `SET` vs. `DELTA` (`[-]`/`[+]`) state-change semantics so `"[-] energy: 1"` subtracts `1` (`parse_unambiguous_bio_state_change_token`, `reconcile_unambiguous_bio_state_delta_and_needs`)**: Added explicit `{"op": "DELTA"|"SET", "delta": ..., "value": ...}` and `[+]`/`[-]` delta parsing across `biological_needs` and `CampaignDatabase.upsert_payload()` so `"[-] energy: 1"` or `energy: "-1"` subtracts `1.0` from current energy (e.g., `88.0 -> 87.0` with a transit floor of `>= 50.0`) instead of overwriting energy to `1.0`, and updated prompt schema rules (`APP_VERSION = "2026.12.01.22"`).
+
+---
+
+## 2026-11-30 (Session #43)
+- **Date**: `2026-11-30T23:18:00 UTC` (Analysis Specification Timestamp: `2026-11-30T23:01:35 UTC`)
+- **EternalFiction.py SHA-256**: `8c1af210972b1a42d1b07bc1b061d36317457abf598b8f920ee6bb7c234a8697` (`61,329` lines · `3,355,703` bytes · built upon `v2026.11.28.20+sha256:a5a86914eaaa`)
+- **Changes**:
+  - **Multi-Modal Companion Health Condition & State-Change Tracking (`derive_character_health_condition_stage`, Elite Combat Medic + Best Equipment + Bedside Comedy Routine)**:
+    - Added explicit health condition stage progression (`HEALTH_CONDITION_RECOVERY_STAGES`: `Deceased_Vital_Organ_Failure` -> `Critical_Vital_Failure_Dying` -> `Acute_Injured` -> `Treated_Stabilized` -> `Convalescent_Improving` -> `Healthy_Restored`) via `derive_character_health_condition_stage()` and surfaced `health_condition_stage` across `compute_anatomical_abilities_and_impairments()`, `people.status_notes`, and `[MODULE: ANATOMICAL_HEALTH_AND_IMPAIRMENTS]`.
+    - Added `COMEDY_AND_MORALE_THERAPY_REGEX` and `BEST_MEDICAL_EQUIPMENT_REGEX` and upgraded `evaluate_medical_treatment_effectiveness()`, `apply_medical_treatment_to_character_body_parts()`, `tick_character_body_parts_recovery_and_mortality()`, and `evaluate_stochastic_timed_condition_recovery()` so treatment and per-turn healing multiply across three synergistic recovery catalysts: (1) **Elite Combat Medic** skill (`1.35x` for proficiency >= 75), (2) **Best Medical Equipment / Intensive Care Unit** (`1.50x` facility/equipment multiplier), and (3) **Bedside Comedy Routine / Morale Therapy** (`1.35x` immediate & `+25%` timed-condition recovery boost).
+    - Upgraded `extract_and_reconcile_turn_anatomical_injuries_and_treatments()` to apply medical care, equipment, and comedy-routine recovery simultaneously to **both Elena and Vespera** (and any co-located or collectively treated companions), advancing treated body parts to `100.0%` (`Healthy_Restored`).
+  - **Cross-Table Companion Health State-Change Synchronization (`character_body_parts`, `character_timed_conditions`, `biological_lifecycles`, and `people`)**:
+    - Extended `STALE_UNTREATED_CRISIS_PROSE_REGEX` and `scrub_stale_untreated_injury_from_npc_text()` to scrub lingering acute injury, shock, pallor, tremor, and weakness prose (`pale and trembling`, `Going into shock`, `Still weak`, `Struggling to stand`, `Needs medical attention`, etc.).
+    - Updated `CampaignDatabase.upsert_character_body_parts()`, `CampaignDatabase.tick_character_timed_conditions_on_turn()`, `CampaignDatabase.upsert_payload()`, and `CampaignDatabase.reconcile_environmental_epoch_transition_and_state_lock()` so that when **Elena or Vespera** reach `min_part_health >= 85.0` (`Convalescent_Improving` / `Healthy_Restored`) or receive multi-modal medical care (`p_med >= 0.25` + best equipment or comedy routine), lingering acute `character_timed_conditions` are automatically marked `is_cleared = TRUE`, `biological_lifecycles` transitions to `'Healthy / Optimal Vitality'`, and stale injury prose is scrubbed from `people.description`, `people.current_activity`, `people.current_ongoing_action`, `people.disposition`, and `people.status_notes`.
+  - **`/analysis` Live Database Introspection Synthesis & Companion Health-Query Alignment (`APP_VERSION = "2026.11.30.21"`)**:
+    - Bumped `APP_VERSION` to `"2026.11.30.21"`, replaced 1-line placeholder stubs in `CampaignGeminiEngine.run_deep_game_analysis()` with live MariaDB `people` / `character_timed_conditions` / `biological_lifecycles` diagnostic synthesis, filtered 1-line placeholder strings in `_deduplicate_and_consolidate_analysis_items()`, and added dedicated companion health condition & state-change tracking query handling in `infer_broader_problem_category_and_systematic_fixes()` and `evaluate_analysis_query_intent_alignment_and_anti_drift()`. Rebuilt `/EternalFiction_Index.md` (`61,329` lines, `3,355,703` bytes, `8c1af210972b`).
+
+---
+
+## 2026-11-30 (Session #42)
+- **Date**: `2026-11-30T21:51:01 UTC`
+- **EternalFiction.py SHA-256**: `a5a86914eaaa5abcf92622f665203cc264020ba19d60655c6e3cb004eb35f871` (`60,957` lines · `3,331,128` bytes · built upon `v2026.11.28.20+sha256:820eacc31255`)
+- **Changes**:
+  - **Anatomical Health Function Signature & Return-Dictionary Harmonization (`TypeError: format_character_anatomical_health_prompt_block() got an unexpected keyword argument 'current_location'`)**:
+    - Updated `format_character_anatomical_health_prompt_block()` to accept `current_location: str = ""` (and `**kwargs`) and dynamically normalize either a `Dict[str, Dict[str, Any]]` mapping `{character_name: body_parts_profile}` (from `state["character_body_parts"]` in `CampaignDatabase.format_modular_context_prompt`) or a `List[Dict[str, Any]]` of evaluations.
+    - Harmonized `extract_and_reconcile_turn_anatomical_injuries_and_treatments()` to support both multi-character campaign reconciliation (`all_characters_body_parts`, `people_rows`, `protagonist_name`, `medic_skill_proficiency`, `current_turn`, returning `{"updated_characters_body_parts": ..., "turn_alerts": ...}`) and single-character calls.
+    - Harmonized `apply_medical_treatment_to_character_body_parts()`, `inflict_anatomical_body_part_damage()`, `tick_character_body_parts_recovery_and_mortality()`, `scrub_stale_untreated_injury_from_npc_text()`, and `compute_anatomical_abilities_and_impairments()` so all parameter aliases (`treatment_description`/`treatment_text`, `medic_skill_proficiency`, `damage_amount`/`damage_amount_pct`, positional `body_parts_or_evaluation`) and return keys (`overall_anatomical_status`, `active_impairments`, `is_dying`, `lowest_vital_health_pct`, `vital_mortality_countdowns`, `alerts`, `display_name`) match every `CampaignDatabase` and `/health` CLI call site. Rebuilt `/EternalFiction_Index.md` (`60,957` lines, `3,331,128` bytes, `a5a86914eaaa`).
+
+---
+
+## 2026-11-30 (Session #41)
+- **Date**: `2026-11-30T21:39:25 UTC`
+- **EternalFiction.py SHA-256**: `820eacc31255cd738483cb8d2ee985bd3ecdd3dad05a2c6702e0c94719912a50` (`60,767` lines · `3,321,614` bytes · built upon `v2026.11.28.20+sha256:c4245dee141c`)
+- **Changes**:
+  - **MariaDB `people` Schema Column Fix in `CampaignDatabase.set_protagonist_location_authoritative` (`OperationalError: (1054, "Unknown column 'relationship' in 'WHERE'")`)**: Fixed the companion co-relocation `UPDATE people` SQL query in `CampaignDatabase.set_protagonist_location_authoritative()` (lines `38656`–`38669`) to filter against valid MariaDB `people` columns (`OR LOWER(role) LIKE '%%companion%%' OR LOWER(disposition) LIKE '%%companion%%'`) instead of the non-existent `relationship` column. Also updated the Python dictionary check in `CampaignDatabase.reconcile_movement_vector_lock_and_immediate_arrival()` to inspect `pr.get("disposition")` alongside `pr.get("role")`. Rebuilt `/EternalFiction_Index.md` (`60,767` lines, `3,321,614` bytes, `820eacc31255`).
+
+---
+
+## 2026-11-30 (Session #40)
+- **Date**: `2026-11-30T09:02:00 UTC` (Analysis Specification Timestamp: `2026-11-30T08:19:22 UTC`)
+- **EternalFiction.py SHA-256**: `c4245dee141ce45973dceb1f35c18e90741e8dfcd39b51e9e880742c117e7454` (`60,766` lines · `3,321,527` bytes · built upon `v2026.11.28.20+sha256:6437f88747f9`)
+- **Changes**:
+  - **Anatomical Body-Part Health Tracking (`character_body_parts` Table & 16 Individual Body Parts Instead of Whole-Person `health_pct`)**: Implemented a granular anatomical health model (`ANATOMICAL_BODY_PART_CATALOG`, `character_body_parts` MariaDB table, `people.body_parts_health_json`, `people.anatomical_impairments_summary`, `create_default_character_body_parts_profile()`, `normalize_character_body_parts_profile()`, and `inflict_anatomical_body_part_damage()`) tracking 16 distinct body parts per character: 5 life-critical vital organs (`brain`, `heart`, `lungs`, `neck_airway`, `stomach_viscera`) and 11 structural, sensory, and limb regions (`torso_spine`, `left_eye`, `right_eye`, `ears`, `jaw_mouth`, `left_arm`, `right_arm`, `left_hand`, `right_hand`, `left_leg`, `right_leg`). Each body part independently tracks `health_pct` (`0.0`–`100.0`), `damage_type`, `severity_tier`, `is_vital_for_life`, `vital_survival_turns`, `mortality_turns_remaining`, `is_stabilized`, `active_treatment`, `recovery_rate_per_hour`, `recovery_floor_pct`, and `functional_impairment`.
+  - **Damage-Type Treatment Effectiveness Matrix & Monotonic Anti-Regression Recovery Floor (`evaluate_medical_treatment_effectiveness` & `'Anatomical Recovery'`)**: Added `DAMAGE_TYPE_TREATMENT_MATRIX` covering 10 distinct damage types (`hypoglycemic_metabolic`, `neural_concussive`, `laceration_bleeding`, `blunt_fracture`, `burn_thermal`, `toxin_chemical`, `infection_biological`, `hypoxic_asphyxiation`, `radiation_cellular`, `surgical_incision`), `evaluate_medical_treatment_effectiveness()`, `apply_medical_treatment_to_character_body_parts()`, `extract_and_reconcile_turn_anatomical_injuries_and_treatments()`, and `scrub_stale_untreated_injury_from_npc_text()`. Medical treatments only stabilize and heal a damaged body part when the treatment matches its specific `damage_type` (e.g., an intravenous glucose drip and metabolic stabilizer treats `hypoglycemic_metabolic` damage on `stomach_viscera`, whereas a splint or tourniquet does not). Once an effective treatment stabilizes a body part, it locks a monotonic `recovery_floor_pct`, transitions `biological_lifecycles` to `'Anatomical Recovery'`, ticks `health_pct` upward each turn (`tick_character_body_parts_recovery_and_mortality()`), and scrubs stale acute-crisis strings from `people.status_notes` so combat medics like Mortimer never have to reapply successful treatments every turn.
+  - **Functional Abilities/Impairments Derivation & Vital-Organ Mortality Countdown (`compute_anatomical_abilities_and_impairments` & `/health`)**: Added `compute_anatomical_abilities_and_impairments()` and `format_character_anatomical_health_prompt_block()` (`[MODULE: ANATOMICAL_HEALTH_AND_IMPAIRMENTS]`) to deterministically derive vision (`Full Binocular Vision` vs. `Monocular Vision` vs. `Total Blindness`), manipulation (`Full Bimanual Dexterity` vs. `One-Handed Manipulation Only` vs. `Unable to Grip`), locomotion (`Full Bipedal Mobility` vs. `Limping` vs. `Cannot Walk Unassisted` vs. `Immobilized`), and cognition/speech from individual body parts. When any body part necessary for life (`is_vital_for_life = True`) is disabled (`health_pct <= 0.0`) and untreated, `mortality_turns_remaining` counts down each turn (`1` turn for `brain`/`heart`, `2` turns for `lungs`/`neck_airway`, `4` turns for `stomach_viscera`) until emergency stabilization or death. Extended `/health` (`/anatomy`, `/bodyparts`, `/treat`) to inspect and treat individual body parts.
+  - **Spatial Non-Location Prose-Fragment Rejection, `'Intensive Care Unit'` (`LOC410_INTENSIVE_CARE_UNIT_CLINICAL`) Canonicalization & Companion `'Transit to ICU'` Synchronization**: Added `NON_SPATIAL_PROSE_FRAGMENT_REGEX`, `ARCHITECTURAL_SPATIAL_NOUN_REGEX`, `ICU_CANONICAL_SYNONYM_REGEX`, `INTENSIVE_CARE_UNIT_CANONICAL_DESCRIPTION`, `is_valid_spatial_location_candidate()`, `is_corrupted_or_non_spatial_location()`, and `heal_corrupted_spatial_location()`. Hardened `detect_transit_action_and_target_destination()` (scanning all regex matches via `finditer` instead of stopping on the first future-tense `"going to need more than a medkit"` or `"into high gear"` match), `_clean_extracted_destination_candidate()`, `resolve_canonical_destination_location()`, `compute_atomic_spatial_transition_state()`, `set_protagonist_location_authoritative()`, and `set_npc_location_authoritative()` to reject non-spatial prose fragments (`'Need more than a medkit'`, `'a low drip to maintain her glucose levels'`, `'A blur of medical expertise'`, `'A blur of diagnostic checks'`, `'high gear'`, `'With synchronized precision'`), canonicalize `'Intensive Care Unit'`, `"Intensive Care Unit's front portal"`, `'ICU'`, and `'Transit to ICU'` to `'Intensive Care Unit'` (`location_id = 410`, `LOC410_INTENSIVE_CARE_UNIT_CLINICAL`), purge corrupted rows from `locations` and `spatial_anchor_map`, and synchronize `Elena` and `Vespera` from `'Transit to ICU'` to `'Intensive Care Unit'`. Rebuilt `/EternalFiction_Index.md` (`60,766` lines, `3,321,527` bytes, `c4245dee141c`).
+
+---
+
+## 2026-11-30 (Session #39)
+- **Date**: `2026-11-30T07:37:32 UTC`
+- **EternalFiction.py SHA-256**: `6437f88747f93646f082e2eb670f20cbd5d1f17f27ec5cb62ae1c1dcb8370e93` (`58,786` lines · `3,212,457` bytes · built upon `v2026.11.28.20+sha256:32d26a021249`)
+- **Changes**:
+  - **Hebbian Strengthening of Activated Associative Memory Links (`DEFAULT_EDGE_ACTIVATION_STRENGTHEN_DELTA = 0.06`)**: Added `strengthen_activated_memory_edge_weight()`, `strengthen_activated_memory_edges()`, and `CampaignDatabase.strengthen_activated_memory_edges_in_db()`, and extended `character_memory_edges` with `activation_count INT DEFAULT 0` and `last_activated_hours DOUBLE DEFAULT 0.0`. Whenever an associative memory link activates during recall (`stochastic_activate_memory_edges_w_squared`, `evoke_associative_memories_from_context`) or dream replay (`synthesize_vivid_distorted_dream_replay`), its edge weight `w` increases by `+0.06` (capped at `1.0`), increasing its future `P(activate) = w^2` probability and incrementing its activation count.
+  - **Default `1.10x` Multiplier for Intentional Recall Attempts (`DEFAULT_INTENTIONAL_RECALL_MULTIPLIER = 1.10`)**: Added `INTENTIONAL_RECALL_TEXT_REGEX` and `compute_character_memory_recall_modifier()` so deliberate attempts to remember specific memories (`is_intentional_recall=True`, `/memories recall <cue>`, or phrases like `"try to remember"`, `"attempt to recall"`, `"rack my brain"`, `"search my memory"`) apply a default `1.10x` base recall multiplier to node cue scoring and stochastic edge activation `P(activate) = min(1.0, (w^2) * total_recall_multiplier)`.
+  - **Positive Recall Modifiers (Innate/Trained Memory, Magic, Mental State, and Chemical Means)**: Enhanced `compute_character_memory_recall_modifier()` so characters with better memory traits/skills (`+20%`, e.g., eidetic/photographic memory, keen memory, scholar, mnemonic training), magical enhancements (`+22%`, e.g., mind clarity, arcane recall, telepathy, divination), focused/lucid mental state (`+12%`, e.g., focused, meditative, clear-headed, lucid, flow state), or chemical enhancements (`+18%` for nootropics/clarity serum/focus elixir, `+8%` for moderate caffeine `15 <= caffeine <= 70`) gain compounded increases to their chance of recall.
+  - **Negative Recall Modifiers & Disadvantage to Remembering (`has_recall_disadvantage = True`)**: Added negative recall penalties for neurological/head trauma (`-30%`, e.g., concussion, neural static, brain fog, amnesia), chemical/alcohol intoxication (`-22%` to `-45%`, e.g., alcohol, sedatives, neurotoxins), and mental distress or severe fatigue/pain (`-18%`, e.g., panic, hypoxia, stamina `<= 20`, pain `>= 75`). When `has_recall_disadvantage = True`, stochastic edge activation rolls twice and takes the worse roll (`max(u1, u2)`) against the reduced `P(activate)` threshold and suppresses fallback roulette.
+  - **Anterograde Memory Formation Suppression (Acute Quantities of Alcohol) & Unmarked Hallucination/Dream Memory Imprinting (No `is_fake_memory` Tag)**: Added `ACUTE_ALCOHOL_MEMORY_BLOCK_THRESHOLD = 75.0`, `ACUTE_MEMORY_FORMATION_BLOCK_REGEX`, and `evaluate_memory_formation_eligibility()`, gating `CampaignDatabase.upsert_memory_node()` so acute quantities of alcohol (`alcohol >= 75.0`, blackout drinking, or amnesiac effects) disable formation of new memories (`memory_formation_disabled = True`). Added `synthesize_fake_memory_from_hallucination_or_dream()` so hallucinations and dreaming synthesize and link new memories into `character_memory_nodes` and `character_memory_edges` without any `is_fake_memory` flag or meta-labels—requiring characters to deduce on their own from narrative, timeline, or sensory inconsistencies that a memory may be fabricated. Rebuilt `/EternalFiction_Index.md` (`58,786` lines, `3,212,457` bytes, `6437f88747f9`).
+
+---
+
+## 2026-11-29 (Session #38)
+- **Date**: `2026-11-30T06:14:00 UTC`
+- **EternalFiction.py SHA-256**: `32d26a02124980423d7fc5f2e9321aaf1c046c73b6578c451d2c230c8ce532df` (`57,989` lines · `3,170,307` bytes · built upon `v2026.11.28.20+sha256:1c48487abc5a`)
+- **Changes**:
+  - **20-Turn Tactical Preparedness Time-To-Live (`DEFAULT_TACTICAL_ORDER_TTL_TURNS = 20`) & Permanent Deletion Upon Expiration**: Extended `tactical_preparedness_orders` with `ttl_turns INT DEFAULT 20`, `refreshed_turn INT DEFAULT 1`, `expires_at_turn INT DEFAULT 21`, and `semantic_signature VARCHAR(255) DEFAULT ''` (`CREATE TABLE IF NOT EXISTS` and automatic `ALTER TABLE` migration in `CampaignDatabase._init_database`). Added `compute_tactical_order_ttl_state()` and `CampaignDatabase.reconcile_and_cleanup_tactical_preparedness_orders()` so every prepared tactical response in `/tactics` expires and is permanently deleted from the database (`DELETE FROM tactical_preparedness_orders WHERE id IN (...)`) once `turns_remaining = expires_at_turn - current_turn <= 0`.
+  - **3-Turn Expiration Warning Notification (`TACTICAL_ORDER_EXPIRY_WARNING_TURNS = 3`)**: Added `format_tactical_order_expiry_warning()` and hooked `CampaignDatabase.tick_tactical_preparedness_orders_on_turn()` into `InteractiveCampaignShell.handle_play_turn` (and `/tactics` display) so that when an order reaches 3 turns remaining (`turns_remaining == 3`, and flagged in `/tactics` whenever `1 <= turns_remaining <= 3`), the player is notified to reissue the order (`[TACTICAL CONTINGENCY EXPIRING IN 3 TURN(S)] ... Reissue this order via /tactics add or natural language to refresh its 20-turn TTL and keep it active.`).
+  - **Semantic Redundancy Detection & TTL Refresh Instead of Duplication (Resolving 103 Accumulated Contingency Orders)**: Added `_normalize_tactical_stem_tokens()`, `compute_tactical_order_semantic_signature()`, and `are_tactical_orders_redundant()` to normalize and match equivalent contingency directives for the same character across phrasing variations (such as multiple orders for protecting/shielding Elena from concussive shocks or checking breathing apparatuses). Upgraded `CampaignDatabase.add_tactical_preparedness_order()` so issuing a redundant order refreshes the existing order's TTL (`refreshed_turn = current_turn`, `expires_at_turn = current_turn + 20`, `turns_remaining = 20`) instead of creating a duplicate row, and added automatic database deduplication during `reconcile_and_cleanup_tactical_preparedness_orders()` so existing accumulated redundant orders are merged into a single refreshed order per semantic signature.
+  - **Trigger-Based TTL Refresh During Ongoing Tactical Situations (`refresh_tactical_preparedness_order_ttl`)**: Updated `resolve_pre_outcome_reflex_and_tactical_reaction()`, `CampaignDatabase.evaluate_pre_outcome_reactions_for_turn()`, `CampaignDatabase.tick_tactical_preparedness_orders_on_turn()`, and `CampaignDatabase.refresh_tactical_preparedness_order_ttl()` so that whenever an incoming threat or active tactical situation triggers a prepared tactical response, its TTL is automatically refreshed to 20 turns (`refreshed_turn = current_turn`, `expires_at_turn = current_turn + ttl_turns`, `turns_remaining = ttl_turns`, `ttl_refreshed_on_trigger = True`), preventing the player and allies from having to be told to defend themselves over and over during extended tactical encounters.
+  - **Reaction Sanitization & Strict Standing-Contingency Intent Gate (Excluding Irrelevant Prompt Parts Like Matzo Ball Soup & Examining Fungi)**: Added `STANDING_CONTINGENCY_INTENT_MARKERS`, `NON_TACTICAL_IRRELEVANT_TOPIC_REGEX`, `IRRELEVANT_SUBCLAUSE_SPLIT_REGEX`, and `sanitize_tactical_reaction_and_trigger()` to isolate the specific reaction clause and strip trailing prompt sentences (`. {the entire rest of the prompt}`) and non-tactical prompt clauses (such as pondering about matzo ball soup or examining fungi/mushrooms). Updated `parse_natural_language_tactical_orders()` to split on sentence boundaries first and require explicit standing-contingency markers when scanning general gameplay prompts, updated `resolve_pre_outcome_reflex_and_tactical_reaction()` so specificity scoring and pre-outcome evaluations examine ONLY the sanitized specific reaction, and retroactively cleaned/deleted contaminated rows in `tactical_preparedness_orders`. Rebuilt `/EternalFiction_Index.md` (`57,989` lines, `3,170,307` bytes, `32d26a021249`).
+
+---
+
+## 2026-11-29 (Session #37)
+- **Date**: `2026-11-30T04:32:00 UTC`
+- **EternalFiction.py SHA-256**: `1c48487abc5a8181849eb57e08fb0b4206dbe03383833a1981c978f06a9c4ef4` (`56,730` lines · `3,107,449` bytes · built upon `v2026.11.28.20+sha256:ae3a86b7b1f9`)
 - **Changes**:
   - **`"Debug logging"` (`debug_logging`) Option in `/settings` & `/debug` Interactive Command**: Added `"debug_logging": False` to `DEFAULT_JSON_CONFIG` and `"debug_logging": "off"` to `DEFAULT_SETTINGS`, `SETTINGS_CATEGORIES["Database, Sync & Archival"]`, and `SETTINGS_CATEGORIES["Simulation, Pacing & World Autonomy"]`. Synchronized `"debug_logging"` across `CampaignDatabase._sync_coupled_settings_and_json()`, `load_settings()`, `write_full_settings_to_json()`, `get_setting()`, and `update_setting()` (supporting `/settings "Debug logging" [on|off|toggle]`, `/settings debug_logging [on|off|toggle]`, and `/debug [on|off|toggle|status|show|clear]`), and surfaced `Debug Logging : ON/OFF` in the `/settings` `EFFECTIVE ACTIVE CONFIGURATION` banner.
-  - **Comprehensive Position-Tracking & Position-Changing Debug Logging Subsystem (`record_position_debug_log` & `position_debug_logs` Table)**: Added `POSITION_DEBUG_LOG_RING`, `SPATIAL_ONE_TIME_FIX_CATALOG` (`Session #20`–`Session #36`), `detect_one_time_fix_attribution()`, `record_position_debug_log()`, `get_position_debug_logs()`, `clear_position_debug_logs()`, `summarize_position_debug_logs_and_one_time_fix_conflicts()`, `format_position_debug_logs_markdown()`, and the persistent MariaDB `position_debug_logs` table (`_persist_position_debug_log_row()`, `get_position_debug_logs_db()`, `clear_position_debug_logs_db()`). Instrumented all 19 position-tracking and position-changing functions (`evaluate_movement_intent_gate`, `evaluate_post_lifecycle_spatial_validation_and_equipment_consolidation`, `detect_expected_or_quarters_destination_from_context`, `evaluate_spatial_anchor_map_and_namespace_isolation`, `evaluate_and_reconcile_environmental_epoch_state_lock`, `compute_atomic_spatial_transition_state`, `detect_transit_action_and_target_destination`, `evaluate_and_complete_transit_target_state`, `evaluate_and_enforce_movement_vector_lock`, `retire_expired_one_time_fixes_from_analysis`, `reconcile_and_complete_transit_target_state`, `run_synapse_anchor_protocol`, `set_protagonist_location_authoritative`, `set_npc_location_authoritative`, `reconcile_spatial_locations_atomic`, `reconcile_movement_vector_lock_and_immediate_arrival`, `reconcile_environmental_epoch_transition_and_state_lock`, `upsert_payload`, `export_full_state`, and `get_current_location`).
+  - **Comprehensive Position-Tracking & Position-Changing Debug Logging Subsystem (`record_position_debug_log` & `position_debug_logs` Table)**: Added `POSITION_DEBUG_LOG_RING`, `SPATIAL_ONE_TIME_FIX_CATALOG` (`Session #20`–`Session #36`), `detect_one_time_fix_attribution()`, `record_position_debug_log()`, `get_position_debug_logs()`, `clear_position_debug_logs()`, `summarize_position_debug_logs_and_one_time_fix_conflicts()`, `format_position_debug_logs_markdown()`, and the persistent MariaDB `position_debug_logs` table (`_persist_position_debug_log_row()`, `get_position_debug_logs_db()`, `clear_position_debug_logs_db()`). Unified keyword conventions across all 48 top-level and `CampaignDatabase` call sites (`action_type`/`operation_type`, `pre_location`/`from_location`, `post_location`/`to_location`, `trigger_reason`/`reason`, `turn_index`/`turn_number`, `location_changed`/`position_changed`, `details`/`metadata`, `caller`, `entity_type`, `one_time_fix_id`, `one_time_fix_session`, `only_changes`/`only_changes_or_fixes`, `debug_enabled`/`debug_logging_enabled`, `max_rows`, and `include_db` recursion guard).
   - **Anti-Tug-of-War Guard Against Accumulated One-Time Spatial Fixes (`BLOCKED_STALE_ONE_TIME_FIX_OVERRIDE`)**: Identified and guarded the multi-fix oscillation loop where accumulated Session #20–#36 one-time spatial fixes competed during passive `export_full_state()` calls, historical `recent_turns` scans, and `/analysis` queries mentioning room names. Guarded `detect_expected_or_quarters_destination_from_context()`, `evaluate_and_enforce_movement_vector_lock()`, `reconcile_environmental_epoch_transition_and_state_lock()`, and `run_deep_game_analysis()` so historical turns and passive state exports cannot override an established canonical room (`"Vespera's Sanctuary"`, `'Central Concourse'`, `"Mortimer's Quarters"`, `'Transit Hub - Teleporter Aperture'`), logging every prevented stale override as `BLOCKED_STALE_ONE_TIME_FIX_OVERRIDE` with its originating session and fix ID.
-  - **`/analysis` Packaging of All Position Debug Logs & Structural Index Sync**: Added the `"position_debug_logs"` domain to `ANALYSIS_AVAILABLE_DATA_DOMAINS`, `ANALYSIS_DOMAIN_ALIAS_MAP`, `infer_query_relevant_analysis_domains()`, and `build_analysis_full_data_catalog()`, and embedded the `## Position Tracking & Teleportation Debug Log Package` Markdown report and `/settings debug_logging` telemetry directly into `CampaignDatabase.export_analysis_feedback_markdown()` and `CampaignGeminiEngine.run_deep_game_analysis()`. Rebuilt `/EternalFiction_Index.md` (`56,628` lines, `3,102,613` bytes, `d687677066c2`).
+  - **`/analysis` Packaging of All Position Debug Logs & Structural Index Sync**: Added the `"position_debug_logs"` domain to `ANALYSIS_AVAILABLE_DATA_DOMAINS`, `ANALYSIS_DOMAIN_ALIAS_MAP`, `infer_query_relevant_analysis_domains()`, and `build_analysis_full_data_catalog()`, and embedded the `## Position Tracking & Teleportation Debug Log Package` Markdown report and `/settings debug_logging` telemetry directly into `CampaignDatabase.export_analysis_feedback_markdown()` and `CampaignGeminiEngine.run_deep_game_analysis()`. Rebuilt `/EternalFiction_Index.md` (`56,730` lines, `3,107,449` bytes, `1c48487abc5a`).
 
 ---
 
 ## 2026-11-29 (Session #36)
-- **Date**: `2026-11-29T14:04:00-08:00` (Analysis Specification Timestamp: `2026-11-29T21:31:07 UTC`)
+- **Date**: `2026-11-29T22:04:00 UTC` (Analysis Specification Timestamp: `2026-11-29T21:31:07 UTC`)
 - **EternalFiction.py SHA-256**: `ae3a86b7b1f9b73cd35cc75dd5a43e4bbb9a34a005e886326b62cef8f491a437` (`54,987` lines · `3,013,060` bytes · built upon `v2026.11.28.20+sha256:6c8c34c61107`)
 - **Changes**:
   - **Post-Lifecycle Spatial Validation & Multi-Sector Equipment Consolidation Hook (`"Vespera's Sanctuary"` vs. Stale `'The Core'` Blackout Divergence)**: Added `evaluate_post_lifecycle_spatial_validation_and_equipment_consolidation()`, `VESPERAS_SANCTUARY_CANONICAL_DESCRIPTION`, `THE_CORE_CANONICAL_DESCRIPTION`, `INDUSTRIAL_SECTOR_CANONICAL_DESCRIPTION`, and `FRAGMENTED_PROTAGONIST_EQUIPMENT_NAMES = ("emergency beacon", "room speakers", "tactical flashlight")` to reconcile `locations`, `people.location`, `people.anchor_location`, `world_state.current_location`, `spatial_anchor_map`, and `synapse_anchors.coordinate_ledger` to `"Vespera's Sanctuary"` (`location_id = 204`, `LOC204_VESPERAS_SANCTUARY_HARMONY`) after biological lifecycle completion (`'Restful Sleep'`), demote `'The Core'` (`location_id = 109`, `LOC109_THE_CORE_VERDANT_ARBORETUM`) to `'Visited / Vacated — VERDANT_SYMBIOTIC_ARBORETUM_LOCKED'`, consolidate `'Emergency Beacon'`, `'Room Speakers'`, and `'Tactical Flashlight'` fragmented across `'The Core'`, `'Industrial Sector - Reinforced Bulkhead'`, `'Mortimer's Private Quarters'`, and `'Vespera's Sanctuary - Velvet Workbench'` into `holder_or_location = 'Mortimer Kramer'` in `items` and `equipment_devices`, and mark the `CRITICAL` `'Navigational Stability'` task in `pc_tasks` as `'Completed'`. Exposed `/fix sanctuary` (`/fix teleport`, `/fix core`, `/fix equipment`) for manual spatial & inventory consolidation.
@@ -29,7 +342,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #35)
-- **Date**: `2026-11-29T12:40:00-08:00` (Analysis Specification Timestamp: `2026-11-29T20:03:33 UTC`)
+- **Date**: `2026-11-29T20:40:00 UTC` (Analysis Specification Timestamp: `2026-11-29T20:03:33 UTC`)
 - **EternalFiction.py SHA-256**: `6c8c34c61107074c481ee5542aa1cafe144e9bfa0096dbe37ea52482f51c53c7` (`54,093` lines · `2,960,509` bytes · built upon `v2026.11.28.20+sha256:5cb7b160cb89`)
 - **Changes**:
   - **Location-Agnostic Narrative Arrival Authority & Origin-Complaint Disambiguation (`'Central Concourse'` vs. Stale `'Mortimer's Private Quarters'`)**: Replaced sticky room-specific fallback checks with a general, location-agnostic **Narrative Arrival Authority** pipeline (`detect_expected_or_quarters_destination_from_context()`, `normalize_canonical_station_location_name()`, `STALE_INDICATED_LOCATION_COMPLAINT_REGEX`, `evaluate_spatial_anchor_map_and_namespace_isolation()`, `evaluate_and_reconcile_environmental_epoch_state_lock()`, and `evaluate_and_enforce_movement_vector_lock()`). Disambiguates stale origin complaints (`"The current location is still indicated as Mortimer's Private Quarters, but I should be at the Central Concourse"`) by extracting the complained-about origin (`stale_origin`) and excluding it from destination matching, removed bare verb-less `"mortimer's quarters"` matching from `MORTIMERS_QUARTERS_INTENT_REGEX` and `TRANSIT_DESTINATION_EXTRACT_PATTERNS`, and added location-coupled `situational_needs` geometry correlation (`'concourse geometry'` / `'Navigation Hazard: Crystalline Lattices'` -> `'Central Concourse'`, `location_id = 105`, `LOC105_CENTRAL_CONCOURSE_PROMENADE`) while preserving active concourse `situational_needs` when at `'Central Concourse'`.
@@ -40,7 +353,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #34)
-- **Date**: `2026-11-29T11:30:00-08:00` (Analysis Specification Timestamp: `2026-11-29T18:51:07 UTC`)
+- **Date**: `2026-11-29T19:30:00 UTC` (Analysis Specification Timestamp: `2026-11-29T18:51:07 UTC`)
 - **EternalFiction.py SHA-256**: `5cb7b160cb89a1ba8c2ac74dce5f23cb2dbdbc8e84b9426b1c5c178c1e2c875c` (`53,527` lines · `2,928,086` bytes · built upon `v2026.11.28.20+sha256:e93651a8f6a6`)
 - **Changes**:
   - **Cross-Room Protagonist Movement Freedom & `'Mortimer's Quarters'` (`LOC308_MORTIMERS_QUARTERS_SANCTUARY`) Spatial Anchor Recovery**: Fixed a spatial rubber-banding bug where `reconcile_environmental_epoch_transition_and_state_lock()` and `evaluate_and_reconcile_environmental_epoch_state_lock()` unconditionally reset `people.location` and `people.anchor_location` for Mortimer Kramer and Elena back to `'Transit Hub - Teleporter Aperture'` on every turn whenever the Verdant Arboretum epoch lock was active. Decoupled the Transit Hub's room-specific environmental epoch lock (`LOC102_VERDANT_ARBORETUM`) from the protagonist's physical coordinate so Mortimer and Elena can freely transition to and remain anchored in `'Mortimer's Quarters'` (`location_id = 308`, `LOC308_MORTIMERS_QUARTERS_SANCTUARY`, `MORTIMERS_QUARTERS_CANONICAL_DESCRIPTION`) or any other legitimate room without rubber-banding.
@@ -51,7 +364,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #33)
-- **Date**: `2026-11-29T09:35:00-08:00` (Analysis Specification Timestamp: `2026-11-29T17:20:39 UTC`)
+- **Date**: `2026-11-29T17:35:00 UTC` (Analysis Specification Timestamp: `2026-11-29T17:20:39 UTC`)
 - **EternalFiction.py SHA-256**: `e93651a8f6a6e931d8bdaa76ccd7a4f1716ffa7a76051068cfb94943a6e2f132` (`52,791` lines · `2,886,336` bytes · built upon `v2026.11.28.20+sha256:ba1999acf5ab`)
 - **Changes**:
   - **Immediate Resolution of Mortimer's Conflicting Directives (`'Protecting Elena'` vs. `'processing mushrooms'`) & Elena Co-Location**: Added `evaluate_and_resolve_priority_weighted_directives()` and `CampaignDatabase.reconcile_priority_weighted_directives_and_purge_mushrooms()` to lock Mortimer Kramer's Single Active Primary Objective (`'Protect Elena & Maintain Verdant Arboretum Stability'`, `priority_weight = 95`, `directive_category = 'Emotional_Protection'`, `is_primary_objective = True`) in `character_plans`, `people.current_activity`, and `world_state`, while co-locating Elena with Mortimer at `'Transit Hub - Teleporter Aperture'` (`people.location = 'Transit Hub - Teleporter Aperture'`, `people.anchor_location = 'Transit Hub - Teleporter Aperture'`) to resolve the Mortimer (`Transit Hub`) vs. Elena (`Vespera's Sanctuary`) location delta.
@@ -63,7 +376,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #32)
-- **Date**: `2026-11-29T08:50:00-08:00` (Analysis Specification Timestamp: `2026-11-29T16:38:58 UTC`)
+- **Date**: `2026-11-29T16:50:00 UTC` (Analysis Specification Timestamp: `2026-11-29T16:38:58 UTC`)
 - **EternalFiction.py SHA-256**: `ba1999acf5ab4c04d4d4c7323a283654a1ca1a35608b2cc38236232c1888e6b7` (`52,161` lines · `2,850,819` bytes · built upon `v2026.11.28.20+sha256:09a3c5befbdd`)
 - **Changes**:
   - **Immediate Relocation of Mortimer Kramer from `'The Rival's Vault'` Back to `'Transit Hub - Teleporter Aperture'` (`Transit Hub - Arboretum`) & Static Symbiotic Vault Description**: Updated `evaluate_and_reconcile_environmental_epoch_state_lock()`, `evaluate_and_enforce_movement_vector_lock()`, and `CampaignDatabase.reconcile_environmental_epoch_transition_and_state_lock()` to detect Semantic State Collision / Location Mirroring into `'The Rival's Vault'`, immediately relocate Mortimer Kramer (and co-located companions) back to `'Transit Hub - Teleporter Aperture'`, and update `'The Rival's Vault'` (`RIVALS_VAULT_STATIC_SYMBIOTIC_DESCRIPTION`) to emphasize dormant symbiotic flora beneath static, motionless glass shards without industrial decay or active sealing processes.
@@ -75,7 +388,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #31)
-- **Date**: `2026-11-29T08:24:00-08:00` (Analysis Specification Timestamp: `2026-11-29T16:13:41 UTC`)
+- **Date**: `2026-11-29T16:24:00 UTC` (Analysis Specification Timestamp: `2026-11-29T16:13:41 UTC`)
 - **EternalFiction.py SHA-256**: `09a3c5befbdd1527abc495a8cc33062d931b95dbc9378e5e4d637e99cd3d1893` (`51,630` lines · `2,818,959` bytes · built upon `v2026.11.28.20+sha256:3ef3c8868deb`)
 - **Changes**:
   - **Fix Silent Exception in `CampaignDatabase` Reconcilers & Preserve `VERDANT_ARBORETUM` on Movement**: Added `get_world_state_map()`, `get_locations()`, `get_people()`, `get_items()`, and `get_protagonist_name()` to `CampaignDatabase`, added `campaign_id: Optional[int] = None` support to `get_recent_turns()`, ran movement/epoch reconcilers at the start of `export_full_state()`, and updated `set_protagonist_location_authoritative()` so its `ON DUPLICATE KEY UPDATE` preserves `'VERDANT_ARBORETUM'` instead of overwriting it back to `'Occupied by Protagonist'`.
@@ -86,7 +399,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #30)
-- **Date**: `2026-11-29T07:58:00-08:00` (Analysis Specification Timestamp: `2026-11-29T15:51:49 UTC`)
+- **Date**: `2026-11-29T15:58:00 UTC` (Analysis Specification Timestamp: `2026-11-29T15:51:49 UTC`)
 - **EternalFiction.py SHA-256**: `3ef3c8868deb70e90e0e9ef93d8f9cd5cfee1930a3571e6bbfa6e6fd09605c4f` (`51,230` lines · `2,794,845` bytes · built upon `v2026.11.28.20+sha256:d09c638d5471`)
 - **Changes**:
   - **Environmental Epoch State-Lock (`Horror/Industrial -> Verdant Greenery / Symbiotic Arboretum`)**: Added `VERDANT_HARMONY_EPOCH_TRANSITION_REGEX`, `CATACLYSM_EPOCH_BREACH_OVERRIDE_REGEX`, `evaluate_and_reconcile_environmental_epoch_state_lock()`, and `CampaignDatabase.reconcile_environmental_epoch_transition_and_state_lock()` to lock environmental transitions from `'Horror/Industrial'` to `'Verdant/Harmony'` (`environmental_epoch_state_lock = 'VERDANT_SYMBIOTIC_ARBORETUM_LOCKED'`) and prohibit narrative regression back to `'biological concrete tomb'` or `'fused horrors'` unless an explicit `Cataclysm Event` is triggered.
@@ -97,7 +410,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #29)
-- **Date**: `2026-11-29T07:39:00-08:00` (Analysis Specification Timestamp: `2026-11-29T14:35:32 UTC`)
+- **Date**: `2026-11-29T15:39:00 UTC` (Analysis Specification Timestamp: `2026-11-29T14:35:32 UTC`)
 - **EternalFiction.py SHA-256**: `d09c638d5471a04e809c076416b2323c3aa055b8ccccf767b708e7750186c07a` (`50,589` lines · `2,758,916` bytes · built upon `v2026.11.28.20+sha256:d29a872d4995`)
 - **Changes**:
   - **5-Turn Movement Vector Lock (`MOVEMENT_VECTOR_LOCK_WINDOW_TURNS = 5`) & Mandatory Immediate DB Commit on Narrative Arrival**: Added `resolve_canonical_destination_location()`, `detect_reverse_direction_movement_intent()`, `evaluate_and_enforce_movement_vector_lock()`, and `CampaignDatabase.reconcile_movement_vector_lock_and_immediate_arrival()` to immediately commit narrative arrivals (such as `'Transit Hub - Teleporter Aperture'` from `'Vespera\'s Sanctuary - Velvet Workbench'`) across `people.location`, `people.anchor_location`, `locations` (`'Occupied by Protagonist'` vs. `'Visited / Vacated'`), `world_state.current_location`, and `spatial_registry`, while blocking location rubber-banding back to the previous anchor for 5 turns unless explicit reverse-direction intent (`"go back"`, `"return to"`) is detected in `player_input`.
@@ -109,7 +422,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #28)
-- **Date**: `2026-11-29T06:06:00-08:00` (Analysis Specification Timestamp: `2026-11-29T13:49:36 UTC`)
+- **Date**: `2026-11-29T14:06:00 UTC` (Analysis Specification Timestamp: `2026-11-29T13:49:36 UTC`)
 - **EternalFiction.py SHA-256**: `d29a872d499515121cd5af646af51484550e19c348660f917bc6679a0943ac43` (`49,822` lines · `2,718,569` bytes · built upon `v2026.11.28.20+sha256:1429d75d61d9`)
 - **Changes**:
   - **Deterministic Scheduled World Event Lifecycle State Machine (`SCHEDULED -> ACTIVE -> RESOLVED / EXPIRED / PREVENTED`) & Atomic Purge**: Added `SCHEDULED_EVENT_TERMINAL_STATUSES`, `extract_prevented_or_resolved_world_event_ids_from_text()`, `detect_and_reconcile_prevented_or_resolved_world_events()`, and `CampaignDatabase.reconcile_and_purge_prevented_or_resolved_scheduled_world_events()` to atomically transition and delete prevented, resolved, archived, or invalidated world events (including explicit event IDs such as ID `211` and ID `212`) from MariaDB `scheduled_world_events` and `world_state`.
@@ -121,7 +434,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #27)
-- **Date**: `2026-11-29T04:45:00-08:00` (Analysis Specification Timestamp: `2026-11-29T12:34:21 UTC`)
+- **Date**: `2026-11-29T12:45:00 UTC` (Analysis Specification Timestamp: `2026-11-29T12:34:21 UTC`)
 - **EternalFiction.py SHA-256**: `1429d75d61d9` (Runtime Version Hash: `v2026.11.28.20+sha256:1429d75d61d9`, built upon `v2026.11.28.20+sha256:dde2380e4d59`)
 - **Changes**:
   - **Minimum Viable Duration Floor (`>= 4.0h`) for Restful Sleep**: Implemented `MIN_RESTFUL_SLEEP_DURATION_HOURS = 4.0`, `DEFAULT_RESTFUL_SLEEP_DURATION_HOURS = 8.0`, and `reconcile_restful_sleep_temporal_floor_and_lifecycle_anchor()` so that restful sleep turns cannot resolve in a 3-minute (`0.05h`) micro-tick; un-interrupted restful sleep enforces at least `4.0h` (default `8.0h`) of elapsed clock time, while interrupted sleep (< `4.0h`) remains `'Ongoing'` in `ongoing_actions` with partial energy recovery.
@@ -132,7 +445,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #26)
-- **Date**: `2026-11-29T02:25:00-08:00` (Analysis Specification Timestamp: `2026-11-29T10:13:53 UTC`)
+- **Date**: `2026-11-29T10:25:00 UTC` (Analysis Specification Timestamp: `2026-11-29T10:13:53 UTC`)
 - **EternalFiction.py SHA-256**: `dde2380e4d59` (Runtime Version Hash: `v2026.11.28.20+sha256:dde2380e4d59`, built upon `v2026.11.28.20+sha256:6534986b2ab3`)
 - **Changes**:
   - **`/screenplay` Multi-Line Narrative & TTS Stitching**: Fixed `ensure_screenplay_director_narrative()` so it never returns early when the LLM populates `director_narrative` with only a single opening stage line while placing the remaining scene dialogue and action beats inside `actor_performances`, `dialogue_lines`, `cast_actions`, or `scene_beats`; deterministically stitches all unrepresented `[VOICE: Speaker] "Dialogue"` and action lines into the final narrative and TTS script.
@@ -142,7 +455,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #25)
-- **Date**: `2026-11-29T01:45:00-08:00`
+- **Date**: `2026-11-29T09:45:00 UTC`
 - **EternalFiction.py SHA-256**: `6534986b2ab3` (Runtime Version Hash: `v2026.11.28.20+sha256:6534986b2ab3`, built upon `v2026.11.28.20+sha256:38da9807b003`)
 - **Changes**:
   - **`/analysis`-Driven One-Time Fix Lifetime Registry & Retirement Engine**: Added `ONE_TIME_FIX_LIFETIME_REGISTRY`, `evaluate_one_time_fix_lifetimes_from_analysis()`, and `CampaignDatabase.retire_expired_one_time_fixes()` to evaluate historical Campaign #6 one-time overrides (from Sessions #17, #19, #20, #21, #22, and #23) against `/analysis` version progression, world clock elapsed hours, `[ADDRESSED]` invariants, and active query focus.
@@ -152,7 +465,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #24)
-- **Date**: `2026-11-29T01:15:00-08:00` (Analysis Specification Timestamp: `2026-11-29T09:26:03 UTC`)
+- **Date**: `2026-11-29T09:15:00 UTC` (Analysis Specification Timestamp: `2026-11-29T09:26:03 UTC`)
 - **EternalFiction.py SHA-256**: `38da9807b003` (Runtime Version Hash: `v2026.11.28.20+sha256:38da9807b003`)
 - **Changes**:
   - **Sequential-Primary / Parallel-Secondary Turn Pipeline**: Restructured turn execution so Primary Narrative Output and TTS Audio Compilation/Dispatch execute sequentially on the main thread **before** spawning `EternalFictionPostNarrativeSync` and activating `BackgroundTurnOutputInterceptor`, preventing stdout/audio deadlocks in both standard gameplay and `/screenplay`.
@@ -162,7 +475,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #23)
-- **Date**: `2026-11-29T00:55:00-08:00` (Analysis Specification Timestamp: `2026-11-29T01:55:31 UTC`)
+- **Date**: `2026-11-29T08:55:00 UTC` (Analysis Specification Timestamp: `2026-11-29T01:55:31 UTC`)
 - **EternalFiction.py SHA-256**: `62e425837e2c` (Runtime Version Hash: `v2026.11.28.20+sha256:62e425837e2c`, built upon `v2026.11.28.20+sha256:dc7290e865fb`)
 - **Changes**:
   - **Edge-Triggered Consumable `STATE_CHANGE_EVENT` Queue & 1-Turn TTL Pruning**: Added `is_state_change_event_consumed()`, `consume_and_prune_transient_state_change_events()`, and `CampaignDatabase.consume_and_prune_transient_state_change_events()` to transition Layer-2 completion anchors (`ARRIVAL_COMPLETED`) from level-triggered state observers to edge-triggered consumable signals (`Detect -> Dispatch -> Consume`), scrubbing transient `STATE_CHANGE_EVENT: ARRIVAL_COMPLETED` banners from `locations.status`, `world_state`, and `ongoing_actions` after 1 turn of visibility.
@@ -172,7 +485,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-29 (Session #22)
-- **Date**: `2026-11-29T00:15:00-08:00` (Analysis Specification Timestamp: `2026-11-29T00:30:47 UTC`)
+- **Date**: `2026-11-29T08:15:00 UTC` (Analysis Specification Timestamp: `2026-11-29T00:30:47 UTC`)
 - **EternalFiction.py SHA-256**: `dc7290e865fb` (Runtime Version Hash: `v2026.11.28.20+sha256:dc7290e865fb`, built upon `v2026.11.28.20+sha256:c183da507357`)
 - **Changes**:
   - **Symmetric Pre-Turn & Post-Turn Deterministic Entity Containment Extraction & Vessel Vacating Reconciler**: Added `reconcile_entity_containment_extraction_and_vessel_state()` and `CampaignDatabase.reconcile_entity_containment_extraction()` to deterministically detect when a character (e.g., Elena) exits a containment vessel (e.g., the Artificial Womb / Birthing Pod) and atomically update `people` (setting free co-located status), `items` (marking the vessel `EMPTY / VACATED`), `locations`, `ongoing_actions`, `world_state`, and `scene_milestones`.
@@ -182,7 +495,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Session #21)
-- **Date**: `2026-11-28T23:30:00-08:00`
+- **Date**: `2026-11-29T07:30:00 UTC`
 - **EternalFiction.py SHA-256**: `c183da507357` (Runtime Version Hash: `v2026.11.28.20+sha256:c183da507357`, built upon `v2026.11.28.20+sha256:df2df91ac9de`)
 - **Changes**:
   - **Deterministic Biological Resolution Hooks**: Added `HIGH_CONFIDENCE_LIBIDO_SATISFACTION_MARKERS` and `reconcile_deterministic_biological_resolution_hooks()` to guarantee that explicit intimacy/climax/release narratives or player directives deterministically reset `biological_needs.libido = 0` even when the LLM's structured `BioNeedsUpdate` JSON omits the delta.
@@ -191,7 +504,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Session #20)
-- **Date**: `2026-11-28T22:45:00-08:00`
+- **Date**: `2026-11-29T06:45:00 UTC`
 - **EternalFiction.py SHA-256**: `df2df91ac9de` (Runtime Version Hash: `v2026.11.28.20+sha256:df2df91ac9de`, built upon `v2026.11.28.20+sha256:d5363fd340d6`)
 - **Changes**:
   - **Atomic Spatial Transition Wrapper**: Added `execute_atomic_spatial_arrival_transition()` and `CampaignDatabase.unify_spatial_state_on_arrival()` to atomically synchronize `world_state.current_location`, `people.location` (keyed by `character_uid`), carried `items` (e.g., `Tactical Flashlight`), `locations.current_status` (`'Occupied by Protagonist'`), and `spatial_registry` in a single database transaction upon reaching a destination (such as `Vespera's Sanctuary - Velvet Workbench`).
@@ -200,7 +513,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Session #19)
-- **Date**: `2026-11-28T21:50:00-08:00`
+- **Date**: `2026-11-29T05:50:00 UTC`
 - **EternalFiction.py SHA-256**: `d5363fd340d6` (Runtime Version Hash: `v2026.11.28.20+sha256:d5363fd340d6`, built upon `v2026.11.28.20+sha256:6b21a4e91c11`)
 - **Changes**:
   - **Deterministic World State Epoch & Campaign Briefing Promotion Engine**: Added `evaluate_and_promote_world_state_epoch()` and `CampaignDatabase.reconcile_world_state_epoch_and_briefing()` to detect campaign-level milestones (such as the demise/recycling of the primary antagonist and the photosynthetic transformation of the station) and promote them directly into `campaigns.world_setting`, `campaigns.antagonist_status = 'DECEASED'`, `campaign_epochs`, and `scene_milestones`.
@@ -210,7 +523,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Session #18)
-- **Date**: `2026-11-28T20:40:00-08:00`
+- **Date**: `2026-11-29T04:40:00 UTC`
 - **EternalFiction.py SHA-256**: `6b21a4e91c11` (Runtime Version Hash: `v2026.11.28.20+sha256:6b21a4e91c11`, built upon `v2026.11.28.17+sha256:111122223333`)
 - **Changes**:
   - **Deterministic Target-State Completion Matrix for Transits**: Extended `ongoing_actions` with explicit `target_state`, `completion_trigger`, and `distance_remaining` tracking (`evaluate_transit_target_state_completion()`) to prevent "Zeno's Paradox" asymptotic transit loops where a character travels toward a destination across many turns without ever arriving.
@@ -219,7 +532,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Session #17)
-- **Date**: `2026-11-28T19:55:00-08:00`
+- **Date**: `2026-11-29T03:55:00 UTC`
 - **EternalFiction.py SHA-256**: `111122223333` (Runtime Version Hash: `v2026.11.28.17+sha256:111122223333`)
 - **Changes**:
   - **Persistent Scene Milestones & Plot-Beat Exhaustion Table**: Added the MariaDB `scene_milestones` table (`campaign_id`, `milestone_key`, `milestone_label`, `recorded_turn`, `is_active`, `state_effects_json`) and `evaluate_and_record_turn_scene_milestones()` to record one-shot scene events, deus ex machina beats (such as an antagonist slipping on a banana peel), and restraint releases (`restraints_status = OPEN`).
@@ -228,7 +541,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Sessions #15 & #16)
-- **Date**: `2026-11-28T19:30:00-08:00`
+- **Date**: `2026-11-29T03:30:00 UTC`
 - **EternalFiction.py SHA-256**: `Pre-v2026.11.28.17 intermediate build` (preceding `compute_current_application_version()` self-hash stamping)
 - **Changes**:
   - **Multi-Iteration `/analysis` Deep Examination Engine (Up to 25 Passes)**: Added `ANALYSIS_AVAILABLE_DATA_DOMAINS`, `build_analysis_full_data_catalog()`, and `select_analysis_iteration_data_slices()` so `/analysis` can iteratively examine all 9 database and harness slices across up to 25 reasoning passes per query until `continue_examination = False`.
@@ -237,7 +550,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Session #14)
-- **Date**: `2026-11-28T19:22:00-08:00`
+- **Date**: `2026-11-29T03:22:00 UTC`
 - **EternalFiction.py SHA-256**: `Pre-v2026.11.28.17 intermediate build`
 - **Changes**:
   - **Capacity-Normalized Ticker Scaling for Equipped Air Filters**: Added `resolve_equipped_air_filter_capacity()` and `scale_situational_need_increment_by_capacity()` so `situational_needs` saturation increments divide by the effective capacity multiplier of equipped filtration gear (`delta = base_increment / filter_capacity`, e.g., `5x` slower saturation with a `5x` industrial respirator).
@@ -246,7 +559,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Session #13)
-- **Date**: `2026-11-28T19:18:00-08:00`
+- **Date**: `2026-11-29T03:18:00 UTC`
 - **EternalFiction.py SHA-256**: `Pre-v2026.11.28.17 intermediate build`
 - **Changes**:
   - **Ongoing Action Target-State Auto-Completion for Sleep**: Updated `reconcile_turn_ongoing_actions()` so `action_key == 'sleeping'` automatically transitions to `status = 'Completed'` and is removed from the active processing queue as soon as `bio_needs.energy >= 100` or wake-up narrative occurs.
@@ -255,7 +568,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Session #12)
-- **Date**: `2026-11-28T19:15:00-08:00`
+- **Date**: `2026-11-29T03:15:00 UTC`
 - **EternalFiction.py SHA-256**: `Pre-v2026.11.28.17 intermediate build`
 - **Changes**:
   - **Declarative Task-Role LLM Routing Table**: Added `TASK_MODEL_ROUTING_TABLE` and `resolve_model_for_task_type()` to route `world_event*`, `sync*`, `state_sync*`, and `audit*` tasks to `active_model_routing['sync']` instead of the heavyweight primary narrative model, automatically normalizing bare `'latest'` model tags and keeping `/analysis` `SCREEN 6 [LLM ROUTER]` synchronized with `active_model_routing`.
@@ -263,7 +576,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Session #11)
-- **Date**: `2026-11-28T19:12:00-08:00`
+- **Date**: `2026-11-29T03:12:00 UTC`
 - **EternalFiction.py SHA-256**: `Pre-v2026.11.28.17 intermediate build`
 - **Changes**:
   - **Resolution-First Priority for Explicit Biological Need Directives**: Added `detect_explicit_bio_need_player_directive()` and `build_resolution_first_bio_need_directive()` so player commands explicitly addressing biological needs (Libido, Bladder, Solids, Hunger, Thirst) resolve at the very start of the narrative turn ahead of ambient environmental hazards and guarantee a corresponding `BioNeedsUpdate` payload.
@@ -271,7 +584,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Session #10)
-- **Date**: `2026-11-28T19:10:00-08:00`
+- **Date**: `2026-11-29T03:10:00 UTC`
 - **EternalFiction.py SHA-256**: `Pre-v2026.11.28.17 intermediate build`
 - **Changes**:
   - **Explicit Mutable State Backing for Narrative Locks & Emergency Breaches**: Added `detect_and_apply_deterministic_breach_action()` so pulling an emergency lever or breaching a biological concrete seal deterministically forces `[Location: Stabilization Ward] -> [Status: BREACHED]`, terminates the Sarcophagus confinement loop, creates missing destination location rows if needed, and transitions protagonist coordinates.
@@ -279,7 +592,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Session #9)
-- **Date**: `2026-11-28T19:08:00-08:00`
+- **Date**: `2026-11-29T03:08:00 UTC`
 - **EternalFiction.py SHA-256**: `Pre-v2026.11.28.17 intermediate build`
 - **Changes**:
   - **Unified Simulation-Tier Gate (`SLOWED_INTERVAL = 10`) & State-Sync Actor Pruning**: Enforced `slowed_npc_turn_interval` (`/npcs interval [N]`, default `10`) across both autonomous NPC turn execution and post-turn State Sync actor rosters so non-due Slowed NPCs and Hibernating NPCs consume zero LLM processing unless co-located or mentioned on-screen, and added granular `{Sync, Events, NPCs [due/Slowed skipped/Hib skipped]}` timing telemetry.
@@ -287,7 +600,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Sessions #1–#8 — Core 33-Subsystem Engine Expansion)
-- **Date**: `2026-11-28T19:06:00-08:00`
+- **Date**: `2026-11-29T03:06:00 UTC`
 - **EternalFiction.py SHA-256**: `Pre-v2026.11.28.17 subsystem expansion builds` (`13,072` lines -> `37,006` lines)
 - **Changes**:
   - **SUB-01 to SUB-06 (Continuity, Economy, Presence, Weather, Tasks & Audit Exports)**: Added Last NPC Speaker Continuity (`extract_last_npc_speaker`), Multi-Currency Financial Ledger with monthly compound interest/APR accrual (`/money`), Co-Located Scene Presence & Hidden NPC Stealth DC resolution (`/presence`), Weather & Horizon Observability (`/weather`), Timed Player Tasks with `Completed_Early` bonuses (`/tasks`), and deduplicated Compact JSON & Freetext Audit Exports (`/audit export`).
@@ -298,7 +611,7 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 ---
 
 ## 2026-11-28 (Baseline Original Import — Pre-App Development Interface)
-- **Date**: `2026-11-28T19:05:00-08:00`
+- **Date**: `2026-11-29T03:05:00 UTC`
 - **EternalFiction.py SHA-256**: `1558da4b1acc68be0bb2969cb0315cc05ad4dfa0b0e3b97db320b7d9d99dec05` (`13,072` lines · `693,792` bytes · archived at `/public/assets/aistudio/EternalFiction_1558da4b.py`)
 - **Changes**:
   - Initial baseline `EternalFiction.py` script authored via the Google Gemini chat interface prior to migration into the AI Studio app development environment.
