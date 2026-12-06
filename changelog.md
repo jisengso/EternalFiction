@@ -6,7 +6,17 @@ This changelog documents the architectural upgrades, subsystem additions, and `/
 
 ---
 
-## 2026-12-06 (Session #66 — Current Release)
+## 2026-12-06 (Session #67 — Current Release)
+- **Date**: `2026-12-06T19:45:00 UTC`
+- **EternalFiction.py SHA-256**: `367e61cf9885` (`v2026.12.06.45+sha256:93f0479e5355` modular package across `43` subsystem files · `81,078` modular lines / `79,873` combined lines via `combine_standalone.sh` · built upon `v2026.12.06.44+sha256:273574a862a8`)
+- **Changes**:
+  - **fix(database): replace leaking per-thread sockets with bounded reentrant `BoundedMariaDBConnectionPool` (`connection_and_schema.py`, `campaign_database.py`, `config.py`, `runtime_deps.py`)**: Replaced unbounded `threading.local()` + `_all_thread_conns` socket retention across ephemeral per-turn worker threads with a condition-synchronized cross-thread pool (`default pool_size = 4`, configurable `1..16` via `mariadb.pool_size` / `MARIADB_POOL_SIZE`), eliminating MariaDB `OperationalError: (1040, 'Too many connections')` (`APP_VERSION = "2026.12.06.45"`).
+  - **fix(database,cli): enforce MVCC rollback on lease return, idle spare trimming, `1040` fallback reuse, and exit teardown (`connection_and_schema.py`, `shell_modes_and_runner.py`)**: Preserved deadlock-free same-thread nested `_get_connection()` reentrancy (`depth` refcount) and idempotent `conn.close()`, ran `raw_conn.rollback()` before returning sockets to `_idle_conns`, pruned idle spares above `1` warm connection, recovered from external `1040` pressure via existing pool sockets, and closed all sockets on exit (`try/finally` + `weakref` `atexit`).
+  - **test(database,sim): add 24-thread burst cap, `pool_size=1` reentrancy, `1040` recovery, and socket leak assertions (`scripts/playtest_10_turns.py`, `simulationEngine.ts`, `simulationEngine.test.ts`)**: Verified peak live sockets `<= 4` across 24 concurrent worker threads, high socket reuse (`>= 50` checkouts), `0` leaked sockets on teardown, and deterministic single-hash monolith verification.
+
+---
+
+## 2026-12-06 (Session #66)
 - **Date**: `2026-12-06T05:08:00 UTC`
 - **EternalFiction.py SHA-256**: `6d5cd254afda` (`v2026.12.06.44+sha256:273574a862a8` modular package across `43` subsystem files · `80,804` modular lines / `79,602` combined lines via `combine_standalone.sh` · built upon `v2026.12.05.43+sha256:ad8970239ab5`)
 - **Changes**:

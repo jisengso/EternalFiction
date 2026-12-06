@@ -28,9 +28,11 @@ import termios
 import readline
 import math
 import argparse
+import atexit
 import datetime
 import traceback
 import threading
+import weakref
 import concurrent.futures
 import contextlib
 import urllib.request
@@ -243,6 +245,7 @@ DEFAULT_JSON_CONFIG: Dict[str, Any] = {
         "user": "root",
         "password": "",
         "database": "charles_campaign",
+        "pool_size": 4,
     },
     "ollama": {
         "enabled": False,                          # Set true (or set "provider": "ollama") to use LAN Ollama
@@ -771,9 +774,10 @@ DB_CONFIG = {
     "password": os.environ.get("MARIADB_PASSWORD") if "MARIADB_PASSWORD" in os.environ else _MDB_CFG.get("password", ""),
     "database": os.environ.get("MARIADB_DB") or _MDB_CFG.get("database", "charles_campaign"),
     "charset": "utf8mb4",
+    "pool_size": int(os.environ.get("MARIADB_POOL_SIZE") or _MDB_CFG.get("pool_size", 4)),
 }
 
-APP_VERSION = "2026.12.06.44"
+APP_VERSION = "2026.12.06.45"
 _CACHED_APP_VERSION_FINGERPRINT: Optional[str] = None
 
 
@@ -42445,19 +42449,42 @@ parse_ollama_image_response_bytes = VoiceAndImageHelperSystem.parse_ollama_image
 # [24] DATABASE SYSTEM — eternal_fiction/database/connection_and_schema.py (DBConnectionAndSchemaMixin)
 # =====================================================================
 
+DEFAULT_MARIADB_POOL_SIZE = 4
+MIN_MARIADB_POOL_SIZE = 1
+MAX_MARIADB_POOL_SIZE = 16
+DEFAULT_IDLE_TRIM_SECONDS = 60.0
+DEFAULT_POOL_CHECKOUT_TIMEOUT_SECONDS = 60.0
+_NON_PYMYSQL_POOL_CONFIG_KEYS = frozenset(
+    {"pool_size", "max_connections", "pool_timeout_seconds", "idle_trim_seconds"}
+)
+
+
+def _is_too_many_connections_error(exc: BaseException) -> bool:
+    if getattr(exc, "args", None) and len(exc.args) >= 1 and exc.args[0] == 1040:
+        return True
+    msg = str(exc).lower()
+    return "1040" in msg and "too many connections" in msg
+
+
 class _PooledDBConnectionLease:
     """
-    Lightweight thread-local connection lease wrapper around a reusable `pymysql` connection.
-    Eliminates >99% of per-method TCP connection handshakes across `CampaignDatabase` while
-    allowing nested `CampaignDatabase` method calls on the same thread to share one open
-    connection without premature `.close()` teardown. Supports `with self._get_connection() as conn:`.
+    Idempotent, same-thread-reentrant connection lease checked out from `BoundedMariaDBConnectionPool`.
+    Supports both `try: ... finally: conn.close()` and `with self._get_connection() as conn:`.
+    When the outermost lease on the current thread closes (`depth == 0`), the underlying `pymysql`
+    connection is rolled back cleanly (ending any implicit MVCC read snapshot or uncommitted write)
+    and returned immediately to the shared bounded pool so subsequent turns and worker threads reuse
+    the same 1..N open connections instead of opening new sockets per thread.
     """
-    __slots__ = ("_raw_conn", "_owner_tls", "_slot_attr")
+    __slots__ = ("_pool", "_entry", "_closed")
 
-    def __init__(self, raw_conn: Any, owner_tls: threading.local, slot_attr: str):
-        self._raw_conn = raw_conn
-        self._owner_tls = owner_tls
-        self._slot_attr = slot_attr
+    def __init__(self, pool: "BoundedMariaDBConnectionPool", entry: Dict[str, Any]):
+        self._pool = pool
+        self._entry = entry
+        self._closed = False
+
+    @property
+    def _raw_conn(self) -> Any:
+        return self._entry["raw_conn"]
 
     def __enter__(self):
         return self
@@ -42467,47 +42494,318 @@ class _PooledDBConnectionLease:
         return False
 
     def cursor(self, *args, **kwargs):
-        return self._raw_conn.cursor(*args, **kwargs)
+        return self._entry["raw_conn"].cursor(*args, **kwargs)
 
     def commit(self):
-        return self._raw_conn.commit()
+        return self._entry["raw_conn"].commit()
 
     def rollback(self):
-        return self._raw_conn.rollback()
+        return self._entry["raw_conn"].rollback()
 
     def ping(self, *args, **kwargs):
-        if hasattr(self._raw_conn, "ping"):
+        raw = self._entry["raw_conn"]
+        if hasattr(raw, "ping"):
             # PyMySQL >= 1.1.2 / 1.2.0 deprecates the `reconnect` argument on Connection.ping().
-            return self._raw_conn.ping()
+            return raw.ping()
         return None
 
     def close(self):
-        depth_attr = f"{self._slot_attr}_depth"
-        cur_depth = getattr(self._owner_tls, depth_attr, 0)
-        if cur_depth > 0:
-            setattr(self._owner_tls, depth_attr, cur_depth - 1)
+        if self._closed:
+            return
+        self._closed = True
+        self._pool.release_entry(self._entry, force_discard=False)
 
     def force_close_underlying(self):
-        setattr(self._owner_tls, self._slot_attr, None)
-        setattr(self._owner_tls, f"{self._slot_attr}_depth", 0)
+        if not self._closed:
+            self._closed = True
+        self._pool.release_entry(self._entry, force_discard=True)
+
+    def __getattr__(self, item: str):
+        return getattr(self._entry["raw_conn"], item)
+
+
+class BoundedMariaDBConnectionPool:
+    """
+    Cross-thread bounded, same-thread reentrant `pymysql` connection pool.
+    - Keeps a single warm connection during sequential play and caps concurrent sockets at
+      `max_connections` (default `4`, configurable `1..16`) across main, background post-narrative,
+      autonomous NPC, world-event, and split-stage LLM delta threads.
+    - Reuses returned connections across ephemeral `ThreadPoolExecutor` / `threading.Thread` workers
+      instead of pinning leaked sockets per thread, eliminating `OperationalError: (1040, 'Too many connections')`.
+    - Lazily trims idle spare connections above `1` warm socket after `idle_trim_seconds`.
+    """
+
+    def __init__(
+        self,
+        open_raw_fn: Callable[[], Any],
+        max_connections: int = DEFAULT_MARIADB_POOL_SIZE,
+        idle_trim_seconds: float = DEFAULT_IDLE_TRIM_SECONDS,
+        checkout_timeout_seconds: float = DEFAULT_POOL_CHECKOUT_TIMEOUT_SECONDS,
+    ):
+        self._open_raw_fn = open_raw_fn
+        self._max_connections = max(MIN_MARIADB_POOL_SIZE, min(MAX_MARIADB_POOL_SIZE, _safe_int(max_connections, DEFAULT_MARIADB_POOL_SIZE)))
+        self._idle_trim_seconds = max(5.0, float(idle_trim_seconds))
+        self._checkout_timeout_seconds = max(5.0, float(checkout_timeout_seconds))
+        self._cond = threading.Condition()
+        self._tls = threading.local()
+        self._idle_conns: Deque[Tuple[Any, float]] = deque()
+        self._in_use_map: Dict[int, Any] = {}
+        self._creating_count: int = 0
+        self._closed_pool: bool = False
+        # Telemetry counters
+        self._total_checkouts: int = 0
+        self._reused_checkouts: int = 0
+        self._reentrant_checkouts: int = 0
+        self._raw_opens_total: int = 0
+        self._peak_open_connections: int = 0
+        self._too_many_conn_recoveries: int = 0
+
+    @staticmethod
+    def _safe_close_raw(raw_conn: Any) -> None:
+        if raw_conn is None:
+            return
         try:
-            self._raw_conn.close()
+            raw_conn.close()
         except Exception:
             pass
 
-    def __getattr__(self, item: str):
-        return getattr(self._raw_conn, item)
+    @staticmethod
+    def _is_raw_healthy_on_checkout(raw_conn: Any) -> bool:
+        if raw_conn is None:
+            return False
+        try:
+            if hasattr(raw_conn, "open") and not raw_conn.open:
+                return False
+            if hasattr(raw_conn, "ping"):
+                raw_conn.ping()
+                if hasattr(raw_conn, "open") and not raw_conn.open:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def _prune_stale_idle_locked(self, now_mono: float) -> List[Any]:
+        """Removes excess idle connections older than `_idle_trim_seconds` while keeping 1 warm socket."""
+        to_close: List[Any] = []
+        while len(self._idle_conns) > 1:
+            oldest_conn, oldest_ts = self._idle_conns[0]
+            if (now_mono - oldest_ts) >= self._idle_trim_seconds:
+                self._idle_conns.popleft()
+                to_close.append(oldest_conn)
+            else:
+                break
+        return to_close
+
+    def acquire(self) -> _PooledDBConnectionLease:
+        # 1. Same-thread reentrant fast path: never consumes a second pool slot or self-deadlocks
+        active = getattr(self._tls, "active_entry", None)
+        if active is not None and active.get("depth", 0) > 0 and not active.get("discarded", False):
+            active["depth"] += 1
+            with self._cond:
+                self._total_checkouts += 1
+                self._reentrant_checkouts += 1
+            return _PooledDBConnectionLease(self, active)
+
+        deadline = time.monotonic() + self._checkout_timeout_seconds
+        while True:
+            stale_to_close: List[Any] = []
+            raw_conn: Any = None
+            from_idle = False
+
+            with self._cond:
+                if self._closed_pool:
+                    self._closed_pool = False
+                stale_to_close = self._prune_stale_idle_locked(time.monotonic())
+                while not self._idle_conns and (len(self._in_use_map) + self._creating_count) >= self._max_connections:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise pymysql.OperationalError(
+                            1040,
+                            f"Timed out waiting {self._checkout_timeout_seconds:.1f}s for a pooled MariaDB connection "
+                            f"(max_connections={self._max_connections}, in_use={len(self._in_use_map)}).",
+                        )
+                    self._cond.wait(timeout=min(remaining, 1.0))
+
+                if self._idle_conns:
+                    # LIFO checkout keeps the warmest connection hot and lets older spares age out cleanly
+                    raw_conn, _ = self._idle_conns.pop()
+                    self._in_use_map[id(raw_conn)] = raw_conn
+                    from_idle = True
+                else:
+                    self._creating_count += 1
+                    from_idle = False
+
+            for old_c in stale_to_close:
+                self._safe_close_raw(old_c)
+
+            if from_idle:
+                if self._is_raw_healthy_on_checkout(raw_conn):
+                    entry = {"raw_conn": raw_conn, "depth": 1, "discarded": False}
+                    self._tls.active_entry = entry
+                    with self._cond:
+                        self._total_checkouts += 1
+                        self._reused_checkouts += 1
+                    return _PooledDBConnectionLease(self, entry)
+                # Stale socket: close and retry loop
+                self._safe_close_raw(raw_conn)
+                with self._cond:
+                    self._in_use_map.pop(id(raw_conn), None)
+                    self._cond.notify()
+                continue
+
+            # Reserved a creation slot (`_creating_count` incremented)
+            opened_conn: Any = None
+            retry_wait_existing = False
+            try:
+                backoffs = (0.12, 0.30, 0.65)
+                for attempt_idx in range(len(backoffs) + 1):
+                    try:
+                        opened_conn = self._open_raw_fn()
+                        break
+                    except Exception as open_exc:
+                        if not _is_too_many_connections_error(open_exc):
+                            raise
+                        with self._cond:
+                            has_existing_pool_conns = (len(self._idle_conns) + len(self._in_use_map)) > 0
+                        if has_existing_pool_conns and time.monotonic() < deadline:
+                            # External clients saturated MariaDB max_connections, but our pool already owns
+                            # >= 1 live connection: release creation slot and wait for our own socket to free up!
+                            retry_wait_existing = True
+                            break
+                        if attempt_idx >= len(backoffs) or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(backoffs[attempt_idx])
+            except Exception:
+                with self._cond:
+                    self._creating_count = max(0, self._creating_count - 1)
+                    self._cond.notify()
+                raise
+
+            if retry_wait_existing:
+                with self._cond:
+                    self._creating_count = max(0, self._creating_count - 1)
+                    self._too_many_conn_recoveries += 1
+                    rem = max(0.05, min(0.5, deadline - time.monotonic()))
+                    if not self._idle_conns:
+                        self._cond.wait(timeout=rem)
+                continue
+
+            entry = {"raw_conn": opened_conn, "depth": 1, "discarded": False}
+            self._tls.active_entry = entry
+            with self._cond:
+                self._creating_count = max(0, self._creating_count - 1)
+                self._in_use_map[id(opened_conn)] = opened_conn
+                self._raw_opens_total += 1
+                self._total_checkouts += 1
+                cur_open = len(self._idle_conns) + len(self._in_use_map)
+                if cur_open > self._peak_open_connections:
+                    self._peak_open_connections = cur_open
+            return _PooledDBConnectionLease(self, entry)
+
+    def release_entry(self, entry: Dict[str, Any], force_discard: bool = False) -> None:
+        cur_depth = entry.get("depth", 0)
+        if not force_discard and cur_depth > 1:
+            entry["depth"] = cur_depth - 1
+            return
+
+        entry["depth"] = 0
+        if force_discard:
+            entry["discarded"] = True
+        if getattr(self._tls, "active_entry", None) is entry:
+            self._tls.active_entry = None
+
+        raw_conn = entry.get("raw_conn")
+        if raw_conn is None:
+            return
+
+        usable = not force_discard and not entry.get("discarded", False)
+        if usable:
+            try:
+                if hasattr(raw_conn, "open") and not raw_conn.open:
+                    usable = False
+                else:
+                    # Cleanly close any uncommitted implicit SELECT snapshot or aborted write transaction
+                    raw_conn.rollback()
+            except Exception:
+                usable = False
+
+        now_mono = time.monotonic()
+        extra_to_close: List[Any] = []
+        with self._cond:
+            was_tracked = self._in_use_map.pop(id(raw_conn), None) is not None
+            if not was_tracked:
+                # Already released/closed (e.g., via close_all)
+                return
+            if usable and not self._closed_pool and (len(self._idle_conns) + len(self._in_use_map) + self._creating_count) < self._max_connections:
+                self._idle_conns.append((raw_conn, now_mono))
+                raw_conn = None  # Kept in idle pool
+            extra_to_close = self._prune_stale_idle_locked(now_mono)
+            self._cond.notify()
+
+        if raw_conn is not None:
+            self._safe_close_raw(raw_conn)
+        for old_c in extra_to_close:
+            self._safe_close_raw(old_c)
+
+    def close_all(self) -> None:
+        with self._cond:
+            self._closed_pool = True
+            idle_items = [c for c, _ in self._idle_conns]
+            in_use_items = list(self._in_use_map.values())
+            self._idle_conns.clear()
+            self._in_use_map.clear()
+            self._cond.notify_all()
+        self._tls.active_entry = None
+        for c in idle_items + in_use_items:
+            self._safe_close_raw(c)
+
+    def get_stats(self) -> Dict[str, int]:
+        with self._cond:
+            idle_n = len(self._idle_conns)
+            in_use_n = len(self._in_use_map)
+            return {
+                "pool_max_size": self._max_connections,
+                "open_connections": idle_n + in_use_n,
+                "idle_connections": idle_n,
+                "in_use_connections": in_use_n,
+                "creating_connections": self._creating_count,
+                "peak_open_connections": self._peak_open_connections,
+                "raw_opens_total": self._raw_opens_total,
+                "total_checkouts": self._total_checkouts,
+                "reused_checkouts": self._reused_checkouts,
+                "reentrant_checkouts": self._reentrant_checkouts,
+                "too_many_conn_recoveries": self._too_many_conn_recoveries,
+            }
+
+
+def _atexit_close_pool_weakref(pool_ref: "weakref.ReferenceType[BoundedMariaDBConnectionPool]") -> None:
+    pool = pool_ref()
+    if pool is not None:
+        try:
+            pool.close_all()
+        except Exception:
+            pass
 
 
 class DBConnectionAndSchemaMixin:
     """Database subsystem mixin `DBConnectionAndSchemaMixin` for `CampaignDatabase`."""
 
     def __init__(self, config: dict, config_path: Optional[str] = None):
-        self.config = config
+        self.config = dict(config or {})
         self.config_path = os.path.expanduser(config_path or CONFIG_FILE_PATH)
-        self._conn_tls = threading.local()
-        self._all_thread_conns_lock = threading.Lock()
-        self._all_thread_conns: List[Any] = []
+        configured_pool_size = _safe_int(
+            self.config.get("pool_size")
+            or self.config.get("max_connections")
+            or os.environ.get("MARIADB_POOL_SIZE"),
+            DEFAULT_MARIADB_POOL_SIZE,
+        )
+        self._pool = BoundedMariaDBConnectionPool(
+            open_raw_fn=lambda: self._open_raw_connection(use_db=True),
+            max_connections=configured_pool_size,
+            idle_trim_seconds=float(self.config.get("idle_trim_seconds", DEFAULT_IDLE_TRIM_SECONDS)),
+            checkout_timeout_seconds=float(self.config.get("pool_timeout_seconds", DEFAULT_POOL_CHECKOUT_TIMEOUT_SECONDS)),
+        )
+        atexit.register(_atexit_close_pool_weakref, weakref.ref(self._pool))
         self._state_mutation_seq: int = 0
         self._cached_export_full_state: Optional[Tuple[int, int, float, Dict[str, Any]]] = None
         self._pos_debug_insert_counter: int = 0
@@ -42518,60 +42816,29 @@ class DBConnectionAndSchemaMixin:
         self._cached_export_full_state = None
 
     def _open_raw_connection(self, use_db: bool = True):
-        cfg = self.config.copy()
+        cfg = {k: v for k, v in self.config.items() if k not in _NON_PYMYSQL_POOL_CONFIG_KEYS}
+        cfg.setdefault("connect_timeout", 15)
         if not use_db:
             cfg.pop("database", None)
         return pymysql.connect(**cfg, cursorclass=DictCursor)
 
     def _get_connection(self, use_db: bool = True):
         if not use_db:
-            return self._open_raw_connection(use_db=False)
-        slot_attr = "db_conn"
-        depth_attr = "db_conn_depth"
-        raw_conn = getattr(self._conn_tls, slot_attr, None)
-        cur_depth = getattr(self._conn_tls, depth_attr, 0)
-        if raw_conn is not None and cur_depth == 0:
-            stale_conn = None
-            try:
-                if hasattr(raw_conn, "open") and not raw_conn.open:
-                    stale_conn = raw_conn
-                    raw_conn = None
-                elif hasattr(raw_conn, "ping"):
-                    raw_conn.ping()
-                    if hasattr(raw_conn, "open") and not raw_conn.open:
-                        stale_conn = raw_conn
-                        raw_conn = None
-            except Exception:
-                stale_conn = raw_conn
-                raw_conn = None
-            if stale_conn is not None:
+            backoffs = (0.12, 0.30, 0.65)
+            for attempt_idx in range(len(backoffs) + 1):
                 try:
-                    stale_conn.close()
-                except Exception:
-                    pass
-                with self._all_thread_conns_lock:
-                    self._all_thread_conns = [c for c in self._all_thread_conns if c is not stale_conn]
-                setattr(self._conn_tls, slot_attr, None)
-        if raw_conn is None:
-            raw_conn = self._open_raw_connection(use_db=True)
-            setattr(self._conn_tls, slot_attr, raw_conn)
-            setattr(self._conn_tls, depth_attr, 0)
-            with self._all_thread_conns_lock:
-                self._all_thread_conns.append(raw_conn)
-        setattr(self._conn_tls, depth_attr, getattr(self._conn_tls, depth_attr, 0) + 1)
-        return _PooledDBConnectionLease(raw_conn, self._conn_tls, slot_attr)
+                    return self._open_raw_connection(use_db=False)
+                except Exception as exc:
+                    if not _is_too_many_connections_error(exc) or attempt_idx >= len(backoffs):
+                        raise
+                    time.sleep(backoffs[attempt_idx])
+        return self._pool.acquire()
+
+    def get_connection_pool_stats(self) -> Dict[str, int]:
+        return self._pool.get_stats()
 
     def close_all_connections(self):
-        with self._all_thread_conns_lock:
-            conns = list(self._all_thread_conns)
-            self._all_thread_conns.clear()
-        setattr(self._conn_tls, "db_conn", None)
-        setattr(self._conn_tls, "db_conn_depth", 0)
-        for c in conns:
-            try:
-                c.close()
-            except Exception:
-                pass
+        self._pool.close_all()
 
     @staticmethod
     def _migrate_campaign_scoped_unique_keys(cur: Any) -> None:
@@ -79581,16 +79848,20 @@ class SimulationApplicationRunner:
             "password": os.environ.get("MARIADB_PASSWORD") if "MARIADB_PASSWORD" in os.environ else mdb_cfg.get("password", DB_CONFIG["password"]),
             "database": os.environ.get("MARIADB_DB") or mdb_cfg.get("database", DB_CONFIG["database"]),
             "charset": "utf8mb4",
+            "pool_size": int(os.environ.get("MARIADB_POOL_SIZE") or mdb_cfg.get("pool_size", DB_CONFIG.get("pool_size", 4))),
         }
 
         db = CampaignDatabase(runtime_db_config, config_path=cfg_path)
-        engine = CampaignGeminiEngine(api_key=args.api_key, db=db, config_path=cfg_path)
-        shell = InteractiveCampaignShell(db=db, engine=engine)
+        try:
+            engine = CampaignGeminiEngine(api_key=args.api_key, db=db, config_path=cfg_path)
+            shell = InteractiveCampaignShell(db=db, engine=engine)
 
-        if args.newgame:
-            shell.run_new_game_wizard()
+            if args.newgame:
+                shell.run_new_game_wizard()
 
-        shell.run_loop()
+            shell.run_loop()
+        finally:
+            db.close_all_connections()
 
 main = SimulationApplicationRunner.main
 

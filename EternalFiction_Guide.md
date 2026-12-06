@@ -4,7 +4,7 @@
 
 ## 1. Quick Steps to Setup and Run
 
-`EternalFiction` is a modular, class-based, MariaDB-backed, multi-campaign narrative RPG and biomedical/world simulation engine organized into 12 Systems and 40 Subsystem modules (`eternal_fiction/`), featuring a Subconscious inner-voice narrator, 3-tier autonomous off-screen NPC simulation across Gemini and LAN Ollama host/model pools, procedural audio/TTS voice synthesis, and live scene visualization. Extract `EternalFiction_Package.zip` to run the split `eternal_fiction/` package directly (`python3 -m eternal_fiction` or `python3 run_eternal_fiction.py`), or run the included `./combine_standalone.sh` shell script whenever you want to assemble a single-file standalone `EternalFiction.py`.
+`EternalFiction` is a modular, class-based, MariaDB-backed, multi-campaign narrative RPG and biomedical/world simulation engine organized into 12 Systems and 43 Subsystem modules (`eternal_fiction/`), featuring a Subconscious inner-voice narrator, 3-tier autonomous off-screen NPC simulation across Gemini and LAN Ollama host/model pools, a bounded cross-thread reentrant MariaDB connection pool (`BoundedMariaDBConnectionPool`), procedural audio/TTS voice synthesis, and live scene visualization. Extract `EternalFiction_Package.zip` to run the split `eternal_fiction/` package directly (`python3 -m eternal_fiction` or `python3 run_eternal_fiction.py`), or run the included `./combine_standalone.sh` shell script whenever you want to assemble a single-file standalone `EternalFiction.py`.
 
 ### Step 1: Install System & Python Dependencies
 
@@ -57,6 +57,9 @@ Example `~/.EternalFiction.json` (automatically generated and synced via `/setti
   "db_user": "eternal",
   "db_password": "eternal_pass",
   "db_name": "eternal_campaign",
+  "mariadb": {
+    "pool_size": 4
+  },
   "primary_model": "gemini-2.5-pro",
   "antagonist_model": "gemini-2.5-pro",
   "minor_antagonist_model": "gemini-3.8-flash",
@@ -654,3 +657,11 @@ Below is the complete architectural reference for all 23 simulation subsystems a
 - **Local-Object Interaction Lock & Physics-Bounded Transition Feasibility (`resolve_local_object_interaction_lock`, `evaluate_transition_feasibility`)**:
   - Interacting with a ubiquitous local fixture (`computer`, `laptop`, `phone`, `bed`, `fridge`, `tv`, `shower`) without explicit cross-site travel locks resolution to the character's current building/site—preventing a condo computer interaction from teleporting the character 3 miles away to a workplace office computer.
   - Enforces speed-and-time feasibility (`distance / elapsed_hours <= max_mode_speed`) so characters bound by ordinary physics cannot instantaneously jump miles across town without elapsed transit time or an explicit non-physical `teleport_or_portal` capability, while remaining 100% compatible with `run_synapse_anchor_protocol` and off-hours `npc_life_routines` destinations.
+
+### 3.39 Bounded Cross-Thread Reentrant MariaDB Connection Pool (`SUB-38` — `BoundedMariaDBConnectionPool`)
+- **Shared Cross-Thread Socket Reuse Preventing `OperationalError: (1040, 'Too many connections')`**:
+  - Every `CampaignDatabase` instance routes all `235` `_get_connection()` call sites through a bounded, condition-synchronized `BoundedMariaDBConnectionPool` (`default pool_size = 4`, configurable `1..16` via `mariadb.pool_size` in `~/.EternalFiction.json` or `MARIADB_POOL_SIZE`).
+  - Sequential CLI commands reuse `1` warm MariaDB socket, while concurrent per-turn worker threads (`post_narrative_thread`, `ThreadPoolExecutor` autonomous NPC turns, and parallel split-stage LLM delta extraction telemetry) share at most `pool_size` sockets instead of opening and retaining per-thread connections.
+- **Same-Thread Reentrancy, MVCC Snapshot Hygiene & Clean Teardown**:
+  - Nested `self._get_connection()` calls on the same thread increment `entry["depth"]` in place (`pool_size = 1` never self-deadlocks), `conn.close()` is idempotent, `raw_conn.rollback()` resets InnoDB `REPEATABLE READ` snapshots before returning idle sockets, excess idle spares trim back toward `1` warm socket, transient external `(1040, 'Too many connections')` pressure falls back to waiting on an already-owned pool socket, and `db.close_all_connections()` closes every open socket on exit (`try/finally` + `weakref` `atexit`).
+
