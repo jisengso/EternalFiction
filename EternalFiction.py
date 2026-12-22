@@ -33,6 +33,12 @@ import datetime
 import traceback
 import threading
 import weakref
+import ctypes
+import multiprocessing
+try:
+    import resource
+except ImportError:
+    resource = None  # type: ignore
 import concurrent.futures
 import contextlib
 import urllib.request
@@ -64,10 +70,17 @@ from typing import (
 os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
 
 _HEADLESS_TEST_MODE = os.environ.get("ETERNAL_FICTION_HEADLESS_TEST", "").strip() in ("1", "true", "yes")
+IS_MULTIPROCESS_CPU_WORKER: bool = (
+    os.environ.get("ETERNAL_FICTION_CPU_WORKER", "").strip() in ("1", "true", "yes")
+    or (multiprocessing.parent_process() is not None)
+)
 
 class _HeadlessStub:
     def __init__(self, **kwargs: Any) -> None:
         self.__dict__.update(kwargs)
+
+    def __bool__(self) -> bool:
+        return False
 
     def __getattr__(self, _name: str) -> Any:
         return _HeadlessStub()
@@ -76,26 +89,33 @@ class _HeadlessStub:
         return _HeadlessStub()
 
 
+HeadlessStub = _HeadlessStub
+
+
 try:
     import numpy as np
 except ImportError:
-    if not _HEADLESS_TEST_MODE:
+    if not (_HEADLESS_TEST_MODE or IS_MULTIPROCESS_CPU_WORKER):
         raise
     np = _HeadlessStub(ndarray=object, int16="int16", float32="float32")  # type: ignore
 
-try:
-    import pymysql
-    from pymysql.cursors import DictCursor
-except ImportError:
-    if not _HEADLESS_TEST_MODE:
-        raise
+if IS_MULTIPROCESS_CPU_WORKER:
     DictCursor = object  # type: ignore
     pymysql = _HeadlessStub(Error=Exception)  # type: ignore
+else:
+    try:
+        import pymysql
+        from pymysql.cursors import DictCursor
+    except ImportError:
+        if not _HEADLESS_TEST_MODE:
+            raise
+        DictCursor = object  # type: ignore
+        pymysql = _HeadlessStub(Error=Exception)  # type: ignore
 
 try:
     from pydantic import BaseModel, Field
 except ImportError:
-    if not _HEADLESS_TEST_MODE:
+    if not (_HEADLESS_TEST_MODE or IS_MULTIPROCESS_CPU_WORKER):
         raise
 
     class _FieldDefaultFactory:
@@ -208,26 +228,74 @@ except ImportError:
         def model_dump_json(self, exclude_none: bool = False, **kwargs: Any) -> str:
             return json.dumps(self.model_dump(exclude_none=exclude_none, **kwargs), ensure_ascii=False)
 
-try:
-    import pygame
-except ImportError:
-    if not _HEADLESS_TEST_MODE:
-        raise
+if IS_MULTIPROCESS_CPU_WORKER:
     pygame = _HeadlessStub()  # type: ignore
+else:
+    try:
+        import pygame
+    except ImportError:
+        if not _HEADLESS_TEST_MODE:
+            raise
+        pygame = _HeadlessStub()  # type: ignore
 
-try:
-    from google import genai
-    from google.genai import types
-except ImportError:
-    if not _HEADLESS_TEST_MODE:
-        raise
+if IS_MULTIPROCESS_CPU_WORKER:
     genai = _HeadlessStub()  # type: ignore
     types = _HeadlessStub()  # type: ignore
+else:
+    try:
+        from google import genai
+        from google.genai import types
+    except ImportError:
+        if not _HEADLESS_TEST_MODE:
+            raise
+        genai = _HeadlessStub()  # type: ignore
+        types = _HeadlessStub()  # type: ignore
 
 
 class RuntimeDependencySystem:
-    """Encapsulates runtime environment introspection and third-party library availability."""
-    pass
+    """Encapsulates runtime environment introspection, PyOS_InputHook idle safety, and library availability."""
+
+    @staticmethod
+    def clear_rogue_pyos_input_hook() -> bool:
+        """
+        Clears any non-NULL CPython `PyOS_InputHook` callback and readline polling hooks registered by
+        third-party C/GUI/SDL extensions so GNU `readline` / `input()` blocks in the OS kernel at 0.0% CPU
+        instead of busy-spinning a CPU core while waiting for user input.
+        Returns True if a non-NULL hook was cleared.
+        """
+        cleared = False
+        try:
+            hook_ptr = ctypes.c_void_p.in_dll(ctypes.pythonapi, "PyOS_InputHook")
+            if hook_ptr.value:
+                hook_ptr.value = None
+                cleared = True
+        except Exception:
+            pass
+        try:
+            if hasattr(readline, "set_pre_input_hook"):
+                readline.set_pre_input_hook(None)
+            if hasattr(readline, "set_startup_hook"):
+                readline.set_startup_hook(None)
+        except Exception:
+            pass
+        return cleared
+
+    @staticmethod
+    def sample_process_tree_cpu_seconds() -> float:
+        """Returns combined user + system CPU seconds across the current process and any waited/child resource stats."""
+        total = float(time.process_time())
+        if resource is not None:
+            try:
+                ru_self = resource.getrusage(resource.RUSAGE_SELF)
+                ru_child = resource.getrusage(resource.RUSAGE_CHILDREN)
+                total = float(ru_self.ru_utime + ru_self.ru_stime + ru_child.ru_utime + ru_child.ru_stime)
+            except Exception:
+                pass
+        return total
+
+
+clear_rogue_pyos_input_hook = RuntimeDependencySystem.clear_rogue_pyos_input_hook
+sample_process_tree_cpu_seconds = RuntimeDependencySystem.sample_process_tree_cpu_seconds
 
 # =====================================================================
 # [01] CORE SYSTEM — eternal_fiction/core/config.py (BootstrapConfigSystem)
@@ -322,6 +390,73 @@ def strip_llm_provider_prefix(model_name: Any) -> str:
     return raw
 
 
+def parse_desired_turn_duration_seconds(raw_value: Any, default: float = 600.0) -> float:
+    """
+    Parses `desired_turn_duration_seconds` into a non-negative float target duration in seconds:
+      - `0`, `'0'`, `'off'`, `'none'`, `'unlimited'`, `'disabled'`, `'inf'` -> `0.0` (unlimited / no duration cap).
+      - Supports numeric seconds (`600`, `'600s'`, `'600sec'`) or minutes (`'10m'`, `'10min'`, `'10 minutes'`).
+      - Positive values are clamped to `[15.0, 14400.0]` seconds; invalid inputs return `default` (`600.0`).
+    """
+    if raw_value is None:
+        return float(default)
+    if isinstance(raw_value, bool):
+        return float(default) if raw_value else 0.0
+    if isinstance(raw_value, (int, float)):
+        val_f = float(raw_value)
+        if math.isnan(val_f) or math.isinf(val_f):
+            return 0.0 if (not math.isnan(val_f) and val_f > 0) else float(default)
+        if val_f <= 0.0:
+            return 0.0
+        return round(max(15.0, min(14400.0, val_f)), 2)
+    s = str(raw_value).strip().lower()
+    if not s:
+        return float(default)
+    if s in ("0", "0.0", "off", "false", "no", "none", "unlimited", "disabled", "inf", "infinity"):
+        return 0.0
+    m = re.match(r"^([+-]?\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?$", s)
+    if not m:
+        return float(default)
+    num = float(m.group(1))
+    unit = (m.group(2) or "s").lower()
+    if num <= 0.0:
+        return 0.0
+    if unit.startswith("m"):
+        num *= 60.0
+    elif unit.startswith("h"):
+        num *= 3600.0
+    return round(max(15.0, min(14400.0, num)), 2)
+
+
+def parse_cpu_worker_processes(raw_value: Any, detected_cpu_count: Optional[int] = None) -> int:
+    """
+    Resolves `cpu_worker_processes` into an integer worker process count in `[0, 32]`:
+      - `'auto'`, `''`, `None`, `'default'`, `'on'`, `'true'` -> `min(max(2, cpu_count), 8)` when `cpu_count >= 2`, else `1`.
+      - `'0'`, `0`, `'off'`, `'false'`, `'none'`, `'disabled'`, `'inline'` -> `0` (in-process fallback, no worker subprocesses).
+      - Explicit positive integer `1..32` -> clamped to `[1, 32]`.
+    """
+    hw_cores = max(1, int(detected_cpu_count if detected_cpu_count is not None else (os.cpu_count() or 1)))
+    auto_default = min(max(2, hw_cores), 8) if hw_cores >= 2 else 1
+    if raw_value is None:
+        return auto_default
+    if isinstance(raw_value, bool):
+        return auto_default if raw_value else 0
+    if isinstance(raw_value, (int, float)):
+        if math.isnan(float(raw_value)) or math.isinf(float(raw_value)):
+            return auto_default
+        iv = int(raw_value)
+        return 0 if iv <= 0 else max(1, min(32, iv))
+    s = str(raw_value).strip().lower()
+    if not s or s in ("auto", "default", "on", "true", "yes", "enabled"):
+        return auto_default
+    if s in ("0", "off", "false", "no", "none", "disabled", "inline", "single"):
+        return 0
+    m = re.match(r"^([+-]?\d+)", s)
+    if not m:
+        return auto_default
+    iv = int(m.group(1))
+    return 0 if iv <= 0 else max(1, min(32, iv))
+
+
 DEFAULT_JSON_CONFIG: Dict[str, Any] = {
     "base_directory": DEFAULT_BASE_DIRECTORY,      # Base directory for EternalFiction exports & artifacts (~/.EternalFiction)
     "provider": "gemini",                          # "gemini", "ollama", "claude", "openai", or "grok"
@@ -332,6 +467,8 @@ DEFAULT_JSON_CONFIG: Dict[str, Any] = {
     "tts_enabled": True,                           # Toggle TTS voice synthesis model calls (true/false)
     "vision_enabled": True,                        # Toggle Vision/Scene image model calls & window (true/false)
     "host_pools_enabled": True,                    # Toggle multi-host pool parallel dispatch for NPC movements/events
+    "cpu_worker_processes": "auto",                # Multi-core CPU worker process pool size ("auto" = 2..8 cores, 1..32, or "off"/0)
+    "desired_turn_duration_seconds": 600,          # Desired total turn duration target in seconds (0 = unlimited; default 600)
     "debug_logging": False,                        # Toggle detailed position-tracking & spatial one-time-fix debug logging (true/false)
     "mariadb": {
         "host": "127.0.0.1",
@@ -638,6 +775,7 @@ DEFAULT_SETTINGS = {
     "tts_cooldown_until": "0",                     # Unix timestamp when 429 TTS quota lock expires
     "tts_cache_keep": "40",
     "audio": "on",                                 # Master audio toggle (ambient loops, procedural SFX, chime & voice)
+    "ambient_while_idle": "off",                   # "off" = pause infinite ambient mixer loop while waiting at input() (0% idle CPU); "on" = continuous
     "wait_for_key": "on",                          # Audible DING + 'Press any key' after batch compilation
     # --- Simulation, Pacing & Archival Settings ---
     "difficulty": "Standard",                      # 'Story', 'Standard', 'Brutal', or 'Hardcore' (live-changeable at any time)
@@ -658,6 +796,8 @@ DEFAULT_SETTINGS = {
     "modular_context": "on",                       # Split context into [ACTORS], [ATLAS], [REGISTRY], [CHRONOS]
     "prune_zero_qty_turns": "5",                   # Turns before x0/consumed non-quest items are archived
     "npc_autonomy": "on",                          # Enable autonomous Active/Slowed/Hibernating NPC simulation
+    "cpu_worker_processes": "auto",                # Multi-core CPU worker processes ("auto" = min(max(2, cores), 8), 1..32, or "off"/0)
+    "desired_turn_duration_seconds": "600",        # Desired target turn duration in seconds (0/off = unlimited; default 600)
     "slowed_npc_turn_interval": "10",              # Turn-skip interval for Slowed NPCs (acts once every N turns; default 10)
     "world_random_events": "on",                   # Enable daily scheduled One-Off/Short-Term/Long-Term world events
     "skill_attrition_grace_hours": "24.0",         # Campaign hours of recent skill use before >100 attrition begins
@@ -667,7 +807,7 @@ DEFAULT_SETTINGS = {
 
 SETTINGS_CATEGORIES = {
     "Audio & Voice Synthesis (TTS)": sorted([
-        "audio", "ollama_tts_enabled", "ollama_tts_model", "tts_cache_keep",
+        "ambient_while_idle", "audio", "ollama_tts_enabled", "ollama_tts_model", "tts_cache_keep",
         "tts_cooldown_until", "tts_enabled", "tts_model", "wait_for_key",
     ]),
     "Claude, OpenAI & Grok Cloud Backends": sorted([
@@ -701,9 +841,9 @@ SETTINGS_CATEGORIES = {
         "ollama_tts_model", "ollama_vision_enabled",
     ]),
     "Simulation, Pacing & World Autonomy": sorted([
-        "antagonist_thinking", "debug_logging", "difficulty", "dream_temperature", "host_pools_enabled",
-        "npc_autonomy", "pacing_mode", "skill_attrition_grace_hours",
-        "slowed_npc_turn_interval", "temperature", "world_random_events",
+        "antagonist_thinking", "cpu_worker_processes", "debug_logging", "desired_turn_duration_seconds", "difficulty",
+        "dream_temperature", "host_pools_enabled", "npc_autonomy", "pacing_mode",
+        "skill_attrition_grace_hours", "slowed_npc_turn_interval", "temperature", "world_random_events",
     ]),
     "Visual Window & Scene Generation (Vision)": sorted([
         "image_model", "ollama_image_model", "ollama_vision_enabled",
@@ -1060,7 +1200,11 @@ save_json_config = BootstrapConfigSystem.save_json_config
 get_base_directory = BootstrapConfigSystem.get_base_directory
 build_analysis_export_filepath = BootstrapConfigSystem.build_analysis_export_filepath
 
-_INITIAL_JSON_CFG = load_or_create_json_config()
+_INITIAL_JSON_CFG = (
+    dict(DEFAULT_JSON_CONFIG)
+    if IS_MULTIPROCESS_CPU_WORKER
+    else load_or_create_json_config()
+)
 
 BASE_DIRECTORY = os.path.expanduser(
     os.environ.get("ETERNAL_FICTION_BASE_DIR")
@@ -1080,7 +1224,7 @@ DB_CONFIG = {
     "pool_size": int(os.environ.get("MARIADB_POOL_SIZE") or _MDB_CFG.get("pool_size", 4)),
 }
 
-APP_VERSION = "2026.12.20.90"
+APP_VERSION = "2026.12.21.95"
 _CACHED_APP_VERSION_FINGERPRINT: Optional[str] = None
 
 
@@ -2016,8 +2160,8 @@ class OngoingActionRecord(BaseModel):
 
 
 class NpcGroupRecord(BaseModel):
-    group_key: str = Field(default="", description="Normalized unique key for the collective NPC group (e.g. 'horde_of_zombies', 'herd_of_cows', 'flock_of_geese').")
-    group_name: str = Field(default="", description="Display name of the collective group (e.g. 'Horde of Zombies', 'Herd of Cows', 'Flock of Geese').")
+    group_key: str = Field(default="", description="Normalized unique key for the collective NPC group (e.g. 'horde_of_zombies', 'herd_of_cows', 'flock_of_geese'; NEVER 'none' or 'group').")
+    group_name: str = Field(default="", description="Unique descriptive display name of the collective group (e.g. 'Horde of Zombies', 'Herd of Cows', 'Flock of Geese'; NEVER 'None' or 'Group').")
     collective_type: str = Field(default="Swarm", description="'Horde', 'Herd', 'Flock', 'Swarm', 'Pack', 'Squad', or 'Crowd'.")
     member_names: List[str] = Field(default_factory=list, description="Canonical member NPC names belonging to this collective group.")
     member_count: int = Field(default=1, description="Total number of entities in this collective group.")
@@ -2092,6 +2236,26 @@ class CollectiveGroupActionOutcome(BaseModel):
         description="True if the collective group settles down dormant/off-screen to hibernate for performance optimization."
     )
     action_significance: int = Field(default=40, description="1-100 significance of the collective action.")
+
+
+class SimpleMindGroupActionOutcome(BaseModel):
+    """
+    SUB-78 Ultra-Compact Schema for Simple-Minded / Non-Sentient Collective Groups
+    (e.g., zombie hordes, feral packs, animal herds/flocks, insect swarms, mindless drones).
+    Keeps GBNF grammar & output token decode minimal (~3 keys instead of 16).
+    """
+    singular_action_summary: str = Field(
+        default="",
+        description="1 short third-person sentence describing the collective physical behavior right now.",
+    )
+    moved_to_location: Optional[str] = Field(
+        default=None,
+        description="Adjacent location name if the entire collective moved there, else null.",
+    )
+    enter_hibernation: bool = Field(
+        default=False,
+        description="True only if the collective settles dormant off-screen.",
+    )
 
 
 class MediaLibraryRecord(BaseModel):
@@ -2641,11 +2805,11 @@ class CrossBuildingMoveVerificationPayload(BaseModel):
 class ExtractedPhysicalSceneryInteractionPayload(BaseModel):
     object_name: str = Field(
         default="",
-        description="Concrete physical object or scenery item manipulated by the Protagonist (never abstract nouns or idioms like 'the pace', 'a habit', 'the bucket').",
+        description="Concrete physical object, existing inventory/room item, or scenery item manipulated by the Protagonist (never abstract nouns or idioms like 'the pace', 'the subject', 'a habit', 'the bucket').",
     )
     category: str = Field(
         default="Scenery",
-        description="Physical item category (e.g., 'Scenery', 'Tool', 'Container', 'Artifact', 'Furniture', 'Debris', 'Key_Item').",
+        description="Physical item category (e.g., 'Scenery', 'Tool', 'Industrial', 'Container', 'Artifact', 'Furniture', 'Debris', 'Key_Item').",
     )
     interaction_kind: str = Field(
         default="inspect_in_place",
@@ -2656,6 +2820,10 @@ class ExtractedPhysicalSceneryInteractionPayload(BaseModel):
         description="Container item name if `interaction_kind == 'place_in_container'`, otherwise empty.",
     )
     quantity: int = Field(default=1, description="Count of identical physical objects interacted with.")
+    drop_all_quantity: bool = Field(
+        default=True,
+        description="True when dropping/transferring the entire held stack of `object_name`; False ONLY if an explicit partial count smaller than held quantity was transferred.",
+    )
     estimated_weight_kg: float = Field(default=1.0, description="Estimated physical mass in kilograms of one unit.")
     estimated_volume_liters: float = Field(default=1.0, description="Estimated physical volume in liters of one unit.")
     is_immovable_fixture: bool = Field(
@@ -2664,12 +2832,83 @@ class ExtractedPhysicalSceneryInteractionPayload(BaseModel):
     )
 
 
+class ExtractedHeldInventoryTransferPayload(BaseModel):
+    item_name: str = Field(
+        default="",
+        description="Exact canonical `name` of an existing item currently carried/held by the Protagonist (or stowed inside a container carried by the Protagonist) that was dropped, unloaded, set down, or placed into a container this turn.",
+    )
+    transfer_action: str = Field(
+        default="drop_to_location",
+        description="MUST be `'drop_to_location'` (dropped/set down onto the current room/location floor) or `'place_in_container'` (stowed inside `target_container_name`).",
+    )
+    target_container_name: str = Field(
+        default="",
+        description="Target container item name when `transfer_action == 'place_in_container'`, otherwise empty.",
+    )
+    quantity_to_transfer: int = Field(
+        default=0,
+        description="Set `0` (or `>= held quantity`) to drop/transfer the ENTIRE stack of this item; set a positive integer `< held quantity` ONLY when the Protagonist explicitly dropped a partial count of a stack.",
+    )
+
+
+class ExtractedCategoryInventoryDropSelectorPayload(BaseModel):
+    transfer_action: str = Field(
+        default="drop_to_location",
+        description="MUST be `'drop_to_location'` or `'place_in_container'`.",
+    )
+    target_container_name: str = Field(
+        default="",
+        description="Target container item name when `transfer_action == 'place_in_container'`, otherwise empty.",
+    )
+    drop_all_carried_non_worn: bool = Field(
+        default=False,
+        description="True ONLY if the Protagonist explicitly dropped/unloaded EVERYTHING they were carrying/holding.",
+    )
+    category_or_domain_keywords: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Semantic category, domain, material, or equipment class keywords describing the group of carried items dropped/stowed "
+            "(e.g. `['industrial', 'gear', 'tool', 'machinery', 'hardware']` when dropping heavy industrial gear, or `['weapons']`, `['food']`)."
+        ),
+    )
+    heavy_items_only: bool = Field(
+        default=False,
+        description="True when the player or narrative specifically targets heavy, bulky, massive, or encumbering carried items (e.g. 'drop the heavy industrial gear', 'drop the various heavy items').",
+    )
+    min_unit_or_stack_weight_kg: Optional[float] = Field(
+        default=None,
+        description="Optional minimum unit or stack mass in kilograms for `heavy_items_only` drops (leave null to use standard heavy-item mass threshold).",
+    )
+    include_worn_attire: bool = Field(
+        default=False,
+        description="False by default so worn clothing/footwear stays worn; True ONLY if worn garments/armor were explicitly taken off and dropped.",
+    )
+    excluded_item_names: List[str] = Field(
+        default_factory=list,
+        description="Exact canonical names of carried items the Protagonist explicitly kept/retained in the narrative.",
+    )
+
+
 class TurnInventoryAndScenerySemanticPayload(BaseModel):
     interactions: List[ExtractedPhysicalSceneryInteractionPayload] = Field(
         default_factory=list,
         description=(
-            "Every physical scenery object or loose world object touched, inspected, picked up, dropped, or placed into a container by the Protagonist this turn. "
-            "MUST be `[]` when no new physical scenery/world item was manipulated."
+            "Every physical scenery object, room item, or carried item touched, inspected, picked up, dropped, or placed into a container by the Protagonist this turn. "
+            "MUST be `[]` when no physical object was manipulated (never idioms like 'drop the subject' or 'pick up the pace')."
+        ),
+    )
+    held_item_transfers: List[ExtractedHeldInventoryTransferPayload] = Field(
+        default_factory=list,
+        description=(
+            "Every concrete existing item from the Protagonist's carried/held/stowed inventory that the narrative depicts being dropped, set down, unloaded, or placed into a container this turn "
+            "(including concrete held items resolved from category-level player prompts such as 'drop the heavy industrial gear')."
+        ),
+    )
+    category_or_bulk_drop_selectors: List[ExtractedCategoryInventoryDropSelectorPayload] = Field(
+        default_factory=list,
+        description=(
+            "Category, domain, or weight-class bulk drop/stow selectors whenever the player or narrative drops a category or group of carried items "
+            "(e.g. 'heavy industrial gear', 'various heavy items', 'all tools'), ensuring every matching carried/stowed item in large inventories is dropped."
         ),
     )
 
@@ -2833,9 +3072,9 @@ class CampaignStatePayload(BaseModel):
     npc_groups: List[Dict[str, Any]] = Field(
         default_factory=list,
         description=(
-            "Collective NPC groups (e.g. horde of zombies, herd of cows, flock of geese) making singular movement/action, "
-            "grouping, or ungrouping decisions for performance optimization (group_key, group_name, collective_type, "
-            "member_names, member_count, location, disposition, current_activity, is_hibernating, group_action, split_member_names)."
+            "Collective NPC groups (e.g. horde of zombies, herd of cows, flock of geese, guard patrol) making singular movement/action, "
+            "grouping, or ungrouping decisions for performance optimization (group_key, unique descriptive group_name [NEVER 'None' or 'Group'], "
+            "collective_type, member_names, member_count, location, disposition, current_activity, is_hibernating, group_action, split_member_names)."
         ),
     )
     world_setting_epoch_update: Optional[str] = Field(
@@ -2986,7 +3225,10 @@ class NPCActionOutcome(BaseModel):
     )
     join_or_form_group_name: Optional[str] = Field(
         default=None,
-        description="Optional collective group name (e.g. 'Horde of Zombies', 'Herd of Cows', 'Flock of Geese') if this NPC groups up with nearby peers."
+        description=(
+            "Optional unique descriptive collective group name (e.g. 'Horde of Zombies', 'Herd of Cows', 'Dockside Security Detail') "
+            "ONLY if this NPC actively groups up with co-located peers. Leave null/omitted when not grouping; NEVER output 'None' or 'Group'."
+        ),
     )
     leave_current_group: bool = Field(
         default=False,
@@ -3003,6 +3245,30 @@ class NPCActionOutcome(BaseModel):
     interaction_offset_minutes: Optional[float] = Field(
         default=None,
         description="Optional offset in minutes from the start of the player's turn window when this NPC interacts with or interrupts the player."
+    )
+
+
+class SimpleMindNPCActionOutcome(BaseModel):
+    """
+    SUB-78 Ultra-Compact Schema for Simple-Minded / Non-Sentient Individual Entities
+    (e.g., zombies, mindless skeletons, wild/tamed animals, insects, oozes, mindless drones).
+    Reduces Ollama GBNF grammar & output token decode from 24 keys down to 4 keys.
+    """
+    action_summary: str = Field(
+        default="",
+        description="1 short third-person sentence describing the creature's immediate physical instinct or movement right now.",
+    )
+    moved_to_location: Optional[str] = Field(
+        default=None,
+        description="Adjacent reachable location name if moving there, else null.",
+    )
+    interacts_with_player: bool = Field(
+        default=False,
+        description="True only if physically lunging at, touching, or alerting the player in the same room.",
+    )
+    estimated_duration_minutes: float = Field(
+        default=5.0,
+        description="Estimated duration in minutes for this physical behavior (e.g., 3.0 to 15.0).",
     )
 
 
@@ -4528,10 +4794,14 @@ class CorePrimitivesSystem:
 
         # [MODULE: REGISTRY] -> inventory, items, equipment, food, money/credits, crafting
         if any(w in low for w in (
-            "take", "grab", "drop", "equip", "wear", "put on", "remove", "use", "eat", "drink",
-            "consume", "pill", "tablet", "medicine", "weapon", "sword", "gun", "knife", "armor",
-            "clothes", "boot", "bag", "pocket", "stash", "loft", "workbench", "pantry", "buy",
-            "sell", "pay", "credit", "coin", "gold", "money", "cash", "craft", "repair", "open"
+            "take", "grab", "drop", "put down", "set down", "lay down", "unload", "unshoulder",
+            "dump", "discard", "leave behind", "shed", "stow", "unpack", "equip", "wear",
+            "put on", "remove", "use", "eat", "drink", "consume", "pill", "tablet", "medicine",
+            "weapon", "sword", "gun", "knife", "armor", "clothes", "boot", "bag", "backpack",
+            "pack", "crate", "box", "barrel", "pocket", "stash", "loft", "workbench", "pantry",
+            "gear", "equipment", "tool", "industrial", "machinery", "heavy", "item", "inventory",
+            "load", "cargo", "buy", "sell", "pay", "credit", "coin", "gold", "money", "cash",
+            "craft", "repair", "open"
         )):
             selected.append("REGISTRY")
 
@@ -5555,6 +5825,154 @@ class CorePrimitivesSystem:
             persisted = persisted[-eff_max:]
         return persisted
 
+    @staticmethod
+    def is_null_or_no_group_sentinel(raw_name: Any) -> bool:
+        """
+        SUB-75 Null / No-Group Sentinel Classifier:
+        Returns True when an LLM or caller emits `None`, `False`, `""`, `"None"`, `"null"`,
+        `"N/A"`, `"no"`, `"ungrouped"`, `"solo"`, `"individual"`, etc., indicating NO group
+        rather than a literal collective group named `"None"`.
+        """
+        if raw_name is None or isinstance(raw_name, bool):
+            return True
+        s = str(raw_name).strip()
+        if not s:
+            return True
+        norm = re.sub(r"^[\"'`\[\(\s]+|[\"'`\]\)\s.]+$", "", s).strip().lower()
+        norm_space = re.sub(r"[\s_\-]+", " ", norm).strip()
+        if not norm_space:
+            return True
+        return norm_space in NULL_OR_NO_GROUP_SENTINELS or norm in NULL_OR_NO_GROUP_SENTINELS
+
+    @staticmethod
+    def is_generic_placeholder_group_name(raw_name: Any) -> bool:
+        """
+        SUB-75 Generic / Degenerate Placeholder Group Name Classifier:
+        Returns True for null sentinels (`"None"`, `"null"`, `"N/A"`) AND bare/placeholder
+        group labels (`"Group"`, `"Collective Group"`, `"collective_group"`, `"NPC Group"`,
+        `"Unnamed Group"`, `"Group 1"`, `"Group #2"`, bare `"Squad"`/`"Pack"`/`"Herd"`/etc.,
+        excluding explicit amorphous civilian `"Crowd"` which is governed by `NPC_AUTONOMY_NEVER`).
+        """
+        if CorePrimitivesSystem.is_null_or_no_group_sentinel(raw_name):
+            return True
+        s = str(raw_name).strip()
+        norm = re.sub(r"^[\"'`\[\(\s]+|[\"'`\]\)\s.]+$", "", s).strip().lower()
+        norm_space = re.sub(r"[\s_\-]+", " ", norm).strip()
+        if norm_space in GENERIC_PLACEHOLDER_GROUP_NAMES or norm in GENERIC_PLACEHOLDER_GROUP_NAMES:
+            return True
+        if _DEGENERATE_NUMBERED_GROUP_NAME_REGEX.match(norm_space):
+            return True
+        return False
+
+    @staticmethod
+    def sanitize_optional_group_join_directive(raw_name: Any) -> Optional[str]:
+        """
+        SUB-75 Optional Group Join Directive Sanitizer:
+        Converts null/no-group sentinels (`"None"`, `"null"`, `"N/A"`, `"false"`, `"no"`, `"solo"`, etc.)
+        to `None` so autonomous NPC turns never accidentally form a collective group named `"None"`.
+        """
+        if CorePrimitivesSystem.is_null_or_no_group_sentinel(raw_name):
+            return None
+        cleaned = re.sub(r"\s+", " ", str(raw_name).strip()).strip()
+        return cleaned if cleaned else None
+
+
+NULL_OR_NO_GROUP_SENTINELS: Set[str] = {
+    "",
+    "none",
+    "null",
+    "nil",
+    "n/a",
+    "na",
+    "n a",
+    "false",
+    "no",
+    "0",
+    "off",
+    "no group",
+    "no_group",
+    "not grouped",
+    "not_grouped",
+    "ungrouped",
+    "unattached",
+    "independent",
+    "individual",
+    "solo",
+    "alone",
+    "self",
+    "single",
+    "neither",
+    "empty",
+    "void",
+    "undefined",
+}
+
+GENERIC_PLACEHOLDER_GROUP_NAMES: Set[str] = set(NULL_OR_NO_GROUP_SENTINELS) | {
+    "group",
+    "a group",
+    "the group",
+    "npc group",
+    "npc_group",
+    "npcs",
+    "group of npcs",
+    "npc collective",
+    "collective",
+    "collective group",
+    "collective_group",
+    "the collective",
+    "unnamed",
+    "unnamed group",
+    "unnamed_group",
+    "unknown",
+    "unknown group",
+    "unknown_group",
+    "default",
+    "default group",
+    "default_group",
+    "new group",
+    "new_group",
+    "temp group",
+    "temporary group",
+    "placeholder",
+    "placeholder group",
+    "generic group",
+    "random group",
+    "unspecified",
+    "unspecified group",
+    "tbd",
+    "todo",
+    "people",
+    "characters",
+    "actors",
+    "entities",
+    "units",
+    "members",
+    "peers",
+    "others",
+    "squad",
+    "pack",
+    "herd",
+    "flock",
+    "swarm",
+    "horde",
+    "mob",
+    "team",
+    "crew",
+    "party",
+    "band",
+    "gang",
+    "patrol",
+    "gathering",
+    "cluster",
+}
+
+_DEGENERATE_NUMBERED_GROUP_NAME_REGEX: re.Pattern = re.compile(
+    r"^(?:(?:a|the|new|default|unnamed|unknown|generic|temp|temporary|npc|collective)\s+)*"
+    r"(?:group|collective|none|null|unnamed|unknown)"
+    r"(?:\s*(?:#?\d+|[ivx]{1,5}|[a-z]))?$",
+    re.IGNORECASE,
+)
+
 
 # Explicit module-level subsystem method bindings
 _safe_float = CorePrimitivesSystem._safe_float
@@ -5602,6 +6020,9 @@ decode_compressed_snapshot_json = CorePrimitivesSystem.decode_compressed_snapsho
 clamp_cli_command_history_limit = CorePrimitivesSystem.clamp_cli_command_history_limit
 normalize_cli_history_command = CorePrimitivesSystem.normalize_cli_history_command
 merge_and_dedupe_startup_command_history = CorePrimitivesSystem.merge_and_dedupe_startup_command_history
+is_null_or_no_group_sentinel = CorePrimitivesSystem.is_null_or_no_group_sentinel
+is_generic_placeholder_group_name = CorePrimitivesSystem.is_generic_placeholder_group_name
+sanitize_optional_group_join_directive = CorePrimitivesSystem.sanitize_optional_group_join_directive
 
 # =====================================================================
 # [04] SPATIAL SYSTEM — eternal_fiction/systems/spatial/position_debug.py (PositionDebugTelemetrySystem)
@@ -5658,6 +6079,17 @@ class PositionDebugTelemetrySystem:
             "teleport_debug",
         ):
             return "debug_logging"
+        if cleaned in (
+            "desired_turn_duration_seconds",
+            "desired_turn_duration",
+            "desired_turn_duration_sec",
+            "desired_turn_duration_secs",
+            "turn_duration",
+            "turn_duration_seconds",
+            "target_turn_duration",
+            "target_turn_duration_seconds",
+        ):
+            return "desired_turn_duration_seconds"
         return cleaned
 
     @staticmethod
@@ -25560,12 +25992,14 @@ class SpatialTopologySystem:
         skipped_hibernating_count: Optional[int] = None,
         parallel_sync: bool = False,
         post_media_wait_seconds: Optional[float] = None,
+        due_groups_count: Optional[int] = None,
+        budget_deferred_count: Optional[int] = None,
     ) -> str:
         """
     Formats the persistent turn resolution timing summary line that remains on screen
     after turn resolution finishes. When granular sub-timings or NPC skip counts are supplied,
-    includes a breakdown of State Sync vs. World Events vs. Autonomous NPCs (including how many
-    Slowed and Hibernating NPCs skipped LLM processing this turn). When parallel_sync is enabled,
+    includes a breakdown of State Sync vs. World Events vs. Autonomous NPCs (including due collective
+    groups, staggered/slowed/budget-deferred skips, and hibernating skips). When parallel_sync is enabled,
     reports the background overlap saved and actual post-narrative player wait time.
     """
         tot = max(0.0, float(total_seconds or 0.0))
@@ -25582,11 +26016,15 @@ class SpatialTopologySystem:
             s_ev = max(0.0, float(events_seconds or 0.0))
             s_npc = max(0.0, float(npc_seconds or 0.0))
             npc_counts = ""
-            if due_npcs_count is not None or skipped_slowed_count is not None:
+            if due_npcs_count is not None or skipped_slowed_count is not None or due_groups_count is not None:
                 d_cnt = max(0, int(due_npcs_count or 0))
                 sl_cnt = max(0, int(skipped_slowed_count or 0))
                 hb_cnt = max(0, int(skipped_hibernating_count or 0))
-                npc_counts = f" [{d_cnt} due, {sl_cnt} Slowed skipped, {hb_cnt} Hib skipped]"
+                g_cnt = max(0, int(due_groups_count or 0)) if due_groups_count is not None else 0
+                b_cnt = max(0, int(budget_deferred_count or 0)) if budget_deferred_count is not None else 0
+                due_seg = f"{d_cnt} due ({max(0, d_cnt - g_cnt)} NPC, {g_cnt} grp)" if g_cnt > 0 else f"{d_cnt} due"
+                slow_seg = f"{sl_cnt} Slowed skipped ({b_cnt} budget-capped)" if b_cnt > 0 else f"{sl_cnt} Slowed skipped"
+                npc_counts = f" [{due_seg}, {slow_seg}, {hb_cnt} Hib skipped]"
             return (
                 f"[Turn Resolution Time: {tot:.2f}s total "
                 f"(Narrative: {nar:.2f}s | Media/TTS: {med:.2f}s | State Sync, Events & NPCs: {syn:.2f}s "
@@ -29477,14 +29915,51 @@ class NarrativeAndSchemaParserSystem:
     @staticmethod
     def normalize_container_scope(raw_scope: Optional[str], holder_or_loc: str = "", qty: Optional[int] = 1, status: str = "") -> str:
         """Normalizes an item's container scope into one of the canonical buckets without hardcoded character/location names."""
-        status_low = (status or "").lower()
+        status_low = (status or "").strip().lower()
+        raw_scope_clean = (raw_scope or "").strip()
         eff_qty = 1 if qty is None else _safe_int(qty, 1)
-        if eff_qty <= 0 or any(w in status_low for w in ("consumed", "destroyed", "abandoned", "empty", "discarded", "trashed", "disappeared")):
+        if (
+            eff_qty <= 0
+            or raw_scope_clean == "Consumed_Or_Destroyed"
+            or any(w in status_low for w in ("consumed", "destroyed", "disappeared", "incinerated", "vaporized", "eaten", "drank"))
+        ):
             return "Consumed_Or_Destroyed"
 
         loc_low = (holder_or_loc or "").strip().lower()
-        if raw_scope:
-            s = raw_scope.strip()
+        is_explicitly_reacquired = any(
+            w in status_low for w in ("picked up", "held in hand", "carried", "worn", "equipped")
+        )
+        has_dropped_or_surface_status = (not is_explicitly_reacquired) and any(
+            w in status_low
+            for w in (
+                "dropped",
+                "set down",
+                "put down",
+                "on floor",
+                "on the floor",
+                "on ground",
+                "on the ground",
+                "on surface",
+                "placed on",
+                "resting on",
+                "lying on",
+                "unloaded",
+                "dumped",
+                "discarded on",
+                "left on",
+                "left at ",
+                "spilled across",
+                "unattended on",
+                "instantiated at",
+            )
+        )
+        if has_dropped_or_surface_status and raw_scope_clean in ("", "Carried_On_Person"):
+            if loc_low.startswith("inside ") or loc_low.startswith("in container "):
+                return "Container_Stored"
+            return "Location_Inventory"
+
+        if raw_scope_clean:
+            s = raw_scope_clean
             if s in VALID_CONTAINER_SCOPES:
                 return s
             s_low = s.lower()
@@ -30708,6 +31183,17 @@ class NarrativeAndSchemaParserSystem:
             ]
         elif schema_name == "ScheduledWorldEventSeed":
             data = _coerce_scheduled_world_event_dict(data)
+        elif schema_name == "NPCActionOutcome":
+            data = dict(data)
+            data["join_or_form_group_name"] = sanitize_optional_group_join_directive(
+                data.get("join_or_form_group_name")
+            )
+        elif schema_name == "CollectiveGroupActionOutcome":
+            data = dict(data)
+            if is_null_or_no_group_sentinel(data.get("group_name")):
+                data["group_name"] = ""
+            if is_null_or_no_group_sentinel(data.get("group_key")):
+                data["group_key"] = ""
         try:
             return _validate_pydantic_model(schema_cls, data)
         except Exception:
@@ -30752,6 +31238,41 @@ class NarrativeAndSchemaParserSystem:
         for lf in list_schema_map:
             if data.get(lf) is None or not isinstance(data.get(lf), list):
                 data[lf] = []
+        if data.get("npc_groups") is None or not isinstance(data.get("npc_groups"), list):
+            data["npc_groups"] = []
+        else:
+            sanitized_npc_groups: List[Dict[str, Any]] = []
+            for raw_grp in data["npc_groups"]:
+                if not isinstance(raw_grp, dict):
+                    continue
+                g_copy = dict(raw_grp)
+                raw_gn = g_copy.get("group_name")
+                raw_gk = g_copy.get("group_key")
+                raw_members = g_copy.get("member_names")
+                clean_members = [
+                    str(m).strip()
+                    for m in (raw_members if isinstance(raw_members, list) else [])
+                    if m is not None and str(m).strip() and not is_null_or_no_group_sentinel(m)
+                ]
+                g_copy["member_names"] = clean_members
+                raw_mc = g_copy.get("unit_count") if g_copy.get("unit_count") is not None else g_copy.get("member_count")
+                has_explicit_positive_count = raw_mc is not None and _safe_int(raw_mc, 0) > 0
+                if (
+                    is_null_or_no_group_sentinel(raw_gn)
+                    and is_null_or_no_group_sentinel(raw_gk)
+                    and not clean_members
+                    and not has_explicit_positive_count
+                ):
+                    continue
+                g_copy["group_name"] = "" if is_null_or_no_group_sentinel(raw_gn) else str(raw_gn).strip()
+                g_copy["group_key"] = "" if is_null_or_no_group_sentinel(raw_gk) else str(raw_gk).strip()
+                sanitized_npc_groups.append(g_copy)
+            data["npc_groups"] = sanitized_npc_groups
+        if isinstance(data.get("people"), list):
+            for p_entry in data["people"]:
+                if isinstance(p_entry, dict) and "group_key" in p_entry:
+                    if is_null_or_no_group_sentinel(p_entry.get("group_key")):
+                        p_entry["group_key"] = ""
         if isinstance(data.get("ingested_substances"), list):
             coerced_ing_list: List[Dict[str, Any]] = []
             for raw_ing in data["ingested_substances"]:
@@ -43703,7 +44224,8 @@ class FocusedSemanticBoundarySystem:
 
             wt = max(0.005, min(50000.0, _safe_float(d.get("estimated_weight_kg"), 1.0)))
             vol = max(0.005, min(50000.0, _safe_float(d.get("estimated_volume_liters"), 1.0)))
-            qty = max(1, min(500, _safe_int(d.get("quantity"), 1)))
+            qty = max(1, min(100000, _safe_int(d.get("quantity"), 1)))
+            drop_all_q = bool(d.get("drop_all_quantity", True))
             immovable = bool(d.get("is_immovable_fixture", False)) or wt >= 250.0
 
             normalized.append({
@@ -43712,9 +44234,149 @@ class FocusedSemanticBoundarySystem:
                 "interaction_kind": kind,
                 "target_container_name": str(d.get("target_container_name") or "").strip(),
                 "quantity": qty,
+                "drop_all_quantity": drop_all_q,
                 "estimated_weight_kg": round(wt, 3),
                 "estimated_volume_liters": round(vol, 3),
                 "is_immovable_fixture": immovable,
+            })
+        return normalized
+
+    @staticmethod
+    def normalize_authoritative_held_inventory_transfers(
+        transfers: Optional[Sequence[Any]],
+    ) -> List[Dict[str, Any]]:
+        """
+        SUB-76: Validates focused LLM `ExtractedHeldInventoryTransferPayload` items, rejecting idioms/abstract
+        nouns (`"the subject"`, `"my guard"`, `"the matter"`, `"a hint"`) and normalizing `quantity_to_transfer`
+        (`0` = transfer entire held stack) and `transfer_action` (`'drop_to_location'` | `'place_in_container'`).
+        """
+        if not transfers:
+            return []
+        idiom_nouns = set(FocusedSemanticBoundarySystem._ABSTRACT_NON_PHYSICAL_SCENERY_NOUNS) | {
+            "subject", "matter", "topic", "issue", "guard", "pretense", "facade", "act",
+            "hint", "bomb", "bombshell", "ball", "mic", "beat", "line", "name", "names",
+            "charges", "case", "attitude", "tone", "voice", "gaze", "eyes", "jaw",
+        }
+        normalized: List[Dict[str, Any]] = []
+        seen_keys: Set[str] = set()
+        for raw_tr in transfers:
+            d = raw_tr.model_dump() if hasattr(raw_tr, "model_dump") else (dict(raw_tr) if isinstance(raw_tr, Mapping) else {})
+            nm = re.sub(r"\s+", " ", str(d.get("item_name") or d.get("object_name") or "").strip()).strip(" .,;:!?\"'()[]{}")
+            nm = re.sub(r"^(?:the|a|an|my|our|his|her|their|some|this|that|these|those)\s+", "", nm, flags=re.IGNORECASE).strip()
+            if not nm or len(nm) < 2 or len(nm) > 128:
+                continue
+            tokens = [t.lower() for t in nm.split() if t]
+            if not tokens:
+                continue
+            if len(tokens) <= 2 and tokens[-1] in idiom_nouns:
+                continue
+            action = str(d.get("transfer_action") or d.get("interaction_kind") or "drop_to_location").strip().lower()
+            if action not in ("drop_to_location", "place_in_container"):
+                action = "drop_to_location"
+            tgt_cont = re.sub(r"\s+", " ", str(d.get("target_container_name") or "").strip()).strip(" .,;:!?\"'")
+            if action == "place_in_container" and not tgt_cont:
+                action = "drop_to_location"
+            raw_qty = _safe_int(d.get("quantity_to_transfer"), 0)
+            qty_to_transfer = 0 if raw_qty <= 0 else min(1000000, raw_qty)
+
+            dedup_key = f"{nm.lower()}::{action}::{tgt_cont.lower()}"
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            normalized.append({
+                "item_name": nm,
+                "transfer_action": action,
+                "target_container_name": tgt_cont,
+                "quantity_to_transfer": qty_to_transfer,
+            })
+        return normalized
+
+    @staticmethod
+    def normalize_authoritative_category_drop_selectors(
+        selectors: Optional[Sequence[Any]],
+    ) -> List[Dict[str, Any]]:
+        """
+        SUB-76: Validates and deduplicates `ExtractedCategoryInventoryDropSelectorPayload` entries for
+        category-level, domain-level, and mass-threshold bulk inventory drops/stows.
+        """
+        if not selectors:
+            return []
+        stop_tokens = {
+            "a", "an", "the", "my", "our", "his", "her", "their", "this", "that", "these", "those",
+            "some", "any", "various", "assorted", "several", "many", "multiple", "huge", "giant",
+            "massive", "large", "quantities", "quantity", "pile", "piles", "bunch", "load", "loads",
+            "of", "from", "onto", "into", "on", "in", "to", "floor", "ground", "room", "here", "down",
+            "drop", "dropped", "dropping", "put", "set", "unload", "discard", "leave",
+        }
+        heavy_cues = {
+            "heavy", "heaviest", "weighty", "bulky", "encumbering", "overweight", "cumbersome", "ponderous",
+        }
+        normalized: List[Dict[str, Any]] = []
+        seen_keys: Set[str] = set()
+        for raw_sel in selectors:
+            d = raw_sel.model_dump() if hasattr(raw_sel, "model_dump") else (dict(raw_sel) if isinstance(raw_sel, Mapping) else {})
+            action = str(d.get("transfer_action") or "drop_to_location").strip().lower()
+            if action not in ("drop_to_location", "place_in_container"):
+                action = "drop_to_location"
+            tgt_cont = re.sub(r"\s+", " ", str(d.get("target_container_name") or "").strip()).strip(" .,;:!?\"'")
+            if action == "place_in_container" and not tgt_cont:
+                action = "drop_to_location"
+
+            drop_all = bool(d.get("drop_all_carried_non_worn", False))
+            heavy_only = bool(d.get("heavy_items_only", False))
+            include_worn = bool(d.get("include_worn_attire", False))
+
+            raw_kws = d.get("category_or_domain_keywords") or []
+            if isinstance(raw_kws, str):
+                raw_kws = re.split(r"[,;/|\s]+", raw_kws)
+            kw_list: List[str] = []
+            seen_kw: Set[str] = set()
+            for kw in raw_kws:
+                for tok in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", str(kw or "").lower()):
+                    if tok in heavy_cues:
+                        heavy_only = True
+                        continue
+                    if tok in ("everything", "all") and len(raw_kws) == 1 and not heavy_only:
+                        drop_all = True
+                        continue
+                    if len(tok) < 2 or tok in stop_tokens:
+                        continue
+                    if tok not in seen_kw:
+                        seen_kw.add(tok)
+                        kw_list.append(tok)
+
+            raw_min_wt = d.get("min_unit_or_stack_weight_kg")
+            min_wt: Optional[float] = None
+            if raw_min_wt is not None and str(raw_min_wt).strip() != "":
+                parsed_wt = _safe_float(raw_min_wt, -1.0)
+                if parsed_wt > 0.0:
+                    min_wt = round(min(10000.0, parsed_wt), 3)
+
+            if not drop_all and not heavy_only and not kw_list and min_wt is None:
+                continue
+
+            excl_raw = d.get("excluded_item_names") or []
+            if isinstance(excl_raw, str):
+                excl_raw = [x.strip() for x in excl_raw.split(",") if x.strip()]
+            excluded: List[str] = []
+            for ex in excl_raw:
+                ex_clean = re.sub(r"\s+", " ", str(ex or "").strip()).strip(" .,;:!?\"'")
+                if ex_clean:
+                    excluded.append(ex_clean)
+
+            dedup_key = f"{action}::{tgt_cont.lower()}::{int(drop_all)}::{int(heavy_only)}::{','.join(sorted(kw_list))}::{min_wt}"
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            normalized.append({
+                "transfer_action": action,
+                "target_container_name": tgt_cont,
+                "drop_all_carried_non_worn": drop_all,
+                "category_or_domain_keywords": kw_list,
+                "heavy_items_only": heavy_only,
+                "min_unit_or_stack_weight_kg": min_wt,
+                "include_worn_attire": include_worn,
+                "excluded_item_names": excluded,
             })
         return normalized
 
@@ -43779,6 +44441,8 @@ normalize_authoritative_movement_verdict = FocusedSemanticBoundarySystem.normali
 is_location_blacklisted_as_mentioned_only = FocusedSemanticBoundarySystem.is_location_blacklisted_as_mentioned_only
 adjudicate_cross_building_move_authority = FocusedSemanticBoundarySystem.adjudicate_cross_building_move_authority
 normalize_authoritative_scenery_interactions = FocusedSemanticBoundarySystem.normalize_authoritative_scenery_interactions
+normalize_authoritative_held_inventory_transfers = FocusedSemanticBoundarySystem.normalize_authoritative_held_inventory_transfers
+normalize_authoritative_category_drop_selectors = FocusedSemanticBoundarySystem.normalize_authoritative_category_drop_selectors
 
 # =====================================================================
 # [25] BIOLOGY SYSTEM — eternal_fiction/systems/biology/gastrointestinal_digestion.py (GastrointestinalDigestionSystem)
@@ -51757,6 +52421,161 @@ COLLECTIVE_GROUP_PRESETS: List[Tuple[re.Pattern, str, str, str]] = [
     (re.compile(r"\b(?:crowd|audience|spectators|onlookers|bystanders|passersby|townspeople|townsfolk|patrons|commuters|shoppers|public|congregation|throng)\b", re.IGNORECASE), "Crowd", "Varied", "Ambient multi-person civilian gathering; never acts or speaks as one coherent unit"),
 ]
 
+# SUB-75 Multi-Attempt World-Grounded Unique Group Name Combinatorial Pools
+# 24 descriptors x 16 collective nouns = 384+ base combinations per register/archetype (plus contextual anchors).
+_GROUP_SYNTH_DESCRIPTORS_BY_REGISTER: Dict[str, Tuple[str, ...]] = {
+    "modern": (
+        "Midtown", "Crossway", "Regional", "Dayshift", "Concourse", "District",
+        "Corridor", "Civic", "Harborview", "Westside", "Eastside", "Northgate",
+        "Southgate", "Central", "Parkside", "Riverfront", "Transit", "Commons",
+        "Courtyard", "Branch", "Field", "Metro", "Uptown", " Ridgeview",
+    ),
+    "fantasy": (
+        "Wayfarer", "Guildward", "Highroad", "Hearthside", "Crossroads", "Lantern",
+        "Ironward", "Stonebridge", "Riverward", "Chartered", "Freehold", "Outpost",
+        "Watchtower", "Greenward", "Silverleaf", "Oakhaven", "Redstone", "Dawnwatch",
+        "Duskwatch", "Greycloak", "Sunward", "Starfall", "Ashenvale", "Thornwall",
+    ),
+    "scifi": (
+        "Sector", "Orbital", "Concourse", "Bulkhead", "Relay", "Docking",
+        "Slipstream", "Vanguard", "Meridian", "Helios", "Outpost", "Module",
+        "Pylon", "Horizon", "Sublevel", "Grid", "Terminal", "Uplink",
+        "Array", "Starport", "Deckside", "Aegis", "Vector", "zenith",
+    ),
+}
+
+_GROUP_SYNTH_PEER_NOUNS_BY_REGISTER: Dict[str, Tuple[str, ...]] = {
+    "modern": (
+        "Contingent", "Cohort", "Crew", "Workgroup", "Delegation", "Circle",
+        "Detail", "Shift Crew", "Working Party", "Assembly", "Coterie", "Task Group",
+        "Team", "Unit", "Party", " Ensemble",
+    ),
+    "fantasy": (
+        "Company", "Fellowship", "Retinue", "Band", "Circle", "Coterie",
+        "Caravan", "Guildband", "Wardens", "Brethren", "Covenant", "Troop",
+        "Party", "Conclave", "Host", "Assembly",
+    ),
+    "scifi": (
+        "Crew", "Detail", "Cadre", "Contingent", "Unit", "Cell",
+        "Cohort", "Taskforce", "Shift Crew", "Consortium", "Section", "Wing",
+        "Element", "Assembly", "Team", "Delegation",
+    ),
+}
+
+_GROUP_SYNTH_ARCHETYPE_POOLS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
+    "Squad": (
+        (
+            "Perimeter", "Roving", "Vanguard", "Sentinel", "Outpost", "Nightwatch",
+            "Forward", "Flanking", "Sector", "Warden", "Bastion", "Escort",
+            "Garrison", "Rapid", "Gatehouse", "Ironclad", "Patrol", "Overwatch",
+            "Watchful", "Tactical", "Shield", "Boundary", "Checkpoint", "Rampart",
+        ),
+        (
+            "Patrol", "Watch Detail", "Guard Unit", "Escort Squad", "Security Detail",
+            "Vanguard", "Picket", "Sentry Team", "Response Unit", "Garrison Watch",
+            "Patrol Squad", "Perimeter Detail", "Strike Team", "Guard Detachment",
+            "Watch Squad", "Security Patrol",
+        ),
+    ),
+    "Pack": (
+        (
+            "Roaming", "Prowling", "Feral", "Timber", "Ridge", "Lowland",
+            "Shadowed", "Bristling", "Dusk", "Dawn", "Ashen", "Stray",
+            "Ravine", "Brushland", "Stalking", "Howling", "Loping", "Circling",
+            "Wild", "Crag", "Thicket", "Moorland", "Frost", "Ember",
+        ),
+        (
+            "Hunting Pack", "Wolf Pack", "Hound Pack", "Predator Pack", "Stalker Pack",
+            "Ridge Pack", "Timber Pack", "Roving Pack", "Feral Pack", "Prowling Pack",
+            "Outland Pack", "Scavenger Pack",
+        ),
+    ),
+    "Herd": (
+        (
+            "Grazing", "Drifting", "Pasture", "Meadow", "Lowland", "Valley",
+            "Wandering", "Plains", "Riverbend", "Upland", "Clover", "Prairie",
+            "Hillside", "Open-Range", "Quiet", "Clustered", "Migratory", "Sunlit",
+            "Field", "Foothill", "Steppe", "Grassland", "Ridge", "glen",
+        ),
+        (
+            "Grazing Herd", "Pasture Herd", "Meadow Herd", "Plains Herd", "Valley Herd",
+            "Range Herd", "Foraging Herd", "Drifting Herd", "Upland Herd", "Field Herd",
+            "Livestock Herd", "Roaming Herd",
+        ),
+    ),
+    "Flock": (
+        (
+            "Wheeling", "Foraging", "Migratory", "Circling", "Rooftop", "Shoreline",
+            "Dusk", "Dawn", "Canopy", "Windborne", "Restless", "Chattering",
+            "Soaring", "Marsh", "Harbor", "Field", "High-Perch", "Drifting",
+            "Gleaning", "Cloudward", "Estuary", "Cliffside", "Meadow", "Carrion",
+        ),
+        (
+            "Foraging Flock", "Winged Flock", "Migratory Flock", "Wheeling Flock",
+            "Roosting Flock", "Shoreline Flock", "Canopy Flock", "Skyward Flock",
+            "Circling Flock", "Gathering Flock", "Harbor Flock", "Field Flock",
+        ),
+    ),
+    "Swarm": (
+        (
+            "Buzzing", "Chittering", "Skittering", "Dense", "Restless", "Ravenous",
+            "Drifting", "Shadow", "Subterranean", "Whirring", "frenzied", "Clustered",
+            "Surging", "Crawling", "Synchronized", "Darting", "Blighted", "Iron",
+            "sewer", "Canopy", "Mire", "Cinder", "Static", "Hive",
+        ),
+        (
+            "Swarm Cloud", "Foraging Swarm", "Skittering Swarm", "Hive Swarm",
+            "Drone Swarm", "Vermin Swarm", "Surging Swarm", "Locust Swarm",
+            "Cluster Swarm", "Brood Swarm", "Roving Swarm", "Hunting Swarm",
+        ),
+    ),
+    "Horde": (
+        (
+            "Shambling", "Ravenous", "Blighted", "Ashen", "Relentless", "Wandering",
+            "Hollow", "Grim", "Lurching", "Nightfall", "Ruined", "Graveyard",
+            "Festering", "Ragged", "Converging", "Restless", "rot-bound", "Pale",
+            "Sunken", "Dread", "Outland", "Mist-Shrouded", "Cinder", " howling",
+        ),
+        (
+            "Shambling Horde", "Ravenous Horde", "Undead Horde", "Wandering Horde",
+            "Blighted Horde", "Relentless Horde", "Converging Horde", "Deadwalk Horde",
+            "Outland Horde", "Nightfall Horde", "Lurching Horde", "Ragged Horde",
+        ),
+    ),
+    "Mob": (
+        (
+            "Agitated", "Restless", "Rowdy", "Surging", "Clamoring", "Torchlit",
+            "Street", "Alley", "Backstreet", "Angry", "Raucous", "Unruly",
+            "Shouting", "Gathering", "Volatile", "Dockside", "Market", "Crossway",
+            "Square", " Riotous", "Fierce", "Clustered", "Defiant", "roving",
+        ),
+        (
+            "Street Mob", "Agitated Mob", "Roving Gang", "Unruly Throng",
+            "Riotous Cluster", "Backstreet Band", "Clamoring Mob", "Rowdy Faction",
+            "Street Rabble", "Surging Mob", "Agitated Crowd", "Armed Gang",
+        ),
+    ),
+    "Crowd": (
+        (
+            " Bustling", "Gathering", "Murmuring", "Passing", "Local", "Midday",
+            "Evening", "Morning", "Concourse", "Plaza", "Promenade", "Market",
+            "Sidewalk", " Courtyard", "Commons", "Station", "Streetfront", " Lobby",
+            "Pavilion", "Gallery", "Atrium", "District", "Corner", " Avenue",
+        ),
+        (
+            "Onlookers", "Passersby", "Bystanders", "Pedestrian Crowd",
+            "Civilian Gathering", "Plaza Throng", "Public Crowd", "Commuter Crowd",
+            "Spectator Crowd", " Courtyard Gathering", "Concourse Crowd", "Local Throng",
+        ),
+    ),
+}
+
+_GROUP_LOCATION_ANCHOR_STOPWORDS: Set[str] = {
+    "current", "scene", "unspecified", "unknown", "none", "null", "somewhere",
+    "here", "there", "inside", "outside", "interior", "exterior", "room",
+    "area", "zone", "map", "united", "states", "city", "town",
+}
+
 
 class MemoryGraphAndIdentitySystem:
     """Subsystem engine class for Cognition System (`MemoryGraphAndIdentitySystem`)."""
@@ -53892,9 +54711,322 @@ class MemoryGraphAndIdentitySystem:
 
     @staticmethod
     def normalize_npc_group_key(name: str) -> str:
-        """Produces a deterministic snake_case group_key from a group name (e.g. 'Horde of Zombies' -> 'horde_of_zombies')."""
-        raw = re.sub(r"[^a-z0-9]+", "_", (name or "").strip().lower()).strip("_")
-        return (raw[:96] or "collective_group")
+        """
+        Produces a deterministic snake_case group_key from a group name (e.g. 'Horde of Zombies' -> 'horde_of_zombies').
+        SUB-75 Guard: Returns `""` for null/no-group sentinels (`None`, `"None"`, `"null"`, `"N/A"`) so sentinel
+        values never produce a persisted `group_key = "none"`.
+        """
+        if is_null_or_no_group_sentinel(name):
+            return ""
+        raw = re.sub(r"[^a-z0-9]+", "_", str(name or "").strip().lower()).strip("_")
+        return raw[:96]
+
+    @staticmethod
+    def _extract_clean_group_context_stem(
+        preferred_name: str = "",
+        location: str = "",
+        member_names: Optional[Sequence[str]] = None,
+        people_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    ) -> Tuple[str, str]:
+        """
+        Dynamically extracts an optional `(location_stem, thematic_stem)` in clean Title Case
+        without any hardcoded campaign proper nouns.
+        """
+        loc_stem = ""
+        raw_loc = str(location or "").strip()
+        if raw_loc and not is_placeholder_location(raw_loc) and not is_null_or_no_group_sentinel(raw_loc):
+            # Take the most specific local segment (after '—' / '-' / '/') and keep 1-2 clean alphabetic tokens
+            segments = [seg.strip() for seg in re.split(r"\s*(?:—|--|/|->|\|)\s*", raw_loc) if seg.strip()]
+            chosen_seg = segments[-1] if segments else raw_loc
+            chosen_seg = re.sub(r"\([^)]*\)", " ", chosen_seg)
+            words = [
+                w for w in re.findall(r"[A-Za-z][A-Za-z']{2,18}", chosen_seg)
+                if w.lower() not in _GROUP_LOCATION_ANCHOR_STOPWORDS
+            ]
+            if words:
+                loc_stem = " ".join(w[:1].upper() + w[1:] for w in words[:2])
+
+        theme_stem = ""
+        clean_pref = re.sub(r"\s+", " ", str(preferred_name or "").strip()).strip()
+        if clean_pref and not is_generic_placeholder_group_name(clean_pref):
+            t_words = [
+                w for w in re.findall(r"[A-Za-z][A-Za-z']{2,18}", clean_pref)
+                if not is_generic_placeholder_group_name(w)
+                and w.lower() not in ("of", "the", "and", "for", "with", "from", "near", "at", "in")
+            ]
+            if t_words:
+                theme_stem = " ".join(w[:1].upper() + w[1:] for w in t_words[:2])
+
+        if not theme_stem and people_rows and member_names:
+            mem_low = {str(m).strip().lower() for m in member_names if str(m).strip()}
+            role_tokens: List[str] = []
+            for pr in people_rows:
+                if not isinstance(pr, Mapping):
+                    continue
+                p_nm = str(pr.get("name") or "").strip().lower()
+                if p_nm and p_nm in mem_low:
+                    r_txt = str(pr.get("role") or "").strip()
+                    r_txt = re.sub(r"\s+(?:of|at|for)\s+.*$", "", r_txt, flags=re.IGNORECASE).strip()
+                    for rw in re.findall(r"[A-Za-z][A-Za-z']{3,16}", r_txt):
+                        if rw.lower() not in ("protagonist", "present", "character", "person", "affiliated", "associate", "individual"):
+                            role_tokens.append(rw[:1].upper() + rw[1:])
+                            break
+                    if role_tokens:
+                        break
+            if role_tokens:
+                theme_stem = role_tokens[0]
+
+        return loc_stem, theme_stem
+
+    @staticmethod
+    def synthesize_unique_npc_group_name(
+        preferred_name: str = "",
+        collective_type: str = "",
+        member_names: Optional[Sequence[str]] = None,
+        people_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+        location: str = "",
+        disposition: str = "",
+        world_setting: str = "",
+        existing_groups: Optional[Sequence[Mapping[str, Any]]] = None,
+        taken_names: Optional[Iterable[str]] = None,
+        taken_keys: Optional[Iterable[str]] = None,
+        campaign_id: int = 1,
+        rng_fn: Optional[Callable[[int], int]] = None,
+        max_attempts: int = 64,
+    ) -> str:
+        """
+        SUB-75 Multi-Attempt World-Grounded Unique NPC Group Name Synthesizer:
+        - Never returns `"None"`, `"null"`, `"Group"`, `"Collective Group"`, or any generic placeholder.
+        - If `preferred_name` is a valid non-placeholder group name AND not already taken in
+          `existing_groups` / `taken_names` / `taken_keys`, preserves `preferred_name`.
+        - If `preferred_name` is missing, a null/placeholder label (`"None"`, `"Group"`, etc.), OR
+          already taken by another distinct group, iterates across up to `max_attempts` (`64`+)
+          randomized/seeded candidate names until finding an unused `group_name` and `group_key`.
+        """
+        taken_names_low: Set[str] = set()
+        taken_keys_low: Set[str] = set()
+        people_names_low: Set[str] = set()
+
+        for eg in (existing_groups or ()):
+            if not isinstance(eg, Mapping):
+                continue
+            egn = re.sub(r"\s+", " ", str(eg.get("group_name") or "").strip()).strip()
+            egk = str(eg.get("group_key") or "").strip().lower()
+            if egn and not is_null_or_no_group_sentinel(egn):
+                taken_names_low.add(egn.lower())
+                norm_egk = MemoryGraphAndIdentitySystem.normalize_npc_group_key(egn)
+                if norm_egk:
+                    taken_keys_low.add(norm_egk)
+            if egk and not is_null_or_no_group_sentinel(egk):
+                taken_keys_low.add(egk)
+
+        for tn in (taken_names or ()):
+            tn_s = re.sub(r"\s+", " ", str(tn or "").strip()).strip()
+            if tn_s:
+                taken_names_low.add(tn_s.lower())
+                tk_s = MemoryGraphAndIdentitySystem.normalize_npc_group_key(tn_s)
+                if tk_s:
+                    taken_keys_low.add(tk_s)
+
+        for tk in (taken_keys or ()):
+            tk_clean = MemoryGraphAndIdentitySystem.normalize_npc_group_key(str(tk or ""))
+            if tk_clean:
+                taken_keys_low.add(tk_clean)
+
+        for pr in (people_rows or ()):
+            if isinstance(pr, Mapping):
+                p_nm = str(pr.get("name") or "").strip().lower()
+                if p_nm:
+                    people_names_low.add(p_nm)
+        for mn in (member_names or ()):
+            mn_s = str(mn or "").strip().lower()
+            if mn_s:
+                people_names_low.add(mn_s)
+
+        clean_pref = "" if is_null_or_no_group_sentinel(preferred_name) else re.sub(r"\s+", " ", str(preferred_name or "").strip()).strip()
+
+        # Preserve explicit uncollided amorphous civilian "Crowd" (SUB-57 / Session #95 invariant)
+        if clean_pref.lower() == "crowd" and "crowd" not in taken_names_low and "crowd" not in taken_keys_low:
+            return "Crowd"
+
+        if clean_pref and not is_generic_placeholder_group_name(clean_pref):
+            pref_key = MemoryGraphAndIdentitySystem.normalize_npc_group_key(clean_pref)
+            if (
+                pref_key
+                and pref_key not in ("none", "null", "group", "collective_group")
+                and clean_pref.lower() not in taken_names_low
+                and pref_key not in taken_keys_low
+                and clean_pref.lower() not in people_names_low
+            ):
+                return _clip(clean_pref, 160)
+
+        reg = detect_world_name_register(world_setting)
+        if reg not in _GROUP_SYNTH_DESCRIPTORS_BY_REGISTER:
+            reg = "modern"
+
+        mem_list = [str(m).strip() for m in (member_names or ()) if str(m).strip() and not is_null_or_no_group_sentinel(m)]
+        preset = MemoryGraphAndIdentitySystem.infer_collective_group_preset(
+            clean_pref if not is_generic_placeholder_group_name(clean_pref) else "",
+            mem_list,
+        )
+        raw_ctype = str(collective_type or preset.get("collective_type") or "").strip()
+        ctype_title = raw_ctype[:1].upper() + raw_ctype[1:].lower() if raw_ctype else "Group"
+        if ctype_title in _GROUP_SYNTH_ARCHETYPE_POOLS:
+            raw_descs, raw_nouns = _GROUP_SYNTH_ARCHETYPE_POOLS[ctype_title]
+        else:
+            raw_descs = _GROUP_SYNTH_DESCRIPTORS_BY_REGISTER[reg]
+            raw_nouns = _GROUP_SYNTH_PEER_NOUNS_BY_REGISTER[reg]
+
+        descs = tuple(d.strip()[:1].upper() + d.strip()[1:] for d in raw_descs if d.strip())
+        nouns = tuple(n.strip()[:1].upper() + n.strip()[1:] for n in raw_nouns if n.strip())
+        reg_descs = tuple(d.strip()[:1].upper() + d.strip()[1:] for d in _GROUP_SYNTH_DESCRIPTORS_BY_REGISTER[reg] if d.strip())
+
+        loc_stem, theme_stem = MemoryGraphAndIdentitySystem._extract_clean_group_context_stem(
+            preferred_name=clean_pref,
+            location=location,
+            member_names=mem_list,
+            people_rows=people_rows,
+        )
+        members_sig = "|".join(sorted(m.lower() for m in mem_list[:6]))
+        eff_attempts = max(16, int(max_attempts or 64))
+
+        def _draw_rng_idx(bound: int) -> int:
+            try:
+                rv = rng_fn()
+                if isinstance(rv, float) and 0.0 <= rv < 1.0:
+                    return int(rv * bound) % bound
+                return int(rv) % bound
+            except TypeError:
+                return int(rng_fn(bound)) % bound
+
+        for attempt in range(eff_attempts):
+            if callable(rng_fn):
+                d_idx = _draw_rng_idx(len(descs))
+                n_idx = _draw_rng_idx(len(nouns))
+                r_idx = _draw_rng_idx(len(reg_descs))
+                pattern_sel = _draw_rng_idx(4)
+            else:
+                seed = (
+                    f"sub75_grp|{campaign_id}|{reg}|{ctype_title}|{clean_pref.lower()}|"
+                    f"{str(location or '').strip().lower()}|{str(disposition or '').strip().lower()}|"
+                    f"{members_sig}|{attempt}"
+                )
+                digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+                # Advance both indices non-collinearly on every attempt so consecutive retries always explore new pairs
+                d_idx = (int(digest[0:8], 16) + attempt * 7) % len(descs)
+                n_idx = (int(digest[8:16], 16) + attempt * 5) % len(nouns)
+                r_idx = (int(digest[16:24], 16) + attempt * 11) % len(reg_descs)
+                pattern_sel = (int(digest[24:28], 16) + attempt) % 4
+
+            desc_tok = descs[d_idx]
+            noun_tok = nouns[n_idx]
+            reg_tok = reg_descs[r_idx]
+
+            if attempt == 0 and loc_stem and theme_stem and loc_stem.lower() not in noun_tok.lower() and theme_stem.lower() not in noun_tok.lower():
+                candidate = f"{loc_stem} {theme_stem} {noun_tok}"
+            elif pattern_sel == 0 and loc_stem and attempt < 12 and loc_stem.lower() not in noun_tok.lower():
+                candidate = f"{loc_stem} {desc_tok} {noun_tok}" if desc_tok.lower() != loc_stem.lower() else f"{loc_stem} {noun_tok}"
+            elif pattern_sel == 1 and theme_stem and attempt < 16 and theme_stem.lower() not in noun_tok.lower():
+                candidate = f"{desc_tok} {theme_stem} {noun_tok}"
+            elif pattern_sel == 2 and reg_tok.lower() != desc_tok.lower() and reg_tok.lower() not in noun_tok.lower():
+                candidate = f"{reg_tok} {desc_tok} {noun_tok}"
+            else:
+                candidate = f"{desc_tok} {noun_tok}"
+
+            candidate = re.sub(r"\s+", " ", candidate).strip()
+            # Deduplicate adjacent identical words (e.g., "Patrol Patrol" -> "Vanguard Patrol")
+            cand_words = candidate.split(" ")
+            dedup_words: List[str] = []
+            for cw in cand_words:
+                if not dedup_words or dedup_words[-1].lower() != cw.lower():
+                    dedup_words.append(cw)
+            candidate = " ".join(dedup_words).strip()
+            if len(dedup_words) < 2:
+                candidate = f"{reg_tok} {noun_tok}".strip()
+
+            cand_key = MemoryGraphAndIdentitySystem.normalize_npc_group_key(candidate)
+            if (
+                candidate
+                and not is_generic_placeholder_group_name(candidate)
+                and cand_key
+                and cand_key not in ("none", "null", "group", "collective_group")
+                and candidate.lower() not in taken_names_low
+                and cand_key not in taken_keys_low
+                and candidate.lower() not in people_names_low
+            ):
+                return _clip(candidate, 160)
+
+        # Guaranteed collision-free multi-word fallback sweep across full Cartesian product
+        for r_tok in reg_descs:
+            for d_tok in descs:
+                if r_tok.lower() == d_tok.lower():
+                    continue
+                for n_tok in nouns:
+                    cand = f"{r_tok} {d_tok} {n_tok}"
+                    ck = MemoryGraphAndIdentitySystem.normalize_npc_group_key(cand)
+                    if (
+                        ck
+                        and cand.lower() not in taken_names_low
+                        and ck not in taken_keys_low
+                        and cand.lower() not in people_names_low
+                    ):
+                        return _clip(cand, 160)
+
+        salt_digest = hashlib.sha256(f"{campaign_id}|{len(taken_keys_low)}|{location}|{members_sig}".encode("utf-8")).hexdigest()[:6].upper()
+        return f"{reg_descs[0]} {nouns[0]} {salt_digest}"
+
+    @staticmethod
+    def are_npc_groups_compatible_for_merge(
+        existing_group: Mapping[str, Any],
+        incoming_location: str = "",
+        incoming_members: Optional[Sequence[str]] = None,
+        incoming_collective_type: str = "",
+    ) -> bool:
+        """
+        SUB-75 Intentional Co-Located Group Merge vs. Disjoint Collision Detector:
+        Returns True when an incoming group operation referencing an existing group's name/key
+        is updating or joining that SAME group (overlapping named members, or co-located with
+        compatible collective archetype). Returns False when the incoming group is a distinct
+        disjoint collective (different concrete location with zero shared members, or incompatible
+        creature/crowd archetype) whose first-choice name collided and must re-roll a new random name.
+        """
+        if not isinstance(existing_group, Mapping) or not existing_group:
+            return False
+
+        ex_members_low = {
+            str(m).strip().lower()
+            for m in (existing_group.get("member_names") or ())
+            if str(m).strip() and not is_null_or_no_group_sentinel(m)
+        }
+        inc_members_low = {
+            str(m).strip().lower()
+            for m in (incoming_members or ())
+            if str(m).strip() and not is_null_or_no_group_sentinel(m)
+        }
+        if ex_members_low and inc_members_low and (ex_members_low & inc_members_low):
+            return True
+
+        ex_type = str(existing_group.get("collective_type") or "").strip().lower()
+        inc_type = str(incoming_collective_type or "").strip().lower()
+        if ex_type and inc_type and ex_type not in ("group", "collective_group") and inc_type not in ("group", "collective_group"):
+            if (ex_type == "crowd") != (inc_type == "crowd"):
+                return False
+            strict_creature_types = {"horde", "herd", "flock", "swarm", "pack"}
+            if (ex_type in strict_creature_types or inc_type in strict_creature_types) and ex_type != inc_type:
+                return False
+
+        ex_loc = str(existing_group.get("location") or "").strip()
+        inc_loc = str(incoming_location or "").strip()
+        if (
+            ex_loc
+            and inc_loc
+            and not is_placeholder_location(ex_loc)
+            and not is_placeholder_location(inc_loc)
+            and not locations_are_colocated(ex_loc, inc_loc)
+        ):
+            return False
+
+        return True
 
     @staticmethod
     def infer_collective_group_preset(group_name: str, member_names: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -54072,7 +55204,7 @@ class MemoryGraphAndIdentitySystem:
     def group_npcs_into_collective(
         people: Optional[List[Dict[str, Any]]] = None,
         existing_groups: Optional[List[Dict[str, Any]]] = None,
-        group_name: str = "Collective Group",
+        group_name: str = "",
         member_names: Optional[List[str]] = None,
         member_queries: Optional[List[str]] = None,
         unit_count: Optional[int] = None,
@@ -54082,20 +55214,36 @@ class MemoryGraphAndIdentitySystem:
         disposition: str = "",
         current_turn: int = 0,
         people_rows: Optional[List[Dict[str, Any]]] = None,
+        world_setting: str = "",
+        campaign_id: int = 1,
+        force_distinct_group: bool = False,
+        rng_fn: Optional[Callable[[int], int]] = None,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
         """
-    Groups multiple NPCs (or creates a collective swarm/horde/herd/flock unit such as
-    'Horde of Zombies', 'Herd of Cows', 'Flock of Geese') so they make a SINGULAR movement
-    or action decision per turn for optimal performance.
+    Groups multiple NPCs (or creates a collective swarm/horde/herd/flock/squad/peer unit) so they
+    make a SINGULAR movement or action decision per turn for optimal performance.
+    SUB-75 Guarantees:
+      - Never creates a group named `"None"`, `"null"`, `"Group"`, or `"Collective Group"`.
+      - When a proposed name is missing/placeholder OR collides with a disjoint existing group
+        (e.g., at a different location or incompatible archetype with zero shared members),
+        automatically performs multi-attempt random world-grounded name synthesis until an unused
+        `group_name` and `group_key` are selected.
     Returns `(updated_people, updated_groups, group_record)`.
     """
         src_people = people if people is not None else (people_rows or [])
-        clean_gname = (group_name or "Collective Group").strip()
-        gkey = normalize_npc_group_key(clean_gname)
-        raw_queries = member_names if member_names is not None else (member_queries or [])
-        queries_low = [q.strip().lower() for q in raw_queries if q and q.strip()]
+        raw_gname = "" if is_null_or_no_group_sentinel(group_name) else re.sub(r"\s+", " ", str(group_name or "").strip()).strip()
+        is_placeholder_req = is_generic_placeholder_group_name(raw_gname) and raw_gname.lower() != "crowd"
 
-        updated_people: List[Dict[str, Any]] = []
+        raw_queries = member_names if member_names is not None else (member_queries or [])
+        clean_raw_queries = [
+            str(q).strip()
+            for q in raw_queries
+            if q is not None and str(q).strip() and not is_null_or_no_group_sentinel(q)
+        ]
+        queries_low = [q.lower() for q in clean_raw_queries]
+
+        provisional_people: List[Dict[str, Any]] = []
+        matched_indices: List[int] = []
         matched_members: List[str] = []
         inferred_loc = (location or "").strip()
 
@@ -54105,7 +55253,7 @@ class MemoryGraphAndIdentitySystem:
             p_low = p_name.lower()
             p_role = str(p.get("role") or "").strip().lower()
             if p_low in ("narrator", "subconscious") or "protagonist" in p_role:
-                updated_people.append(p)
+                provisional_people.append(p)
                 continue
 
             is_match = False
@@ -54114,38 +55262,116 @@ class MemoryGraphAndIdentitySystem:
                     if q == p_low or q in p_low or q in p_role:
                         is_match = True
                         break
-            elif clean_gname.lower() in p_low or clean_gname.lower() in p_role:
+            elif raw_gname and not is_placeholder_req and (raw_gname.lower() in p_low or raw_gname.lower() in p_role):
                 is_match = True
 
+            idx_here = len(provisional_people)
+            provisional_people.append(p)
             if is_match:
-                p["group_key"] = gkey
+                matched_indices.append(idx_here)
                 matched_members.append(p_name)
                 if not inferred_loc and p.get("location") and not is_placeholder_location(p.get("location")):
                     inferred_loc = str(p.get("location")).strip()
-            updated_people.append(p)
 
-        preset = infer_collective_group_preset(clean_gname, matched_members or raw_queries)
-        c_type = (collective_type or preset["collective_type"]).strip()
-        disp = (disposition or preset["disposition"]).strip()
         final_loc = inferred_loc or "Current Scene"
+        preset_probe = infer_collective_group_preset(
+            raw_gname if not is_placeholder_req else "",
+            matched_members or clean_raw_queries,
+        )
+        provisional_ctype = (collective_type or preset_probe["collective_type"]).strip()
 
+        groups_by_key: Dict[str, Dict[str, Any]] = {}
+        for g in (existing_groups or []):
+            if not isinstance(g, dict):
+                continue
+            eg_name = str(g.get("group_name") or "").strip()
+            eg_key = str(g.get("group_key") or "").strip() or normalize_npc_group_key(eg_name)
+            if eg_key:
+                groups_by_key[eg_key] = dict(g)
+
+        cand_key = normalize_npc_group_key(raw_gname) if (raw_gname and not is_placeholder_req) else ""
+        matched_existing_key = ""
+        if cand_key and cand_key in groups_by_key:
+            matched_existing_key = cand_key
+        elif raw_gname and not is_placeholder_req:
+            for ek, eg in groups_by_key.items():
+                if str(eg.get("group_name") or "").strip().lower() == raw_gname.lower():
+                    matched_existing_key = ek
+                    break
+
+        merge_into_existing = False
+        existing_g: Dict[str, Any] = {}
+        if matched_existing_key and not force_distinct_group:
+            cand_existing = groups_by_key[matched_existing_key]
+            if MemoryGraphAndIdentitySystem.are_npc_groups_compatible_for_merge(
+                existing_group=cand_existing,
+                incoming_location=final_loc,
+                incoming_members=matched_members or clean_raw_queries,
+                incoming_collective_type=provisional_ctype,
+            ):
+                merge_into_existing = True
+                existing_g = cand_existing
+
+        if merge_into_existing:
+            clean_gname = str(existing_g.get("group_name") or raw_gname).strip()
+            gkey = matched_existing_key
+            # Even on an existing group, if its stored name was somehow a legacy placeholder, heal it now!
+            if is_generic_placeholder_group_name(clean_gname) and clean_gname.lower() != "crowd":
+                other_groups = [v for k, v in groups_by_key.items() if k != matched_existing_key]
+                clean_gname = MemoryGraphAndIdentitySystem.synthesize_unique_npc_group_name(
+                    preferred_name="",
+                    collective_type=provisional_ctype,
+                    member_names=list(existing_g.get("member_names") or []) + matched_members,
+                    people_rows=src_people,
+                    location=final_loc,
+                    disposition=disposition or str(existing_g.get("disposition") or ""),
+                    world_setting=world_setting,
+                    existing_groups=other_groups,
+                    campaign_id=campaign_id,
+                    rng_fn=rng_fn,
+                )
+                groups_by_key.pop(matched_existing_key, None)
+                gkey = normalize_npc_group_key(clean_gname)
+                for p in provisional_people:
+                    if str(p.get("group_key") or "") == matched_existing_key:
+                        p["group_key"] = gkey
+        else:
+            # Either a brand-new group, a placeholder/None group name, OR a disjoint name collision -> multi-attempt unique synthesis!
+            clean_gname = MemoryGraphAndIdentitySystem.synthesize_unique_npc_group_name(
+                preferred_name=raw_gname,
+                collective_type=provisional_ctype,
+                member_names=matched_members or clean_raw_queries,
+                people_rows=src_people,
+                location=final_loc,
+                disposition=disposition,
+                world_setting=world_setting,
+                existing_groups=list(groups_by_key.values()),
+                campaign_id=campaign_id,
+                rng_fn=rng_fn,
+            )
+            gkey = normalize_npc_group_key(clean_gname)
+
+        preset = infer_collective_group_preset(clean_gname, matched_members or clean_raw_queries)
+        c_type = (collective_type or existing_g.get("collective_type") or preset["collective_type"]).strip()
+        disp = (disposition or existing_g.get("disposition") or preset["disposition"]).strip()
+
+        updated_people = provisional_people
+        for m_idx in matched_indices:
+            updated_people[m_idx]["group_key"] = gkey
         for p in updated_people:
             if p.get("group_key") == gkey and final_loc:
                 p["location"] = final_loc
 
-        groups_by_key: Dict[str, Dict[str, Any]] = {
-            str(g.get("group_key") or normalize_npc_group_key(str(g.get("group_name") or ""))): dict(g)
-            for g in (existing_groups or [])
-            if isinstance(g, dict)
-        }
-
-        existing_g = groups_by_key.get(gkey, {})
-        prev_members = list(existing_g.get("member_names") or [])
+        prev_members = [
+            str(m).strip()
+            for m in (existing_g.get("member_names") or [])
+            if str(m).strip() and not is_null_or_no_group_sentinel(m)
+        ]
         merged_members: List[str] = []
-        seen_m = set()
-        for m in (prev_members + matched_members + [q for q in raw_queries if q]):
+        seen_m: Set[str] = set()
+        for m in (prev_members + matched_members + clean_raw_queries):
             m_s = str(m).strip()
-            if m_s and m_s.lower() not in seen_m:
+            if m_s and not is_null_or_no_group_sentinel(m_s) and m_s.lower() not in seen_m:
                 merged_members.append(m_s)
                 seen_m.add(m_s.lower())
 
@@ -54409,25 +55635,51 @@ class MemoryGraphAndIdentitySystem:
         src_groups = list(npc_groups if npc_groups is not None else (existing_groups or []))
         dec = dict(outcome if outcome is not None else (decision or {}))
 
-        gkey = str(
-            dec.get("group_key")
-            or (group_row or {}).get("group_key")
-            or normalize_npc_group_key(str(dec.get("group_name") or (group_row or {}).get("group_name") or "collective_group"))
+        raw_dec_gk = "" if is_null_or_no_group_sentinel(dec.get("group_key")) else str(dec.get("group_key") or "").strip()
+        raw_row_gk = "" if is_null_or_no_group_sentinel((group_row or {}).get("group_key")) else str((group_row or {}).get("group_key") or "").strip()
+        raw_dec_gn = "" if is_null_or_no_group_sentinel(dec.get("group_name")) else str(dec.get("group_name") or "").strip()
+        raw_row_gn = "" if is_null_or_no_group_sentinel((group_row or {}).get("group_name")) else str((group_row or {}).get("group_name") or "").strip()
+
+        lookup_gkey = (
+            raw_dec_gk
+            or raw_row_gk
+            or normalize_npc_group_key(raw_dec_gn or raw_row_gn)
         )
         base_group = dict(group_row) if isinstance(group_row, dict) else {}
-        if not base_group:
+        if not base_group and lookup_gkey:
             for eg in src_groups:
-                if isinstance(eg, dict) and str(eg.get("group_key") or "") == gkey:
+                if isinstance(eg, dict) and str(eg.get("group_key") or "") == lookup_gkey:
                     base_group = dict(eg)
                     break
+
+        other_groups = [
+            eg for eg in src_groups
+            if isinstance(eg, dict) and (not lookup_gkey or str(eg.get("group_key") or "") != lookup_gkey)
+        ]
+        cand_gn = raw_dec_gn or raw_row_gn or str(base_group.get("group_name") or "").strip()
+        if not cand_gn or (is_generic_placeholder_group_name(cand_gn) and cand_gn.lower() != "crowd"):
+            cand_gn = MemoryGraphAndIdentitySystem.synthesize_unique_npc_group_name(
+                preferred_name="",
+                collective_type=str(dec.get("collective_type") or base_group.get("collective_type") or ""),
+                member_names=list(dec.get("member_names") or base_group.get("member_names") or []),
+                people_rows=src_people,
+                location=str(dec.get("moved_to_location") or base_group.get("location") or ""),
+                existing_groups=other_groups,
+            )
+        gkey = normalize_npc_group_key(cand_gn) or lookup_gkey
+        old_gkey = lookup_gkey
+
         if not base_group:
             base_group = {
                 "group_key": gkey,
-                "group_name": str(dec.get("group_name") or gkey),
+                "group_name": cand_gn,
                 "collective_type": str(dec.get("collective_type") or "Group"),
                 "member_names": list(dec.get("member_names") or []),
                 "unit_count": max(1, _safe_int(dec.get("unit_count"), 1)),
             }
+        else:
+            base_group["group_key"] = gkey
+            base_group["group_name"] = cand_gn
 
         g_copy = dict(base_group)
         g_copy["last_acted_turn"] = int(current_turn)
@@ -54458,13 +55710,15 @@ class MemoryGraphAndIdentitySystem:
             g_copy["sim_tier"] = "Hibernating"
             g_copy["hibernation_reason"] = "Collective group entered hibernation"
 
+        match_gkeys = {k for k in (gkey, old_gkey) if k}
         updated_people: List[Dict[str, Any]] = []
         for row in src_people:
             p = dict(row)
-            if str(p.get("group_key") or "") == gkey:
+            if str(p.get("group_key") or "") in match_gkeys:
+                p["group_key"] = gkey
                 p["location"] = g_copy.get("location") or p.get("location")
                 p["anchor_location"] = g_copy.get("anchor_location") or p.get("anchor_location")
-                p["current_activity"] = f"[{g_copy.get('group_name', 'Group')}] {action_summary}"[:240]
+                p["current_activity"] = f"[{g_copy.get('group_name', cand_gn)}] {action_summary}"[:240]
                 p["last_acted_turn"] = int(current_turn)
                 p["busy_until_hours"] = 0.0
                 p["current_ongoing_action"] = ""
@@ -54476,21 +55730,26 @@ class MemoryGraphAndIdentitySystem:
         updated_groups: List[Dict[str, Any]] = []
         found = False
         for eg in src_groups:
-            if isinstance(eg, dict) and str(eg.get("group_key") or "") == gkey:
-                updated_groups.append(g_copy)
-                found = True
+            if isinstance(eg, dict) and str(eg.get("group_key") or "") in match_gkeys:
+                if not found:
+                    updated_groups.append(g_copy)
+                    found = True
             elif isinstance(eg, dict):
                 updated_groups.append(dict(eg))
         if not found:
             updated_groups.append(g_copy)
 
         g_op = str(dec.get("group_action_operation") or "maintain").strip().lower()
-        newly_grouped = [str(n).strip() for n in (dec.get("newly_grouped_member_names") or []) if str(n).strip()]
+        newly_grouped = [
+            str(n).strip()
+            for n in (dec.get("newly_grouped_member_names") or [])
+            if str(n).strip() and not is_null_or_no_group_sentinel(n)
+        ]
         if g_op == "merge_nearby" or newly_grouped:
             updated_people, updated_groups, g_copy = group_npcs_into_collective(
                 people=updated_people,
                 existing_groups=updated_groups,
-                group_name=str(g_copy.get("group_name") or gkey),
+                group_name=str(g_copy.get("group_name") or cand_gn),
                 member_names=list(dict.fromkeys((g_copy.get("member_names") or []) + newly_grouped)),
                 location=str(g_copy.get("location") or ""),
                 collective_type=str(g_copy.get("collective_type") or ""),
@@ -54501,7 +55760,7 @@ class MemoryGraphAndIdentitySystem:
         split_names = [
             str(s).strip()
             for s in (dec.get("split_member_names") or dec.get("split_off_member_names") or [])
-            if str(s).strip()
+            if str(s).strip() and not is_null_or_no_group_sentinel(s)
         ]
         if g_op in ("ungroup_all", "dissolve") or bool(dec.get("ungroup_all", False)):
             updated_people, updated_groups, _ = ungroup_npcs_from_collective(
@@ -54525,6 +55784,224 @@ class MemoryGraphAndIdentitySystem:
             "npc_groups": updated_groups,
             "elapsed_hours_used": round(max(0.01, float(player_turn_elapsed_hours or 0.08)), 2),
             "world_clock_hours_advanced": 0.0,
+        }
+
+    @staticmethod
+    def reconcile_and_heal_corrupted_npc_groups(
+        npc_groups: Optional[Sequence[Mapping[str, Any]]] = None,
+        people_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+        world_setting: str = "",
+        campaign_id: int = 1,
+        rng_fn: Optional[Callable[[int], int]] = None,
+    ) -> Dict[str, Any]:
+        """
+        SUB-75 Retroactive Self-Healer for Corrupted `"None"`, `"Group"`, `"Collective Group"`,
+        and Duplicate-Named NPC Groups:
+          1. Purges bogus 0-or-1-member null-sentinel groups (`group_name="None"` / `group_key="none"`)
+             created when a lone NPC emitted `join_or_form_group_name="None"`, restoring that lone NPC
+             to ungrouped individual status (`group_key = ""`).
+          2. Renames every genuine multi-member / multi-unit collective group whose `group_name` or
+             `group_key` is a null sentinel (`"None"`, `"null"`), generic placeholder (`"Group"`,
+             `"Collective Group"`, `"NPC Group"`, `"Unnamed Group"`, etc.), OR collides with an
+             earlier distinct group's name/key — using 64-attempt world-grounded unique name synthesis.
+          3. Atomically remaps `people.group_key` and scrubs `[None]` / `[Group]` / `[Collective: None]`
+             activity prefixes on all member `people` rows, and clears orphaned sentinel `group_key`s.
+        """
+        src_groups = [dict(g) for g in (npc_groups or ()) if isinstance(g, Mapping)]
+        healed_people = [dict(p) for p in (people_rows or ()) if isinstance(p, Mapping)]
+
+        # Index people bound to each raw group_key so we know actual membership counts
+        bound_people_by_gk: Dict[str, List[str]] = {}
+        for p in healed_people:
+            raw_pgk = str(p.get("group_key") or "").strip()
+            p_nm = str(p.get("name") or "").strip()
+            if raw_pgk and p_nm:
+                bound_people_by_gk.setdefault(raw_pgk.lower(), []).append(p_nm)
+
+        healed_groups: List[Dict[str, Any]] = []
+        taken_names_low: Set[str] = set()
+        taken_keys_low: Set[str] = set()
+        key_remap: Dict[str, Tuple[str, str]] = {}  # old_gkey_low -> (new_gkey, new_gname)
+        purged_group_keys: List[str] = []
+        renamed_groups: List[Dict[str, Any]] = []
+
+        # First pass: collect already-valid unique non-placeholder group names/keys so newly healed groups never collide with them!
+        seen_valid_names_first_pass: Set[str] = set()
+        seen_valid_keys_first_pass: Set[str] = set()
+        for g in src_groups:
+            raw_gn = re.sub(r"\s+", " ", str(g.get("group_name") or "").strip()).strip()
+            raw_gk = str(g.get("group_key") or "").strip()
+            is_valid_crowd = raw_gn.lower() == "crowd" and "crowd" not in seen_valid_names_first_pass
+            if (
+                raw_gn
+                and (is_valid_crowd or not is_generic_placeholder_group_name(raw_gn))
+                and not is_null_or_no_group_sentinel(raw_gk or raw_gn)
+            ):
+                norm_k = MemoryGraphAndIdentitySystem.normalize_npc_group_key(raw_gk or raw_gn)
+                if norm_k and raw_gn.lower() not in seen_valid_names_first_pass and norm_k not in seen_valid_keys_first_pass:
+                    seen_valid_names_first_pass.add(raw_gn.lower())
+                    seen_valid_keys_first_pass.add(norm_k)
+
+        for idx, g in enumerate(src_groups):
+            raw_gn = re.sub(r"\s+", " ", str(g.get("group_name") or "").strip()).strip()
+            raw_gk = str(g.get("group_key") or "").strip()
+            raw_gk_low = raw_gk.lower()
+
+            raw_members = g.get("member_names")
+            if isinstance(raw_members, str):
+                try:
+                    raw_members = json.loads(raw_members)
+                except Exception:
+                    raw_members = []
+            clean_members: List[str] = []
+            seen_mem_low: Set[str] = set()
+            for m in (raw_members if isinstance(raw_members, list) else []):
+                ms = str(m or "").strip()
+                if ms and not is_null_or_no_group_sentinel(ms) and ms.lower() not in seen_mem_low:
+                    clean_members.append(ms)
+                    seen_mem_low.add(ms.lower())
+            for bp_nm in bound_people_by_gk.get(raw_gk_low, []):
+                if bp_nm.lower() not in seen_mem_low:
+                    clean_members.append(bp_nm)
+                    seen_mem_low.add(bp_nm.lower())
+
+            raw_cnt = g.get("unit_count") if g.get("unit_count") is not None else g.get("member_count")
+            eff_cnt = max(len(clean_members), _safe_int(raw_cnt, len(clean_members)))
+
+            is_null_grp = is_null_or_no_group_sentinel(raw_gn) and (not raw_gk or is_null_or_no_group_sentinel(raw_gk))
+            # Purge bogus 0-or-1-member "None" artifact created by lone NPC `join_or_form_group_name="None"`
+            if is_null_grp and len(clean_members) <= 1 and eff_cnt <= 1:
+                if raw_gk:
+                    purged_group_keys.append(raw_gk)
+                elif raw_gn:
+                    purged_group_keys.append(raw_gn)
+                continue
+
+            is_crowd_singleton = raw_gn.lower() == "crowd" and "crowd" not in taken_names_low and "crowd" not in taken_keys_low
+            cand_norm_key = MemoryGraphAndIdentitySystem.normalize_npc_group_key(raw_gk or raw_gn)
+            needs_rename = (
+                not raw_gn
+                or (not is_crowd_singleton and is_generic_placeholder_group_name(raw_gn))
+                or is_null_or_no_group_sentinel(raw_gk if raw_gk else raw_gn)
+                or not cand_norm_key
+                or cand_norm_key in ("none", "null", "group", "collective_group")
+                or raw_gn.lower() in taken_names_low
+                or cand_norm_key in taken_keys_low
+            )
+
+            if needs_rename:
+                # Reserve all valid names from other groups plus all names assigned so far in this pass
+                reserved_names = set(seen_valid_names_first_pass) | set(taken_names_low)
+                reserved_keys = set(seen_valid_keys_first_pass) | set(taken_keys_low)
+                new_gn = MemoryGraphAndIdentitySystem.synthesize_unique_npc_group_name(
+                    preferred_name="" if is_generic_placeholder_group_name(raw_gn) else raw_gn,
+                    collective_type=str(g.get("collective_type") or ""),
+                    member_names=clean_members,
+                    people_rows=healed_people,
+                    location=str(g.get("location") or ""),
+                    disposition=str(g.get("disposition") or ""),
+                    world_setting=world_setting,
+                    existing_groups=healed_groups,
+                    taken_names=reserved_names,
+                    taken_keys=reserved_keys,
+                    campaign_id=campaign_id,
+                    rng_fn=rng_fn,
+                )
+                new_gk = MemoryGraphAndIdentitySystem.normalize_npc_group_key(new_gn)
+                renamed_groups.append({
+                    "group_id": g.get("group_id"),
+                    "old_group_key": raw_gk,
+                    "old_group_name": raw_gn,
+                    "new_group_key": new_gk,
+                    "new_group_name": new_gn,
+                })
+                if raw_gk_low:
+                    key_remap[raw_gk_low] = (new_gk, new_gn)
+                if raw_gn:
+                    old_norm = MemoryGraphAndIdentitySystem.normalize_npc_group_key(raw_gn)
+                    if old_norm and old_norm not in key_remap:
+                        key_remap[old_norm] = (new_gk, new_gn)
+            else:
+                new_gn = raw_gn
+                new_gk = cand_norm_key
+
+            taken_names_low.add(new_gn.lower())
+            taken_keys_low.add(new_gk)
+
+            g_updated = dict(g)
+            g_updated["group_name"] = new_gn
+            g_updated["group_key"] = new_gk
+            g_updated["member_names"] = clean_members
+            preset = MemoryGraphAndIdentitySystem.infer_collective_group_preset(new_gn, clean_members)
+            if str(g_updated.get("collective_type") or "").strip().lower() in ("", "none", "null"):
+                g_updated["collective_type"] = preset["collective_type"]
+            healed_groups.append(g_updated)
+
+        surviving_keys_low = {str(g.get("group_key") or "").strip().lower() for g in healed_groups if str(g.get("group_key") or "").strip()}
+        group_by_member_low: Dict[str, Tuple[str, str]] = {}
+        for g in healed_groups:
+            gk_s = str(g.get("group_key") or "").strip()
+            gn_s = str(g.get("group_name") or "").strip()
+            for m_nm in (g.get("member_names") or []):
+                group_by_member_low[str(m_nm).strip().lower()] = (gk_s, gn_s)
+
+        purged_keys_low = {pk.strip().lower() for pk in purged_group_keys if pk.strip()}
+        cleared_orphan_people: List[str] = []
+        remapped_people: List[str] = []
+        corrupted_prefix_re = re.compile(
+            r"^\s*\[(?:Collective:\s*)?(?:None|null|N/A|Group|Collective Group|collective_group|NPC Group|Unnamed Group)\]\s*",
+            flags=re.IGNORECASE,
+        )
+
+        for p in healed_people:
+            p_nm = str(p.get("name") or "").strip()
+            p_low = p_nm.lower()
+            cur_pgk = str(p.get("group_key") or "").strip()
+            cur_pgk_low = cur_pgk.lower()
+
+            if p_low in group_by_member_low:
+                target_gk, target_gn = group_by_member_low[p_low]
+                if cur_pgk != target_gk:
+                    p["group_key"] = target_gk
+                    remapped_people.append(p_nm)
+                for act_field in ("current_activity", "current_ongoing_action"):
+                    act_val = str(p.get(act_field) or "")
+                    if act_val and corrupted_prefix_re.search(act_val):
+                        stripped_act = corrupted_prefix_re.sub("", act_val).strip()
+                        p[act_field] = f"[{target_gn}] {stripped_act}".strip()[:240]
+            elif cur_pgk_low in key_remap:
+                target_gk, target_gn = key_remap[cur_pgk_low]
+                p["group_key"] = target_gk
+                remapped_people.append(p_nm)
+                for act_field in ("current_activity", "current_ongoing_action"):
+                    act_val = str(p.get(act_field) or "")
+                    if act_val and corrupted_prefix_re.search(act_val):
+                        stripped_act = corrupted_prefix_re.sub("", act_val).strip()
+                        p[act_field] = f"[{target_gn}] {stripped_act}".strip()[:240]
+            elif (
+                cur_pgk
+                and (
+                    cur_pgk_low in purged_keys_low
+                    or is_null_or_no_group_sentinel(cur_pgk)
+                    or is_generic_placeholder_group_name(cur_pgk)
+                    or (cur_pgk_low not in surviving_keys_low and cur_pgk_low in ("none", "null", "group", "collective_group"))
+                )
+            ):
+                p["group_key"] = ""
+                cleared_orphan_people.append(p_nm)
+                for act_field in ("current_activity", "current_ongoing_action"):
+                    act_val = str(p.get(act_field) or "")
+                    if act_val and corrupted_prefix_re.search(act_val):
+                        p[act_field] = corrupted_prefix_re.sub("", act_val).strip()[:240]
+
+        return {
+            "npc_groups": healed_groups,
+            "people": healed_people,
+            "renamed_groups": renamed_groups,
+            "purged_group_keys": purged_group_keys,
+            "remapped_people": remapped_people,
+            "cleared_orphan_people": cleared_orphan_people,
+            "did_heal": bool(renamed_groups or purged_group_keys or remapped_people or cleared_orphan_people),
         }
 
     # =========================================================================
@@ -56979,6 +58456,9 @@ is_slowed_npc_due_for_turn = MemoryGraphAndIdentitySystem.is_slowed_npc_due_for_
 filter_actors_for_llm_context_and_sync = MemoryGraphAndIdentitySystem.filter_actors_for_llm_context_and_sync
 classify_npc_simulation_tier = MemoryGraphAndIdentitySystem.classify_npc_simulation_tier
 normalize_npc_group_key = MemoryGraphAndIdentitySystem.normalize_npc_group_key
+synthesize_unique_npc_group_name = MemoryGraphAndIdentitySystem.synthesize_unique_npc_group_name
+are_npc_groups_compatible_for_merge = MemoryGraphAndIdentitySystem.are_npc_groups_compatible_for_merge
+reconcile_and_heal_corrupted_npc_groups = MemoryGraphAndIdentitySystem.reconcile_and_heal_corrupted_npc_groups
 infer_collective_group_preset = MemoryGraphAndIdentitySystem.infer_collective_group_preset
 set_npc_hibernation_state = MemoryGraphAndIdentitySystem.set_npc_hibernation_state
 evaluate_auto_wake_hibernating_npcs = MemoryGraphAndIdentitySystem.evaluate_auto_wake_hibernating_npcs
@@ -62493,6 +63973,54 @@ WORLD_EVENT_ACUTE_DISRUPTION_REGEX = re.compile(
     re.IGNORECASE,
 )
 
+SAPIENT_UNDEAD_OR_SYNTHETIC_OVERRIDE_REGEX = re.compile(
+    r"\b(?:"
+    r"vampire|vampires|nosferatu|lich|liches|archlich|necromancer|death\s+knight|wraith\s+lord|"
+    r"revenant\s+lord|banshee\s+queen|intelligent\s+undead|sapient\s+undead|awakened\s+undead|"
+    r"uplifted|awakened|sentient\s+ai|sapient|android|cyborg|protocol\s+droid|eloquent|mastermind"
+    r")\b",
+    re.IGNORECASE,
+)
+
+SAPIENT_HUMANOID_PROFESSION_REGEX = re.compile(
+    r"\b(?:"
+    r"accountant|clerk|manager|director|detective|officer|police|guard|soldier|mercenary|"
+    r"bandit|cultist|merchant|shopkeeper|bartender|chef|doctor|nurse|surgeon|engineer|"
+    r"scientist|scholar|wizard|mage|priest|cleric|knight|noble|senator|mayor|captain|"
+    r"pilot|driver|conductor|barista|waiter|waitress|receptionist|secretary|lawyer|judge|"
+    r"journalist|actor|actress|director|student|professor|teacher|villager|citizen|resident"
+    r")\b",
+    re.IGNORECASE,
+)
+
+MINDLESS_UNDEAD_CREATURE_REGEX = re.compile(
+    r"\b(?:"
+    r"zombies?|walkers?|shamblers?|biters?|rotters?|feral\s+ghouls?|infected\s+horde|"
+    r"undead\s+horde|undead\s+thralls?|bone\s+thralls?|mindless\s+undead|animated\s+corpses?|"
+    r"plague\s+zombies?|corpse\s+hulks?|skeleton\s+warriors?|skeletons?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+MINDLESS_CONSTRUCT_OR_OOZE_REGEX = re.compile(
+    r"\b(?:"
+    r"oozes?|slimes?|gelatinous\s+cubes?|amoebas?|jell(?:y|ies)|fungal\s+spores?|spore\s+clouds?|"
+    r"mindless\s+constructs?|mindless\s+golems?|flesh\s+golems?|clay\s+golems?|stone\s+golems?|"
+    r"cleaning\s+bots?|maintenance\s+drones?|auto[\-\s]?turrets?|automaton\s+drones?|clockwork\s+thralls?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+COLLECTIVE_FAUNA_OR_VERMIN_REGEX = re.compile(
+    r"\b(?:"
+    r"herd\s+of|flock\s+of|swarm\s+of|murder\s+of\s+crows|school\s+of|"
+    r"pack\s+of\s+(?:wolves|hounds|dogs|coyotes|hyenas|jackals|rats|boars|raptors|beasts)|"
+    r"rats?|wolves|wolf\s+pack|wild\s+dogs?|feral\s+dogs?|boars?|bears?|cattle|cows?|geese|crows?|"
+    r"bats?|spiders?|insects?|locusts?|hornets?|wasps?|ants?|beetles?|vermin|livestock|wildlife"
+    r")\b",
+    re.IGNORECASE,
+)
+
 
 def _parse_structured_needs_dict(npc_row: Mapping[str, Any], routine: Optional[Mapping[str, Any]] = None) -> Dict[str, int]:
     was_slp = bool(
@@ -62588,6 +64116,10 @@ class NPCOrchestrator:
         routines_by_npc: Optional[Mapping[str, Mapping[str, Any]]] = None,
         days_rolled_over: int = 0,
         max_offscreen_background_per_short_turn: int = 6,
+        same_building_stagger_stride: int = 3,
+        known_locations: Optional[Sequence[Mapping[str, Any]]] = None,
+        max_total_npc_calls: Optional[int] = None,
+        max_sub_turns_override: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Inspects the player's world-clock delta `[t_start, t_end]` (`t_end = t_start + player_delta_hours`)
@@ -62622,6 +64154,13 @@ class NPCOrchestrator:
         continuing_ongoing_npcs: List[Dict[str, Any]] = []
         staggered_deferred_npcs: List[Dict[str, Any]] = []
         hibernating_skipped_npcs: List[Dict[str, Any]] = []
+        eff_stride = max(1, _safe_int(same_building_stagger_stride, 3))
+        known_locs_by_low: Dict[str, Mapping[str, Any]] = {
+            str(kl.get("name") or "").strip().lower(): kl
+            for kl in (known_locations or ())
+            if isinstance(kl, Mapping) and str(kl.get("name") or "").strip()
+        }
+        budget_deferred_npcs_count = 0
 
         for raw_npc in (roster or []):
             npc_name = str(raw_npc.get("name") or "").strip()
@@ -62791,25 +64330,59 @@ class NPCOrchestrator:
             )
             is_antag = bool((ant_low and npc_low == ant_low) or "antagonist" in role_low)
             has_pending_transit = bool(pending_dest)
+            pending_transit_to_player = bool(
+                pending_dest
+                and p_loc
+                and (locations_are_colocated(pending_dest, p_loc) or pending_dest.lower() == p_loc.lower())
+            )
+            proximity_tier = NPCOrchestrator.classify_actor_spatial_proximity_tier(
+                actor_location=npc_loc,
+                player_location=p_loc,
+                known_locations_by_name=known_locs_by_low,
+            )
 
-            # Anti-consecutive-turn streak rule for unengaged off-screen NPCs on short/medium deltas:
-            # Most of the time, no unengaged NPC should act several turns in a row; stagger them naturally!
+            # SUB-78 Staggered Turn Resolution for Same-Building, Different-Room (and off-room) NPCs:
+            # Instead of running every off-room NPC inside the player's building on nearly every turn,
+            # rotate off-room actors across `eff_stride` phase cohorts unless an immediate scene/wake/transit override applies.
             seed_hash = int(hashlib.sha256(f"{npc_low}:{current_turn}".encode("utf-8")).hexdigest()[:8], 16)
+            cohort_hash = int(hashlib.sha256(npc_low.encode("utf-8")).hexdigest()[:8], 16)
+            turns_since_last_acted = (current_turn - last_acted_turn) if (last_acted_turn > 0 and current_turn >= last_acted_turn) else eff_stride
+
             if (
                 not is_direct_scene
-                and not has_pending_transit
+                and not pending_transit_to_player
                 and not completed_ongoing_mid_delta
                 and not overdue_daytime_wake
                 and not trapped_sleeping_in_hibernation
-                and delta_h < 1.50
+                and delta_h < 2.00
                 and days_rolled_over < 1
             ):
                 if eff_streak >= 2:
                     def_copy = dict(raw_npc)
                     def_copy["_defer_reason"] = f"streak_dampened({eff_streak})"
+                    def_copy["_proximity_tier"] = proximity_tier
                     staggered_deferred_npcs.append(def_copy)
                     continue
-                if (
+
+                if eff_stride >= 2 and not has_pending_transit:
+                    cohort_slot = cohort_hash % eff_stride
+                    is_cohort_turn = ((current_turn % eff_stride) == cohort_slot)
+                    due_by_stagger = bool(
+                        (last_acted_turn > 0 and turns_since_last_acted >= eff_stride)
+                        or (last_acted_turn <= 0 and is_cohort_turn)
+                        or (
+                            turns_since_last_acted >= max(2, eff_stride - 1)
+                            and is_cohort_turn
+                            and (crossed_boundary or has_need_motivation or is_antag)
+                        )
+                    )
+                    if not due_by_stagger:
+                        def_copy = dict(raw_npc)
+                        def_copy["_defer_reason"] = f"same_building_stagger(stride={eff_stride},slot={cohort_slot})"
+                        def_copy["_proximity_tier"] = proximity_tier
+                        staggered_deferred_npcs.append(def_copy)
+                        continue
+                elif (
                     eff_streak == 1
                     and not crossed_boundary
                     and not has_need_motivation
@@ -62818,6 +64391,7 @@ class NPCOrchestrator:
                 ):
                     def_copy = dict(raw_npc)
                     def_copy["_defer_reason"] = "staggered_cadence"
+                    def_copy["_proximity_tier"] = proximity_tier
                     staggered_deferred_npcs.append(def_copy)
                     continue
 
@@ -62835,17 +64409,24 @@ class NPCOrchestrator:
 
             avail_win_h = round(max(0.02, delta_h - start_offset_h), 3)
             sub_turn_cap = compute_sub_turn_budget_for_window(avail_win_h if days_rolled_over < 1 else max(avail_win_h, 24.0 * days_rolled_over))
+            simple_mind_eval = NPCOrchestrator.classify_simple_mind_entity_or_group(raw_npc, antagonist_name=antagonist_name)
+            if simple_mind_eval["is_simple_mind"]:
+                sub_turn_cap = 1
+            elif max_sub_turns_override is not None and int(max_sub_turns_override) >= 1:
+                sub_turn_cap = min(sub_turn_cap, int(max_sub_turns_override))
 
-            # Priority score for off-screen batch selection on rapid micro-turns
+            # Priority score for off-screen batch selection & adaptive turn-duration call budgeting
             urgency_score = (
-                (100.0 if is_direct_scene else 0.0)
-                + (55.0 if has_pending_transit else 0.0)
+                (120.0 if is_direct_scene else 0.0)
+                + (65.0 if pending_transit_to_player else (45.0 if has_pending_transit else 0.0))
+                + (50.0 if (overdue_daytime_wake or trapped_sleeping_in_hibernation) else 0.0)
                 + (45.0 if completed_ongoing_mid_delta else 0.0)
                 + (38.0 if is_antag else 0.0)
                 + (30.0 if crossed_boundary else 0.0)
                 + (28.0 if has_need_motivation else 0.0)
                 + (15.0 if bool(raw_npc.get("is_important")) else 0.0)
                 + min(35.0, elapsed_since_last_h * 12.0)
+                + min(24.0, max(0, turns_since_last_acted) * 4.0)
                 - (eff_streak * 22.0)
             )
 
@@ -62865,6 +64446,10 @@ class NPCOrchestrator:
             elif orig_tier == "Hibernating":
                 npc_plan["sim_tier"] = "Slowed"
 
+            npc_plan["_proximity_tier"] = proximity_tier
+            npc_plan["_is_direct_scene"] = is_direct_scene
+            npc_plan["_is_simple_mind"] = bool(simple_mind_eval["is_simple_mind"])
+            npc_plan["_simple_mind_archetype"] = simple_mind_eval["mind_archetype"]
             npc_plan["_orchestrator_priority"] = round(urgency_score, 2)
             npc_plan["_orchestrator_mode"] = "parallel_scene" if start_offset_h <= 0.01 else "staggered_offset"
             npc_plan["_start_offset_hours"] = start_offset_h
@@ -62877,7 +64462,15 @@ class NPCOrchestrator:
             npc_plan["last_acted_turn"] = current_turn
             npc_plan["last_acted_hours"] = t_end
 
-            if is_direct_scene or has_pending_transit or completed_ongoing_mid_delta or delta_h >= 0.50 or days_rolled_over >= 1:
+            if (
+                is_direct_scene
+                or pending_transit_to_player
+                or overdue_daytime_wake
+                or trapped_sleeping_in_hibernation
+                or completed_ongoing_mid_delta
+                or delta_h >= 2.00
+                or days_rolled_over >= 1
+            ):
                 immediate_candidates.append(npc_plan)
             else:
                 offscreen_candidates.append(npc_plan)
@@ -62885,14 +64478,35 @@ class NPCOrchestrator:
         offscreen_candidates.sort(
             key=lambda r: (-float(r.get("_orchestrator_priority") or 0.0), str(r.get("name") or ""))
         )
-        selected_offscreen = offscreen_candidates[: max(1, int(max_offscreen_background_per_short_turn))]
-        overflow_offscreen = offscreen_candidates[max(1, int(max_offscreen_background_per_short_turn)) :]
+        eff_offscreen_cap = max(0, int(max_offscreen_background_per_short_turn))
+        selected_offscreen = offscreen_candidates[:eff_offscreen_cap]
+        overflow_offscreen = offscreen_candidates[eff_offscreen_cap:]
         for ov in overflow_offscreen:
             ov_c = dict(ov)
             ov_c["_defer_reason"] = "staggered_batch_rotation"
             staggered_deferred_npcs.append(ov_c)
 
-        scheduled_npcs = immediate_candidates + selected_offscreen
+        combined_candidates = immediate_candidates + selected_offscreen
+        if max_total_npc_calls is not None and int(max_total_npc_calls) >= 0 and len(combined_candidates) > int(max_total_npc_calls):
+            cap_n = int(max_total_npc_calls)
+            combined_candidates.sort(
+                key=lambda r: (
+                    0 if bool(r.get("_is_direct_scene")) else 1,
+                    -float(r.get("_orchestrator_priority") or 0.0),
+                    str(r.get("name") or ""),
+                )
+            )
+            kept = combined_candidates[:cap_n]
+            dropped = combined_candidates[cap_n:]
+            for dp in dropped:
+                dp_c = dict(dp)
+                dp_c["_defer_reason"] = "turn_duration_budget_cap"
+                staggered_deferred_npcs.append(dp_c)
+                budget_deferred_npcs_count += 1
+            scheduled_npcs = kept
+        else:
+            scheduled_npcs = combined_candidates
+
         scheduled_npcs.sort(
             key=lambda r: (float(r.get("_start_offset_hours") or 0.0), -float(r.get("_orchestrator_priority") or 0.0))
         )
@@ -62912,12 +64526,16 @@ class NPCOrchestrator:
             "stats": {
                 "turn_num": int(current_turn),
                 "due_count": len(scheduled_npcs),
+                "due_npcs_individual_count": len(scheduled_npcs),
+                "due_groups_count": 0,
                 "parallel_count": parallel_count,
                 "staggered_count": staggered_count,
                 "continuing_ongoing_count": len(continuing_ongoing_npcs),
                 "staggered_deferred_count": len(staggered_deferred_npcs),
                 "skipped_slowed_count": len(staggered_deferred_npcs),
                 "skipped_hibernating_count": len(hibernating_skipped_npcs),
+                "budget_deferred_count": budget_deferred_npcs_count,
+                "same_building_stagger_stride": eff_stride,
                 "player_delta_hours": delta_h,
             },
         }
@@ -63166,11 +64784,741 @@ class NPCOrchestrator:
         valid.sort(key=lambda c: float(c.get("interruption_offset_hours") or dh))
         return valid[0]
 
+    # ------------------------------------------------------------------
+    # SUB-78: ADAPTIVE TURN-DURATION LLM CALL BUDGET, STAGGERED SAME-BUILDING
+    # RESOLUTION, GROUP CONSOLIDATION/HIBERNATION & SIMPLE-MIND PROMPTS
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def classify_actor_spatial_proximity_tier(
+        actor_location: str,
+        player_location: str,
+        known_locations_by_name: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    ) -> str:
+        """
+        Partitions any NPC or collective group into a spatial proximity tier relative to `player_location`:
+          - `'same_room'`: Co-located in the exact same room/sub-location as the player.
+          - `'same_building_diff_room'`: Inside the same building/carrier/enclosure as the player, but a different room.
+          - `'different_building'`: In another building, mobile carrier, or wilderness cell.
+        """
+        a_loc = str(actor_location or "").strip()
+        p_loc = str(player_location or "").strip()
+        if not p_loc or not a_loc:
+            return "same_building_diff_room"
+        if locations_are_colocated(a_loc, p_loc) or a_loc.lower() == p_loc.lower():
+            return "same_room"
+        p_bldg = extract_building_scope_id_for_location(p_loc, known_locations_by_name=known_locations_by_name)
+        a_bldg = extract_building_scope_id_for_location(a_loc, known_locations_by_name=known_locations_by_name)
+        if (p_bldg and a_bldg and p_bldg == a_bldg) or are_locations_same_building_or_enclosure(a_loc, p_loc):
+            return "same_building_diff_room"
+        return "different_building"
+
+    @staticmethod
+    def compute_adaptive_turn_llm_call_budget(
+        desired_turn_duration_seconds: float = 600.0,
+        elapsed_turn_seconds: float = 0.0,
+        observed_avg_call_seconds: Optional[float] = 15.0,
+        parallel_workers: int = 1,
+        colocated_urgent_count: int = 0,
+        same_building_candidate_count: int = 0,
+        base_stagger_stride: int = 3,
+        urgent_colocated_count: Optional[int] = None,
+        base_same_building_stride: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        SUB-78 Latency-Driven Adaptive LLM Call Budgeter:
+        Computes how many autonomous NPC + collective group LLM calls can run this turn,
+        what same-building stagger stride (`effective_stagger_stride`) to enforce on off-room
+        actors/groups, and whether secondary per-NPC LLM calls (`allow_routine_inference_llm`,
+        `allow_chained_sub_turns`) are permitted so total turn duration targets `desired_turn_duration_seconds`.
+        """
+        target_sec = max(0.0, float(desired_turn_duration_seconds or 0.0))
+        elapsed_sec = max(0.0, float(elapsed_turn_seconds or 0.0))
+        avg_call_sec = max(0.25, float(observed_avg_call_seconds if (observed_avg_call_seconds is not None and float(observed_avg_call_seconds) > 0.0) else 15.0))
+        workers = max(1, int(parallel_workers or 1))
+        eff_urgent = urgent_colocated_count if urgent_colocated_count is not None else colocated_urgent_count
+        eff_base_stride = base_same_building_stride if base_same_building_stride is not None else base_stagger_stride
+        urgent_cnt = max(0, int(eff_urgent or 0))
+        bldg_cnt = max(0, int(same_building_candidate_count or 0))
+        base_stride = max(1, int(eff_base_stride or 3))
+
+        if target_sec <= 0.0:
+            return {
+                "budget_enabled": False,
+                "desired_turn_duration_seconds": 0.0,
+                "elapsed_turn_seconds": round(elapsed_sec, 2),
+                "remaining_npc_budget_seconds": 999999.0,
+                "effective_avg_call_seconds": round(avg_call_sec, 2),
+                "parallel_workers": workers,
+                "max_total_llm_calls": 64,
+                "max_offroom_llm_calls": 32,
+                "effective_stagger_stride": base_stride,
+                "allow_chained_sub_turns": True,
+                "allow_routine_inference_llm": True,
+                "max_sub_turns_cap": 4,
+            }
+
+        raw_rem_sec = max(0.0, target_sec - elapsed_sec)
+        post_npc_reserve = min(30.0, target_sec * 0.08) if raw_rem_sec > avg_call_sec * 1.5 else 0.0
+        rem_sec = max(0.0, raw_rem_sec - post_npc_reserve)
+        raw_capacity = int(math.floor((rem_sec * workers) / avg_call_sec))
+
+        if raw_rem_sec <= avg_call_sec * 0.5:
+            # Already at or beyond target turn duration: allow at most 1 urgent co-located reaction, 0 off-room calls
+            max_total = 1 if urgent_cnt > 0 else 0
+            max_offroom = 0
+        else:
+            max_total = max(1, min(48, raw_capacity))
+            if urgent_cnt > max_total:
+                # Even under tight latency, allow up to min(urgent_cnt, max(max_total, workers)) urgent co-located actors, 0 off-room
+                max_total = min(urgent_cnt, max(max_total, workers))
+                max_offroom = 0
+            else:
+                max_offroom = max(0, max_total - urgent_cnt)
+
+        if max_offroom <= 0:
+            eff_stride = max(base_stride, 8)
+        else:
+            eff_stride = base_stride
+            if bldg_cnt > max_offroom:
+                needed_stride = int(math.ceil(float(bldg_cnt) / float(max(1, max_offroom))))
+                eff_stride = max(eff_stride, min(12, needed_stride))
+            pressure = (elapsed_sec + avg_call_sec * 2.0) / max(1.0, target_sec)
+            if pressure >= 0.85:
+                eff_stride = max(eff_stride, 6)
+            elif pressure >= 0.55 or avg_call_sec >= 30.0:
+                eff_stride = max(eff_stride, 4)
+
+        allow_routine_llm = bool(
+            rem_sec >= avg_call_sec * 2.5
+            and max_total >= (urgent_cnt + 3)
+        )
+        allow_chaining = bool(
+            rem_sec >= avg_call_sec * 3.0
+            and max_total >= max(4, urgent_cnt + 2)
+        )
+        max_sub_cap = 4 if (allow_chaining and rem_sec >= avg_call_sec * 5.0) else (2 if allow_chaining else 1)
+
+        return {
+            "budget_enabled": True,
+            "desired_turn_duration_seconds": round(target_sec, 2),
+            "elapsed_turn_seconds": round(elapsed_sec, 2),
+            "remaining_npc_budget_seconds": round(rem_sec, 2),
+            "effective_avg_call_seconds": round(avg_call_sec, 2),
+            "parallel_workers": workers,
+            "max_total_llm_calls": int(max_total),
+            "max_offroom_llm_calls": int(max_offroom),
+            "effective_stagger_stride": int(eff_stride),
+            "allow_chained_sub_turns": allow_chaining,
+            "allow_routine_inference_llm": allow_routine_llm,
+            "max_sub_turns_cap": int(max_sub_cap),
+        }
+
+    @staticmethod
+    def classify_simple_mind_entity_or_group(
+        entity_or_group: Mapping[str, Any],
+        antagonist_name: str = "",
+    ) -> Dict[str, Any]:
+        """
+        SUB-78 Dynamic Simple-Mind / Non-Sentient Classifier:
+        Identifies entities and collective groups with simple, instinctual, or non-sentient minds
+        (zombies/mindless undead, non-sapient animals/herds/flocks/packs/swarms, oozes, mindless constructs)
+        so they bypass career routine inference, LTM/Age-Tree graph queries, multi-step chaining,
+        chain-of-thought thinking tokens, and 24-field GBNF JSON schemas.
+        Never misclassifies primary antagonists, sapient undead (vampires/liches), uplifted/talking creatures,
+        sapient androids, or human occupational roles.
+        """
+        row = dict(entity_or_group or {})
+        is_group = bool("group_name" in row or "collective_type" in row)
+        name_str = str(row.get("group_name") if is_group else row.get("name") or "").strip()
+        role_str = str(row.get("collective_type") if is_group else row.get("role") or "").strip()
+        desc_str = str(row.get("description") or "").strip()
+        wants_str = str(row.get("backgrounds_and_wants") or "").strip()
+        quirks_str = str(row.get("skills_and_quirks") or "").strip()
+        intel_low = str(row.get("intelligence_tier") or "").strip().lower()
+        ant_low = str(antagonist_name or "").strip().lower()
+
+        if ant_low and name_str and name_str.lower() == ant_low:
+            return {
+                "is_simple_mind": False,
+                "mind_archetype": "sapient",
+                "instinct_label": "",
+                "species_or_kind": role_str or "antagonist",
+                "skip_life_routine_llm": False,
+                "skip_ltm_and_age_tree": False,
+                "force_zero_thinking": False,
+            }
+
+        blob = f"{name_str} {role_str} {desc_str} {wants_str} {quirks_str}".strip()
+        if SAPIENT_UNDEAD_OR_SYNTHETIC_OVERRIDE_REGEX.search(blob):
+            return {
+                "is_simple_mind": False,
+                "mind_archetype": "sapient",
+                "instinct_label": "",
+                "species_or_kind": role_str or "sapient_entity",
+                "skip_life_routine_llm": False,
+                "skip_ltm_and_age_tree": False,
+                "force_zero_thinking": False,
+            }
+
+        # 1. Explicit non-sentient / mindless intelligence_tier tag
+        if intel_low in ("mindless", "instinctual", "animal", "non_sentient", "non-sentient", "feral", "sub_sapient"):
+            arch = (
+                "mindless_undead"
+                if MINDLESS_UNDEAD_CREATURE_REGEX.search(blob)
+                else (
+                    "mindless_construct_or_ooze"
+                    if MINDLESS_CONSTRUCT_OR_OOZE_REGEX.search(blob)
+                    else "non_sapient_animal"
+                )
+            )
+            return {
+                "is_simple_mind": True,
+                "mind_archetype": arch,
+                "instinct_label": "immediate sensory stimulus and survival/feeding instinct",
+                "species_or_kind": role_str or arch,
+                "skip_life_routine_llm": True,
+                "skip_ltm_and_age_tree": True,
+                "force_zero_thinking": True,
+            }
+
+        # 2. Individual entity non-sapient animal check (handles surname false-positives like 'Arthur Fox' safely)
+        if not is_group:
+            sap_ev = classify_entity_sapience_and_species_tier(row)
+            if sap_ev.get("is_non_sapient_animal"):
+                return {
+                    "is_simple_mind": True,
+                    "mind_archetype": "non_sapient_animal",
+                    "instinct_label": f"species-authentic {sap_ev.get('species_noun') or 'animal'} ethology (foraging, scenting, resting, territory/handler proximity)",
+                    "species_or_kind": str(sap_ev.get("species_noun") or "animal"),
+                    "skip_life_routine_llm": True,
+                    "skip_ltm_and_age_tree": True,
+                    "force_zero_thinking": True,
+                }
+
+        has_human_profession = bool(SAPIENT_HUMANOID_PROFESSION_REGEX.search(f"{role_str} {desc_str}"))
+
+        # 3. Mindless undead (zombies, walkers, shamblers, feral ghouls, skeletons, undead hordes)
+        m_undead = MINDLESS_UNDEAD_CREATURE_REGEX.search(blob)
+        if m_undead:
+            return {
+                "is_simple_mind": True,
+                "mind_archetype": "mindless_undead",
+                "instinct_label": "mindless attraction to noise/movement/living prey and shambling territorial drift",
+                "species_or_kind": m_undead.group(0).lower(),
+                "skip_life_routine_llm": True,
+                "skip_ltm_and_age_tree": True,
+                "force_zero_thinking": True,
+            }
+
+        # 4. Mindless constructs, oozes, slimes, cleaning bots, simple drones
+        m_ooze = MINDLESS_CONSTRUCT_OR_OOZE_REGEX.search(blob)
+        if m_ooze and not has_human_profession:
+            return {
+                "is_simple_mind": True,
+                "mind_archetype": "mindless_construct_or_ooze",
+                "instinct_label": "automatic chemotaxis, patrol loop, or mechanical reflex",
+                "species_or_kind": m_ooze.group(0).lower(),
+                "skip_life_routine_llm": True,
+                "skip_ltm_and_age_tree": True,
+                "force_zero_thinking": True,
+            }
+
+        # 5. Collective fauna herds, flocks, insect/rat swarms, and beast packs
+        if is_group and not has_human_profession:
+            ctype_low = role_str.lower()
+            m_fauna = COLLECTIVE_FAUNA_OR_VERMIN_REGEX.search(f"{name_str} {desc_str}")
+            if m_fauna or ctype_low in ("herd", "flock", "swarm"):
+                return {
+                    "is_simple_mind": True,
+                    "mind_archetype": "non_sapient_animal",
+                    "instinct_label": "collective herd/flock/swarm/pack instinct (grazing, flocking, foraging, fleeing, or hunting)",
+                    "species_or_kind": (m_fauna.group(0).lower() if m_fauna else ctype_low or "fauna_collective"),
+                    "skip_life_routine_llm": True,
+                    "skip_ltm_and_age_tree": True,
+                    "force_zero_thinking": True,
+                }
+
+        return {
+            "is_simple_mind": False,
+            "mind_archetype": "sapient",
+            "instinct_label": "",
+            "species_or_kind": role_str or "person",
+            "skip_life_routine_llm": False,
+            "skip_ltm_and_age_tree": False,
+            "force_zero_thinking": False,
+        }
+
+    @staticmethod
+    def build_simple_mind_npc_prompt(
+        npc: Mapping[str, Any],
+        time_24h: str,
+        current_location: str,
+        local_actors: Sequence[str],
+        reachable_locations: Sequence[str],
+        turn_minutes: int,
+        simple_mind_info: Optional[Mapping[str, Any]] = None,
+    ) -> str:
+        """
+        SUB-78 Compact Prompt for Simple-Minded / Non-Sentient Individual Entities (~8 lines vs ~90 lines):
+        Omits biographical lore, career schedules, LTM/Age-Tree blocks, culinary rules, and social etiquette.
+        """
+        sm = dict(simple_mind_info or NPCOrchestrator.classify_simple_mind_entity_or_group(npc))
+        nm = str(npc.get("name") or "Creature").strip()
+        kind = str(sm.get("species_or_kind") or npc.get("role") or "creature").strip()
+        disp = str(npc.get("disposition") or "Neutral").strip()
+        cur_act = _clip(str(npc.get("current_activity") or "Idle"), 110)
+        instinct = str(sm.get("instinct_label") or "immediate physical instinct").strip()
+        nearby_str = ", ".join(list(local_actors)[:5]) if local_actors else "None"
+        exits_str = ", ".join(list(reachable_locations)[:6]) if reachable_locations else current_location
+        return (
+            f"SIMPLE CREATURE ({max(1, int(turn_minutes))}m @ {time_24h})\n"
+            f"Actor: {nm} ({kind}, {disp}) @ {current_location}\n"
+            f"State: {cur_act}\n"
+            f"Nearby: {nearby_str}\n"
+            f"Exits: {exits_str}\n"
+            f"Rule: Act only by {instinct}; no speech or human plans. Output 1 brief 3rd-person sentence JSON."
+        )
+
+    @staticmethod
+    def build_simple_mind_group_prompt(
+        group_row: Mapping[str, Any],
+        time_24h: str,
+        current_location: str,
+        local_actors: Sequence[str],
+        reachable_locations: Sequence[str],
+        turn_minutes: int,
+        simple_mind_info: Optional[Mapping[str, Any]] = None,
+    ) -> str:
+        """
+        SUB-78 Compact Prompt for Simple-Minded / Non-Sentient Collective Groups (~6 lines).
+        """
+        sm = dict(simple_mind_info or NPCOrchestrator.classify_simple_mind_entity_or_group(group_row))
+        g_name = str(group_row.get("group_name") or "Collective").strip()
+        c_type = str(group_row.get("collective_type") or "Swarm").strip()
+        u_cnt = max(1, _safe_int(group_row.get("unit_count") or group_row.get("member_count"), 2))
+        disp = str(group_row.get("disposition") or "Neutral").strip()
+        cur_act = _clip(str(group_row.get("current_activity") or group_row.get("current_collective_action") or "Active"), 110)
+        instinct = str(sm.get("instinct_label") or "collective instinct").strip()
+        nearby_str = ", ".join(list(local_actors)[:5]) if local_actors else "None"
+        exits_str = ", ".join(list(reachable_locations)[:6]) if reachable_locations else current_location
+        return (
+            f"SIMPLE COLLECTIVE ({max(1, int(turn_minutes))}m @ {time_24h})\n"
+            f"Group: {g_name} ({c_type} x{u_cnt}, {disp}) @ {current_location}\n"
+            f"State: {cur_act}\n"
+            f"Nearby: {nearby_str}\n"
+            f"Exits: {exits_str}\n"
+            f"Rule: Act as one unit by {instinct}; no speech. Output 1 brief 3rd-person sentence JSON."
+        )
+
+    @staticmethod
+    def consolidate_and_reconcile_npc_groups(
+        npc_groups: Sequence[Mapping[str, Any]],
+        people_rows: Sequence[Mapping[str, Any]],
+        player_location: str = "",
+        known_locations: Optional[Sequence[Mapping[str, Any]]] = None,
+        max_active_groups_per_location: int = 2,
+    ) -> Dict[str, Any]:
+        """
+        SUB-78 Collective Group Consolidation, Singleton/Orphan Dissolution & Building-Scoped Group Hibernation:
+          1. Prunes deceased or departed named members and dissolves 0-member orphaned groups AND 1-member (`unit_count <= 1`)
+             singleton named-NPC groups so lone NPCs return to staggered individual simulation (`people.group_key = ''`).
+          2. Consolidates redundant co-located splinter groups at the exact same location sharing compatible
+             `(collective_type, disposition_bucket)` when simple-minded/anonymous or when splinter count exceeds
+             `max_active_groups_per_location`.
+          3. Applies building-scoped hibernation (`BUILDING_HIBERNATION_REASON`) to groups in a different building than
+             `player_location`, and wakes building-hibernated groups when the player enters their building!
+        """
+        src_groups = [dict(g) for g in (npc_groups or ()) if isinstance(g, Mapping)]
+        updated_people = [dict(p) for p in (people_rows or ()) if isinstance(p, Mapping)]
+        p_loc = str(player_location or "").strip()
+        known_locs_by_low: Dict[str, Mapping[str, Any]] = {
+            str(kl.get("name") or "").strip().lower(): kl
+            for kl in (known_locations or ())
+            if isinstance(kl, Mapping) and str(kl.get("name") or "").strip()
+        }
+        player_bldg_id = extract_building_scope_id_for_location(p_loc, known_locations_by_name=known_locs_by_low) if p_loc else ""
+
+        people_by_low: Dict[str, Dict[str, Any]] = {}
+        bound_live_by_gk: Dict[str, List[str]] = {}
+        for p in updated_people:
+            nm = str(p.get("name") or "").strip()
+            if not nm:
+                continue
+            people_by_low[nm.lower()] = p
+            gk = normalize_npc_group_key(str(p.get("group_key") or ""))
+            if gk and not is_person_deceased(p):
+                bound_live_by_gk.setdefault(gk, []).append(nm)
+
+        dissolved_group_keys: List[str] = []
+        ungrouped_singleton_people: List[str] = []
+        merged_group_keys: List[str] = []
+        hibernated_diff_building_group_keys: List[str] = []
+        woken_same_building_group_keys: List[str] = []
+
+        cleaned_groups: List[Dict[str, Any]] = []
+        active_valid_gkeys: Set[str] = set()
+        remap_old_gk_to_new_gk: Dict[str, str] = {}
+
+        for g in src_groups:
+            g_name = str(g.get("group_name") or "").strip()
+            g_key = normalize_npc_group_key(str(g.get("group_key") or g_name))
+            if not g_key or is_null_or_no_group_sentinel(g_name) or is_null_or_no_group_sentinel(g_key):
+                if g_key:
+                    dissolved_group_keys.append(g_key)
+                continue
+
+            is_amorphous = is_amorphous_civilian_crowd_group(
+                group_name=g_name,
+                collective_type=str(g.get("collective_type") or ""),
+                description=str(g.get("description") or ""),
+                member_names=g.get("member_names") if isinstance(g.get("member_names"), list) else [],
+            )
+            if is_amorphous or str(g.get("autonomy_tag") or "").strip().upper() == NPC_AUTONOMY_NEVER:
+                g["autonomy_tag"] = NPC_AUTONOMY_NEVER
+                g["is_hibernating"] = True
+                g["sim_tier"] = "Hibernating"
+                cleaned_groups.append(g)
+                active_valid_gkeys.add(g_key)
+                continue
+
+            orig_members = [
+                str(m).strip()
+                for m in (g.get("member_names") or [])
+                if str(m).strip() and not is_null_or_no_group_sentinel(m)
+            ]
+            live_members: List[str] = []
+            seen_lm: Set[str] = set()
+            for m in orig_members:
+                m_low = m.lower()
+                p_row = people_by_low.get(m_low)
+                if p_row is not None:
+                    if is_person_deceased(p_row):
+                        continue
+                    p_gk = normalize_npc_group_key(str(p_row.get("group_key") or ""))
+                    if p_gk and p_gk != g_key:
+                        continue
+                if m_low not in seen_lm:
+                    live_members.append(m)
+                    seen_lm.add(m_low)
+            for bound_nm in bound_live_by_gk.get(g_key, ()):
+                if bound_nm.lower() not in seen_lm:
+                    live_members.append(bound_nm)
+                    seen_lm.add(bound_nm.lower())
+
+            raw_u_cnt = _safe_int(g.get("unit_count") if g.get("unit_count") is not None else g.get("member_count"), len(orig_members) or 1)
+            had_named_roster = len(orig_members) > 0
+            # Recompute unit count so deceased/departed named members decrement named-group size cleanly
+            if had_named_roster and raw_u_cnt <= len(orig_members):
+                eff_u_cnt = len(live_members)
+            else:
+                anonymous_extra = max(0, raw_u_cnt - len(orig_members))
+                eff_u_cnt = len(live_members) + anonymous_extra
+
+            # Dissolve empty groups OR 1-member singleton named groups (`eff_u_cnt <= 1` and `len(live_members) <= 1`)
+            if eff_u_cnt <= 0 or (eff_u_cnt <= 1 and len(live_members) <= 1):
+                dissolved_group_keys.append(g_key)
+                for lm in live_members:
+                    ungrouped_singleton_people.append(lm)
+                continue
+
+            g["group_key"] = g_key
+            g["member_names"] = live_members
+            g["member_count"] = eff_u_cnt
+            g["unit_count"] = eff_u_cnt
+            cleaned_groups.append(g)
+            active_valid_gkeys.add(g_key)
+
+        # Pass 2: Consolidate redundant co-located compatible groups
+        def _disp_bucket(raw_d: str) -> str:
+            dl = str(raw_d or "").strip().lower()
+            if any(k in dl for k in ("hostile", "enemy", "aggressive", "attacking", "feral", "predator")):
+                return "hostile"
+            if any(k in dl for k in ("friendly", "allied", "companion", "loyal", "tamed")):
+                return "friendly"
+            return "neutral"
+
+        loc_bucket_counts: Dict[Tuple[str, str, str], int] = {}
+        for cg in cleaned_groups:
+            if str(cg.get("autonomy_tag") or "").strip().upper() == NPC_AUTONOMY_NEVER:
+                continue
+            bk = (
+                str(cg.get("location") or "").strip().lower(),
+                str(cg.get("collective_type") or "group").strip().lower(),
+                _disp_bucket(str(cg.get("disposition") or "")),
+            )
+            loc_bucket_counts[bk] = loc_bucket_counts.get(bk, 0) + 1
+
+        consolidated_groups: List[Dict[str, Any]] = []
+        primary_by_bucket: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        cap_per_loc = max(1, int(max_active_groups_per_location or 2))
+
+        for cg in cleaned_groups:
+            if str(cg.get("autonomy_tag") or "").strip().upper() == NPC_AUTONOMY_NEVER:
+                consolidated_groups.append(cg)
+                continue
+            g_loc_low = str(cg.get("location") or "").strip().lower()
+            ctype_low = str(cg.get("collective_type") or "group").strip().lower()
+            dbuck = _disp_bucket(str(cg.get("disposition") or ""))
+            bk = (g_loc_low, ctype_low, dbuck)
+            sm_cg = NPCOrchestrator.classify_simple_mind_entity_or_group(cg)
+            should_merge_bucket = bool(
+                g_loc_low
+                and (
+                    sm_cg["is_simple_mind"]
+                    or not cg.get("member_names")
+                    or loc_bucket_counts.get(bk, 0) > cap_per_loc
+                )
+            )
+            if should_merge_bucket and bk in primary_by_bucket:
+                prim = primary_by_bucket[bk]
+                old_gk = str(cg.get("group_key") or "")
+                prim_gk = str(prim.get("group_key") or "")
+                merged_mems = list(prim.get("member_names") or [])
+                seen_pm = {m.lower() for m in merged_mems}
+                added_named = 0
+                for nm_m in (cg.get("member_names") or []):
+                    if nm_m.lower() not in seen_pm:
+                        merged_mems.append(nm_m)
+                        seen_pm.add(nm_m.lower())
+                        added_named += 1
+                anon_cg = max(0, _safe_int(cg.get("unit_count"), 1) - len(cg.get("member_names") or []))
+                new_prim_cnt = max(len(merged_mems), _safe_int(prim.get("unit_count"), 1) + added_named + anon_cg)
+                prim["member_names"] = merged_mems
+                prim["unit_count"] = new_prim_cnt
+                prim["member_count"] = new_prim_cnt
+                if old_gk and prim_gk and old_gk != prim_gk:
+                    remap_old_gk_to_new_gk[old_gk] = prim_gk
+                    merged_group_keys.append(old_gk)
+                    active_valid_gkeys.discard(old_gk)
+                continue
+            if should_merge_bucket:
+                primary_by_bucket[bk] = cg
+            consolidated_groups.append(cg)
+
+        # Pass 3: Building-scoped hibernation & wake-up for collective groups
+        for cg in consolidated_groups:
+            if str(cg.get("autonomy_tag") or "").strip().upper() == NPC_AUTONOMY_NEVER:
+                continue
+            g_loc = str(cg.get("location") or "").strip()
+            g_key = str(cg.get("group_key") or "")
+            hib_reason = str(cg.get("hibernation_reason") or "").strip()
+            was_hib = bool(cg.get("is_hibernating", False) or str(cg.get("sim_tier") or "") == "Hibernating")
+            if player_bldg_id and g_loc:
+                prox_tier = NPCOrchestrator.classify_actor_spatial_proximity_tier(
+                    actor_location=g_loc,
+                    player_location=p_loc,
+                    known_locations_by_name=known_locs_by_low,
+                )
+                if prox_tier == "different_building":
+                    if not was_hib:
+                        cg["is_hibernating"] = True
+                        cg["sim_tier"] = "Hibernating"
+                        cg["hibernation_reason"] = BUILDING_HIBERNATION_REASON
+                        hibernated_diff_building_group_keys.append(g_key)
+                else:
+                    if was_hib and (hib_reason == BUILDING_HIBERNATION_REASON or not hib_reason or "off-screen" in hib_reason.lower() or "collective group entered hibernation" in hib_reason.lower()):
+                        cg["is_hibernating"] = False
+                        cg["sim_tier"] = "Active"
+                        cg["hibernation_reason"] = ""
+                        woken_same_building_group_keys.append(g_key)
+
+        hib_gkeys_now = {
+            str(cg.get("group_key") or "")
+            for cg in consolidated_groups
+            if bool(cg.get("is_hibernating", False))
+        }
+        woken_gkeys_set = set(woken_same_building_group_keys)
+
+        # Sync `people.group_key` and building-hibernation flags on bound members
+        for p in updated_people:
+            p_gk = normalize_npc_group_key(str(p.get("group_key") or ""))
+            if not p_gk:
+                continue
+            if p_gk in remap_old_gk_to_new_gk:
+                p_gk = remap_old_gk_to_new_gk[p_gk]
+                p["group_key"] = p_gk
+            if p_gk not in active_valid_gkeys:
+                p["group_key"] = ""
+                if str(p.get("hibernation_reason") or "").strip() == "Collective group entered hibernation":
+                    p["is_hibernating"] = False
+                    p["sim_tier"] = "Active"
+                    p["hibernation_reason"] = ""
+            elif p_gk in hib_gkeys_now and not is_person_deceased(p):
+                p["is_hibernating"] = True
+                p["sim_tier"] = "Hibernating"
+                if not str(p.get("hibernation_reason") or "").strip():
+                    p["hibernation_reason"] = BUILDING_HIBERNATION_REASON
+            elif p_gk in woken_gkeys_set and not is_person_deceased(p):
+                p["is_hibernating"] = False
+                p["sim_tier"] = "Active"
+                if str(p.get("hibernation_reason") or "").strip() == BUILDING_HIBERNATION_REASON:
+                    p["hibernation_reason"] = ""
+
+        changed = bool(
+            dissolved_group_keys
+            or merged_group_keys
+            or hibernated_diff_building_group_keys
+            or woken_same_building_group_keys
+            or len(consolidated_groups) != len(src_groups)
+        )
+        return {
+            "npc_groups": consolidated_groups,
+            "people": updated_people,
+            "dissolved_group_keys": dissolved_group_keys,
+            "ungrouped_singleton_people": ungrouped_singleton_people,
+            "merged_group_keys": merged_group_keys,
+            "hibernated_diff_building_group_keys": hibernated_diff_building_group_keys,
+            "woken_same_building_group_keys": woken_same_building_group_keys,
+            "changed": changed,
+        }
+
+    @staticmethod
+    def plan_collective_groups_for_clock_delta(
+        npc_groups: Sequence[Mapping[str, Any]],
+        current_turn: int,
+        player_location: str = "",
+        player_input: str = "",
+        player_delta_hours: float = 0.08,
+        days_rolled_over: int = 0,
+        same_building_stagger_stride: int = 3,
+        known_locations: Optional[Sequence[Mapping[str, Any]]] = None,
+        max_group_calls: Optional[int] = None,
+        force_all_active: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        SUB-78 Collective Group Turn Scheduler:
+        Applies spatial proximity tiering (`same_room`, `same_building_diff_room`, `different_building`),
+        same-building different-room staggered rotation (`same_building_stagger_stride`), hibernation filtering,
+        and turn-duration LLM call budgeting to `npc_groups` — and returns accurate group scheduling counts
+        for unified `[due, Slowed skipped, Hib skipped]` telemetry!
+        """
+        p_loc = str(player_location or "").strip()
+        p_in_low = str(player_input or "").strip().lower()
+        delta_h = max(0.02, float(player_delta_hours or 0.08))
+        eff_stride = max(1, _safe_int(same_building_stagger_stride, 3))
+        known_locs_by_low: Dict[str, Mapping[str, Any]] = {
+            str(kl.get("name") or "").strip().lower(): kl
+            for kl in (known_locations or ())
+            if isinstance(kl, Mapping) and str(kl.get("name") or "").strip()
+        }
+
+        scheduled_groups: List[Dict[str, Any]] = []
+        staggered_deferred_groups: List[Dict[str, Any]] = []
+        hibernating_skipped_groups: List[Dict[str, Any]] = []
+        budget_deferred_groups_count = 0
+
+        candidates: List[Dict[str, Any]] = []
+        for raw_g in (npc_groups or ()):
+            if not isinstance(raw_g, Mapping):
+                continue
+            g_name = str(raw_g.get("group_name") or "").strip()
+            g_key = normalize_npc_group_key(str(raw_g.get("group_key") or g_name))
+            if not g_key:
+                continue
+            if (
+                str(raw_g.get("autonomy_tag") or NPC_AUTONOMY_CANDIDATE).strip().upper() != NPC_AUTONOMY_CANDIDATE
+                or is_amorphous_civilian_crowd_group(
+                    group_name=g_name,
+                    collective_type=str(raw_g.get("collective_type") or ""),
+                    description=str(raw_g.get("description") or ""),
+                    member_names=raw_g.get("member_names") if isinstance(raw_g.get("member_names"), list) else [],
+                )
+            ):
+                continue
+
+            is_hib = bool(raw_g.get("is_hibernating", False) or str(raw_g.get("sim_tier") or "") == "Hibernating")
+            if is_hib and not force_all_active and days_rolled_over < 1:
+                hibernating_skipped_groups.append(dict(raw_g))
+                continue
+
+            g_loc = str(raw_g.get("location") or "").strip()
+            prox_tier = NPCOrchestrator.classify_actor_spatial_proximity_tier(
+                actor_location=g_loc,
+                player_location=p_loc,
+                known_locations_by_name=known_locs_by_low,
+            )
+            if prox_tier == "different_building" and p_loc and not force_all_active and days_rolled_over < 1:
+                hib_c = dict(raw_g)
+                hib_c["is_hibernating"] = True
+                hib_c["sim_tier"] = "Hibernating"
+                hibernating_skipped_groups.append(hib_c)
+                continue
+
+            is_colocated = (prox_tier == "same_room")
+            mentioned = bool(p_in_low and g_name and g_name.lower() in p_in_low)
+            is_direct = bool(is_colocated or mentioned or force_all_active)
+            last_turn = _safe_int(raw_g.get("last_acted_turn"), 0)
+            turns_since = (current_turn - last_turn) if (last_turn > 0 and current_turn >= last_turn) else eff_stride
+            cohort_hash = int(hashlib.sha256(g_key.encode("utf-8")).hexdigest()[:8], 16)
+            cohort_slot = cohort_hash % eff_stride
+
+            if not is_direct and eff_stride >= 2 and delta_h < 2.00 and days_rolled_over < 1:
+                is_cohort_turn = ((current_turn % eff_stride) == cohort_slot)
+                due_by_stagger = bool(
+                    (last_turn > 0 and turns_since >= eff_stride)
+                    or (last_turn <= 0 and is_cohort_turn)
+                )
+                if not due_by_stagger:
+                    def_g = dict(raw_g)
+                    def_g["_defer_reason"] = f"same_building_group_stagger(stride={eff_stride},slot={cohort_slot})"
+                    def_g["_proximity_tier"] = prox_tier
+                    staggered_deferred_groups.append(def_g)
+                    continue
+
+            sm_g = NPCOrchestrator.classify_simple_mind_entity_or_group(raw_g)
+            disp_low = str(raw_g.get("disposition") or "").lower()
+            is_hostile = any(k in disp_low for k in ("hostile", "enemy", "aggressive", "attacking", "feral"))
+            prio = (
+                (125.0 if is_direct else 0.0)
+                + (35.0 if is_hostile else 0.0)
+                + min(30.0, max(0, turns_since) * 5.0)
+            )
+            g_plan = dict(raw_g)
+            g_plan["_proximity_tier"] = prox_tier
+            g_plan["_is_direct_scene"] = is_direct
+            g_plan["_is_simple_mind"] = bool(sm_g["is_simple_mind"])
+            g_plan["_simple_mind_archetype"] = sm_g["mind_archetype"]
+            g_plan["_orchestrator_priority"] = round(prio, 2)
+            candidates.append(g_plan)
+
+        candidates.sort(
+            key=lambda g: (
+                0 if bool(g.get("_is_direct_scene")) else 1,
+                -float(g.get("_orchestrator_priority") or 0.0),
+                str(g.get("group_name") or ""),
+            )
+        )
+        if max_group_calls is not None and int(max_group_calls) >= 0 and len(candidates) > int(max_group_calls):
+            cap_g = int(max_group_calls)
+            scheduled_groups = candidates[:cap_g]
+            for ov_g in candidates[cap_g:]:
+                ov_c = dict(ov_g)
+                ov_c["_defer_reason"] = "turn_duration_budget_cap"
+                staggered_deferred_groups.append(ov_c)
+                budget_deferred_groups_count += 1
+        else:
+            scheduled_groups = candidates
+
+        return {
+            "scheduled_groups": scheduled_groups,
+            "staggered_deferred_groups": staggered_deferred_groups,
+            "hibernating_skipped_groups": hibernating_skipped_groups,
+            "budget_deferred_groups_count": budget_deferred_groups_count,
+        }
+
 
 plan_npc_schedule_for_clock_delta = NPCOrchestrator.plan_npc_schedule_for_clock_delta
 detect_npc_player_interruption_candidate = NPCOrchestrator.detect_npc_player_interruption_candidate
 detect_world_event_player_interruption_candidate = NPCOrchestrator.detect_world_event_player_interruption_candidate
 select_earliest_player_interruption = NPCOrchestrator.select_earliest_player_interruption
+classify_actor_spatial_proximity_tier = NPCOrchestrator.classify_actor_spatial_proximity_tier
+compute_adaptive_turn_llm_call_budget = NPCOrchestrator.compute_adaptive_turn_llm_call_budget
+classify_simple_mind_entity_or_group = NPCOrchestrator.classify_simple_mind_entity_or_group
+build_simple_mind_npc_prompt = NPCOrchestrator.build_simple_mind_npc_prompt
+build_simple_mind_group_prompt = NPCOrchestrator.build_simple_mind_group_prompt
+consolidate_and_reconcile_npc_groups = NPCOrchestrator.consolidate_and_reconcile_npc_groups
+plan_collective_groups_for_clock_delta = NPCOrchestrator.plan_collective_groups_for_clock_delta
 
 # =====================================================================
 # [34] COGNITION SYSTEM — eternal_fiction/systems/cognition/epistemic_and_ontic_guard.py (EpistemicPerceptionAndOnticRealitySystem)
@@ -66662,17 +69010,24 @@ class CharacterSingularityAndPhysicalInventorySystem:
                 "significance_tier": explicit_sig or "mundane",
             }
 
-        # 7. Weapons, Tools & Heavy Objects
-        if re.search(r"\b(?:lead\s+ingot|gold\s+bar|iron\s+weight|dumbbell|cinder\s*block|steel\s+plate|heavy\s+parts|scrap\s+iron)\b", blob):
+        # 7. Weapons, Heavy Industrial Equipment, Tools & Heavy Objects
+        if re.search(
+            r"\b(?:lead\s+ingot|gold\s+bar|iron\s+weight|dumbbell|cinder\s*block|steel\s+plate|heavy\s+parts|scrap\s+iron|"
+            r"arc\s+welder|welder|welding\s+rig|hydraulic|pneumatic|chain\s+hoist|hoist|winch|air\s+compressor|compressor|"
+            r"generator|turbine|gearbox|pipe\s+flange|flange|gate\s+valve|valve\s+assembly|i-?beam|steel\s+beam|girder|"
+            r"cable\s+spool|wire\s+spool|coupling|jackhammer|rotary\s+hammer|impact\s+drill|drill\s+press|angle\s+grinder|"
+            r"industrial\s+pump|sump\s+pump|ballast|counterweight|heavy\s+industrial|industrial\s+gear|industrial\s+equipment)\b",
+            blob,
+        ):
             return {
-                "weight_kg": 8.0,
-                "volume_liters": 2.20,
+                "weight_kg": 8.5,
+                "volume_liters": 3.20,
                 "compressibility": 0.0,
                 "is_container": False,
                 "container_max_volume_liters": 0.0,
                 "container_max_weight_kg": 0.0,
-                "structural_fragility": 0.02,
-                "significance_tier": explicit_sig or "mundane",
+                "structural_fragility": 0.03,
+                "significance_tier": explicit_sig or "significant",
             }
         if re.search(r"\b(?:rifle|shotgun|greatsword|warhammer|halberd|chainsaw|sledgehammer)\b", blob):
             return {
@@ -66755,6 +69110,10 @@ class CharacterSingularityAndPhysicalInventorySystem:
         def _default_character_carry_state() -> str:
             if explicit_cs in ("worn", "held", "carried"):
                 return explicit_cs
+            if explicit_cs == "equipped":
+                if any(w in f"{status_low} {holder_raw.lower()}" for w in ("in hand", "right hand", "left hand", "both hands", "holding", "held", "wielding", "gripping")):
+                    return "held"
+                return "worn"
             cat_l = str(item.get("category") or "").lower()
             nm_l = str(item.get("name") or "").lower()
             blob_l = f"{nm_l} {cat_l} {status_low} {holder_raw.lower()}"
@@ -66806,6 +69165,73 @@ class CharacterSingularityAndPhysicalInventorySystem:
                 "carry_state": "inside_container",
             }
 
+        is_reacquired_on_person = any(
+            w in status_low for w in ("picked up", "held in hand", "worn", "equipped on body")
+        )
+        is_explicit_surface_or_dropped = (
+            explicit_cs == "on_surface"
+            or (
+                explicit_cs not in ("worn", "held", "carried", "inside_container")
+                and not is_reacquired_on_person
+                and any(
+                    w in status_low
+                    for w in (
+                        "dropped",
+                        "set down",
+                        "put down",
+                        "on floor",
+                        "on the floor",
+                        "on ground",
+                        "on the ground",
+                        "on surface",
+                        "placed on",
+                        "resting on",
+                        "lying on",
+                        "unloaded",
+                        "dumped",
+                        "discarded on",
+                        "left on",
+                        "left at ",
+                        "spilled across",
+                        "unattended",
+                        "instantiated at",
+                    )
+                )
+            )
+        )
+
+        # SUB-76: If scope is Location_Inventory or status/carry_state explicitly indicates dropped/on_surface
+        # (without an explicit character owner_type or carried/worn/held state), resolve to Location_Inventory
+        # BEFORE checking stale character names in `holder_or_location`!
+        if (
+            (scope_raw == "Location_Inventory" or is_explicit_surface_or_dropped)
+            and explicit_ot != "character"
+            and explicit_cs not in ("worn", "held", "carried", "inside_container")
+            and not is_reacquired_on_person
+        ):
+            eff_loc_from_drop = (
+                loc_map[holder_low]
+                if holder_low in loc_map
+                else (
+                    holder_raw
+                    if (
+                        holder_raw
+                        and holder_low not in people_map
+                        and holder_low not in ("player_inventory", "protagonist", "carried_on_person", "on person", "worn", "held", "self")
+                        and not any(
+                            p_l and (holder_low.startswith(f"{p_l}'s ") or holder_low == f"carried by {p_l}" or holder_low == f"worn by {p_l}")
+                            for p_l in people_map
+                        )
+                    )
+                    else (current_location or "Starting Area")
+                )
+            )
+            return {
+                "owner_type": "location",
+                "owner_id": eff_loc_from_drop,
+                "carry_state": "on_surface",
+            }
+
         # 3. Check if holder_or_location names a specific character
         if holder_low in ("player_inventory", "protagonist", "carried_on_person", "on person", "worn", "held", "self"):
             return {
@@ -66829,7 +69255,7 @@ class CharacterSingularityAndPhysicalInventorySystem:
 
         # 4. Check if holder_or_location or scope points to a location
         if holder_low in loc_map:
-            if scope_raw == "Carried_On_Person" and protagonist_name:
+            if scope_raw == "Carried_On_Person" and protagonist_name and not is_explicit_surface_or_dropped:
                 return {
                     "owner_type": "character",
                     "owner_id": protagonist_name,
@@ -66841,9 +69267,29 @@ class CharacterSingularityAndPhysicalInventorySystem:
                 "carry_state": "on_surface",
             }
         if scope_raw in ("Location_Inventory", "Loft_Workbench_&_Pantry", "Off-Site_Stashes"):
+            eff_loc_owner = (
+                current_location
+                if (protagonist_name and holder_low == protagonist_name.strip().lower() and current_location)
+                else (holder_raw or current_location or "Starting Area")
+            )
             return {
                 "owner_type": "location",
-                "owner_id": holder_raw or current_location or "Starting Area",
+                "owner_id": eff_loc_owner,
+                "carry_state": "on_surface",
+            }
+        if is_explicit_surface_or_dropped and explicit_ot != "character":
+            eff_drop_loc = (
+                loc_map[holder_low]
+                if holder_low in loc_map
+                else (
+                    holder_raw
+                    if (holder_raw and holder_low not in people_map and holder_low not in ("player_inventory", "protagonist", "carried_on_person", "on person", "self"))
+                    else (current_location or "Starting Area")
+                )
+            )
+            return {
+                "owner_type": "location",
+                "owner_id": eff_drop_loc,
                 "carry_state": "on_surface",
             }
 
@@ -67149,6 +69595,8 @@ class CharacterSingularityAndPhysicalInventorySystem:
         carry_capacity_kg: float = 25.0,
         protagonist_name: str = "",
         current_location: str = "",
+        known_people_names: Optional[Set[str]] = None,
+        known_location_names: Optional[Set[str]] = None,
     ) -> Dict[str, Any]:
         """
         Iteratively computes total mass carried/worn by `character_name` (including nested contents inside
@@ -67174,6 +69622,8 @@ class CharacterSingularityAndPhysicalInventorySystem:
                 it,
                 protagonist_name=protagonist_name,
                 current_location=current_location,
+                known_people_names=known_people_names,
+                known_location_names=known_location_names,
                 known_container_names=cont_names,
             )
             if own["owner_type"] == "character" and own["owner_id"].strip().lower() == char_low:
@@ -67609,8 +70059,673 @@ class CharacterSingularityAndPhysicalInventorySystem:
         }
 
     # ------------------------------------------------------------------
-    # 5. LAZY SCENERY SPAWNING & UNATTENDED LOCATION ITEM LIFECYCLE
+    # 5. AUTHORITATIVE HELD-INVENTORY TRANSFERS, CATEGORY BULK DROPS & LAZY SCENERY (SUB-48 / SUB-64 / SUB-76)
     # ------------------------------------------------------------------
+
+    BROAD_UMBRELLA_GEAR_NOUNS: FrozenSet[str] = frozenset({
+        "gear", "item", "items", "equipment", "equipments", "stuff", "thing", "things",
+        "object", "objects", "supply", "supplies", "load", "loads", "cargo", "belonging",
+        "belongings", "loot", "wares", "goods", "inventory", "kit", "apparatus", "paraphernalia",
+    })
+
+    HEAVY_MASS_QUALIFIER_TOKENS: FrozenSet[str] = frozenset({
+        "heavy", "heaviest", "weighty", "massive", "bulky", "encumbering", "overweight",
+        "cumbersome", "ponderous", "oversized", "ton", "tons",
+    })
+
+    INVENTORY_DOMAIN_FACET_CLUSTERS: Dict[str, FrozenSet[str]] = {
+        "industrial": frozenset({
+            "industrial", "machinery", "machine", "machines", "mechanical", "hardware", "hydraulic",
+            "pneumatic", "welder", "welding", "torch", "wrench", "drill", "grinder", "jack", "jackhammer",
+            "hoist", "winch", "compressor", "generator", "turbine", "gearbox", "motor", "engine", "pump",
+            "flange", "flanges", "valve", "valves", "pipe", "pipes", "piping", "conduit", "coupling",
+            "coupler", "spool", "cable", "chain", "rigging", "clamp", "clamps", "bolt", "bolts", "rivet",
+            "rivets", "anvil", "ingot", "ingots", "steel", "iron", "cast-iron", "alloy", "metal", "beam",
+            "i-beam", "girder", "plate", "plates", "rebar", "scaffold", "press", "lathe", "sledgehammer",
+            "crowbar", "chainsaw", "power", "fabrication", "construction", "manufacturing", "foundry",
+            "factory", "engineering", "salvage", "scrap", "parts", "component", "components", "tool", "tools",
+        }),
+        "tool": frozenset({
+            "tool", "tools", "implement", "implements", "utility", "wrench", "hammer", "sledgehammer",
+            "screwdriver", "pliers", "drill", "saw", "chainsaw", "crowbar", "prybar", "welder", "torch",
+            "jack", "hoist", "winch", "clamp", "level", "caliper", "multitool", "multi-tool", "lockpick",
+            "lockpicks", "shovel", "pickaxe", "axe", "hatchet", "broom", "mop", "rake", "trowel", "chisel",
+            "grinder", "solder", "soldering", "meter", "multimeter", "toolbox", "hardware",
+        }),
+        "weapon": frozenset({
+            "weapon", "weapons", "armament", "armaments", "arms", "firearm", "firearms", "gun", "guns",
+            "pistol", "revolver", "handgun", "rifle", "shotgun", "carbine", "smg", "launcher", "ammo",
+            "ammunition", "magazine", "sword", "longsword", "greatsword", "blade", "dagger", "knife",
+            "machete", "katana", "sabre", "spear", "halberd", "warhammer", "mace", "flail", "bow",
+            "crossbow", "baton", "club", "grenade", "explosive", "ordnance",
+        }),
+        "armor": frozenset({
+            "armor", "armour", "plate", "chainmail", "mail", "shield", "helmet", "helm", "gauntlet",
+            "gauntlets", "greaves", "vest", "flak", "kevlar", "ballistic", "exosuit", "exoskeleton",
+        }),
+        "container": frozenset({
+            "container", "containers", "crate", "crates", "barrel", "barrels", "drum", "drums", "box",
+            "boxes", "chest", "trunk", "case", "briefcase", "toolbox", "bag", "duffel", "sack", "canister",
+            "cylinder", "tank", "bucket", "pail", "bin", "tote", "carton",
+        }),
+        "electronics": frozenset({
+            "electronics", "electronic", "device", "devices", "tech", "gadget", "gadgets", "computer",
+            "laptop", "tablet", "phone", "smartphone", "radio", "transceiver", "scanner", "sensor",
+            "camera", "camcorder", "recorder", "battery", "batteries", "server", "drive", "ssd",
+            "circuit", "jammer", "beacon", "drone",
+        }),
+        "medical": frozenset({
+            "medical", "medicine", "medicines", "med", "meds", "medkit", "first-aid", "bandage",
+            "bandages", "gauze", "suture", "syringe", "antiseptic", "antibiotic", "painkiller",
+            "analgesic", "pill", "pills", "tablet", "capsule", "vial", "potion", "elixir", "salve",
+            "splint", "tourniquet", "pharmaceutical", "drug", "drugs",
+        }),
+        "food": frozenset({
+            "food", "foods", "foodstuff", "ration", "rations", "provision", "provisions", "groceries",
+            "produce", "meat", "fruit", "vegetable", "vegetables", "bread", "cheese", "grain", "can",
+            "canned", "spam", "soup", "snack", "snacks", "beverage", "drink", "water", "bottle",
+        }),
+        "material": frozenset({
+            "material", "materials", "resource", "resources", "ore", "ingot", "ingots", "lumber",
+            "timber", "wood", "plank", "planks", "stone", "brick", "bricks", "concrete", "cement",
+            "cinderblock", "sand", "gravel", "metal", "steel", "iron", "copper", "brass", "lead",
+            "titanium", "scrap", "salvage", "raw", "parts", "stock",
+        }),
+        "document": frozenset({
+            "document", "documents", "paper", "papers", "file", "files", "folder", "notebook",
+            "journal", "book", "books", "ledger", "manual", "blueprint", "blueprints", "map",
+            "scroll", "letter", "manifest", "clipboard",
+        }),
+        "attire": frozenset({
+            "attire", "clothing", "clothes", "apparel", "garment", "garments", "outfit", "shirt",
+            "blouse", "tunic", "trousers", "pants", "jeans", "slacks", "shorts", "skirt", "dress",
+            "coat", "jacket", "blazer", "suit", "uniform", "jumpsuit", "robe", "cloak", "sweater",
+            "hoodie", "boots", "shoes", "sneakers", "hat", "cap", "gloves", "scarf", "socks",
+        }),
+    }
+
+    @staticmethod
+    def _stem_inventory_token(tok: str) -> str:
+        t = str(tok or "").strip().lower()
+        if len(t) > 5 and t.endswith("ries"):
+            return t[:-3] + "y"
+        if len(t) > 4 and t.endswith("ies"):
+            return t[:-3] + "y"
+        if len(t) > 4 and t.endswith("xes"):
+            return t[:-2]
+        if len(t) > 4 and t.endswith("ches"):
+            return t[:-2]
+        if len(t) > 4 and t.endswith("shes"):
+            return t[:-2]
+        if len(t) > 3 and t.endswith("s") and not t.endswith(("ss", "us", "is")):
+            return t[:-1]
+        return t
+
+    @staticmethod
+    def parse_umbrella_or_category_drop_label(
+        label_text: str,
+        category_text: str = "",
+        existing_item_names: Optional[Set[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        SUB-76: Deterministically detects whether an item phrase (such as `'Heavy Industrial Gear'`,
+        `'Various Heavy Items'`, `'Industrial Equipment'`, or `'All Heavy Tools'`) is a collective/category
+        umbrella descriptor rather than the canonical name of a single concrete existing item.
+        """
+        clean_lbl = re.sub(r"\s+", " ", str(label_text or "").strip()).strip(" .,;:!?\"'()[]{}")
+        if not clean_lbl:
+            return {"is_umbrella_category_only": False, "selector": None}
+
+        existing_low = {str(n).strip().lower() for n in (existing_item_names or set()) if str(n).strip()}
+        stripped_lbl = re.sub(r"^(?:the|a|an|my|our|some|these|those)\s+", "", clean_lbl, flags=re.IGNORECASE).strip()
+        if clean_lbl.lower() in existing_low or stripped_lbl.lower() in existing_low:
+            return {"is_umbrella_category_only": False, "selector": None}
+
+        raw_tokens = [t.lower() for t in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", f"{clean_lbl} {category_text or ''}")]
+        lbl_tokens = [t.lower() for t in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", stripped_lbl)]
+        if not lbl_tokens:
+            return {"is_umbrella_category_only": False, "selector": None}
+
+        plural_group_cues = {
+            "all", "various", "assorted", "multiple", "several", "many", "every", "everything",
+            "remaining", "excess", "extra", "other", "bulk", "pile", "piles", "quantities", "load", "loads",
+        }
+        plural_domain_nouns = {
+            "tools", "weapons", "firearms", "guns", "arms", "clothes", "garments", "supplies",
+            "provisions", "rations", "medicines", "drugs", "materials", "parts", "components",
+            "machines", "machinery", "electronics", "devices", "containers", "crates", "boxes",
+            "documents", "papers", "books", "metals", "ingots", "pipes", "valves", "flanges",
+        }
+
+        has_umbrella_noun = any(
+            t in CharacterSingularityAndPhysicalInventorySystem.BROAD_UMBRELLA_GEAR_NOUNS
+            for t in lbl_tokens
+        )
+        has_group_quantifier = any(t in plural_group_cues for t in lbl_tokens)
+        ends_plural_domain = lbl_tokens[-1] in plural_domain_nouns
+        has_heavy_cue = any(
+            t in CharacterSingularityAndPhysicalInventorySystem.HEAVY_MASS_QUALIFIER_TOKENS
+            for t in raw_tokens
+        )
+
+        is_umbrella = bool(
+            has_umbrella_noun
+            or has_group_quantifier
+            or (ends_plural_domain and (len(lbl_tokens) <= 3 or has_heavy_cue))
+        )
+        if not is_umbrella:
+            return {"is_umbrella_category_only": False, "selector": None}
+
+        drop_all_non_worn = bool(
+            lbl_tokens in (["everything"], ["all"])
+            or (
+                has_group_quantifier
+                and not has_heavy_cue
+                and all(
+                    t in (plural_group_cues | CharacterSingularityAndPhysicalInventorySystem.BROAD_UMBRELLA_GEAR_NOUNS | {"carried", "held", "my", "our", "the", "of"})
+                    for t in lbl_tokens
+                )
+            )
+        )
+        stop_kw = (
+            plural_group_cues
+            | CharacterSingularityAndPhysicalInventorySystem.HEAVY_MASS_QUALIFIER_TOKENS
+            | {"the", "a", "an", "my", "our", "of", "carried", "held", "on", "in", "at", "scenery", "misc"}
+        )
+        kws: List[str] = []
+        for t in raw_tokens:
+            if len(t) >= 2 and t not in stop_kw and t not in kws:
+                kws.append(t)
+
+        sel_list = normalize_authoritative_category_drop_selectors([{
+            "transfer_action": "drop_to_location",
+            "drop_all_carried_non_worn": drop_all_non_worn,
+            "category_or_domain_keywords": kws,
+            "heavy_items_only": has_heavy_cue,
+            "include_worn_attire": any(t in ("clothes", "clothing", "attire", "garments", "outfit") for t in lbl_tokens),
+        }])
+        if not sel_list:
+            return {"is_umbrella_category_only": False, "selector": None}
+        return {
+            "is_umbrella_category_only": True,
+            "selector": sel_list[0],
+        }
+
+    @staticmethod
+    def collect_character_carried_and_nested_items(
+        character_name: str,
+        all_items: Sequence[Mapping[str, Any]],
+        protagonist_name: str = "",
+        current_location: str = "",
+        known_people_names: Optional[Set[str]] = None,
+        known_location_names: Optional[Set[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        SUB-76: Collects all active items directly carried/held/worn by `character_name` PLUS any items
+        stowed inside containers currently carried by `character_name`, annotated with unit/stack weight
+        and worn-attire protection flags.
+        """
+        char_clean = str(character_name or "").strip()
+        char_low = char_clean.lower()
+        if not char_low:
+            return []
+
+        active_items: List[Dict[str, Any]] = [
+            dict(it)
+            for it in (all_items or [])
+            if isinstance(it, Mapping) and not it.get("is_archived") and _safe_int(it.get("quantity"), 1) > 0
+        ]
+        cont_names = {
+            str(it.get("name") or "").strip()
+            for it in active_items
+            if bool(it.get("is_container"))
+        }
+
+        direct_by_name_low: Dict[str, Tuple[Dict[str, Any], Dict[str, str]]] = {}
+        children_by_cont_low: Dict[str, List[Tuple[Dict[str, Any], Dict[str, str]]]] = {}
+
+        for it in active_items:
+            it_nm = str(it.get("name") or "").strip()
+            if not it_nm:
+                continue
+            own = CharacterSingularityAndPhysicalInventorySystem.resolve_item_universal_ownership(
+                it,
+                protagonist_name=protagonist_name,
+                current_location=current_location,
+                known_people_names=known_people_names,
+                known_location_names=known_location_names,
+                known_container_names=cont_names,
+            )
+            if own["owner_type"] == "character" and own["owner_id"].strip().lower() == char_low:
+                direct_by_name_low[it_nm.lower()] = (it, own)
+            elif own["owner_type"] == "container" and own["owner_id"].strip():
+                children_by_cont_low.setdefault(own["owner_id"].strip().lower(), []).append((it, own))
+
+        entries: List[Dict[str, Any]] = []
+        visited_low: Set[str] = set()
+        # Tuple: (item_dict, own_dict, is_nested, parent_container_name)
+        queue: List[Tuple[Dict[str, Any], Dict[str, str], bool, str]] = [
+            (it, own, False, "") for (it, own) in direct_by_name_low.values()
+        ]
+
+        everyday_worn_rx = re.compile(
+            r"\b(?:shirt|t-?shirt|blouse|tunic|trousers|pants|jeans|slacks|shorts|skirt|dress|"
+            r"underwear|socks|shoes|sneakers|loafers|sandals|heels|boots|coat|jacket|blazer|suit|"
+            r"uniform|jumpsuit|robe|cloak|sweater|hoodie|hat|cap|scarf|gloves|glasses|eyeglasses|"
+            r"spectacles|sunglasses|wristwatch|pocket\s+watch|watch|hollow\s+tooth|ring|locket|necklace)\b",
+            re.IGNORECASE,
+        )
+
+        while queue:
+            cur_it, cur_own, is_nested, parent_cont = queue.pop(0)
+            it_nm = str(cur_it.get("name") or "").strip()
+            if not it_nm or it_nm.lower() in visited_low:
+                continue
+            visited_low.add(it_nm.lower())
+
+            qty = max(1, _safe_int(cur_it.get("quantity"), 1))
+            phys = CharacterSingularityAndPhysicalInventorySystem.infer_item_physical_profile(
+                name=it_nm,
+                category=str(cur_it.get("category") or ""),
+                description=str(cur_it.get("description") or ""),
+                status=str(cur_it.get("status") or ""),
+                is_quest_critical=bool(cur_it.get("is_quest_critical", False)),
+            )
+            unit_w = _safe_float(cur_it.get("weight_kg"), -1.0)
+            if unit_w <= 0.0:
+                unit_w = float(phys["weight_kg"])
+            stack_w = round(unit_w * qty, 4)
+
+            cs = str(cur_own.get("carry_state") or "carried").strip().lower()
+            cat_l = str(cur_it.get("category") or "").strip().lower()
+            is_everyday_worn = bool(
+                not is_nested
+                and cs == "worn"
+                and (cat_l in ("attire", "clothing", "apparel") or bool(everyday_worn_rx.search(it_nm)))
+                and not re.search(r"\b(?:industrial|exosuit|exoskeleton|hydraulic|pneumatic|power\s+armor)\b", f"{it_nm} {cat_l}", re.IGNORECASE)
+            )
+            is_worn_carry_bag = bool(
+                not is_nested
+                and cs == "worn"
+                and (bool(cur_it.get("is_container")) or bool(phys["is_container"]))
+                and bool(re.search(r"\b(?:backpack|rucksack|satchel|pouch|messenger\s+bag|shoulder\s+bag|utility\s+belt|wristwatch|watch|hollow\s+tooth)\b", it_nm, re.IGNORECASE))
+            )
+
+            entries.append({
+                "item": cur_it,
+                "name": it_nm,
+                "carry_state": cs,
+                "quantity": qty,
+                "unit_weight_kg": round(unit_w, 4),
+                "stack_weight_kg": stack_w,
+                "is_container": bool(cur_it.get("is_container")) or bool(phys["is_container"]),
+                "is_nested_in_carried_container": is_nested,
+                "parent_container_name": parent_cont,
+                "is_everyday_worn_attire": is_everyday_worn,
+                "is_worn_carry_bag": is_worn_carry_bag,
+            })
+
+            for ch_it, ch_own in children_by_cont_low.get(it_nm.lower(), []):
+                queue.append((ch_it, ch_own, True, it_nm))
+
+        return entries
+
+    @staticmethod
+    def resolve_canonical_carried_item_match(
+        query_name: str,
+        carried_entries: Sequence[Mapping[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        SUB-76: Resolves an LLM-emitted item name against `carried_entries` via exact case-insensitive,
+        article-stripped, stemmed, or unambiguous high-overlap token matching. Returns None if `query_name`
+        is an umbrella category label or ambiguous across multiple distinct carried items.
+        """
+        q_clean = re.sub(r"\s+", " ", str(query_name or "").strip()).strip(" .,;:!?\"'()[]{}")
+        q_clean = re.sub(r"^(?:the|a|an|my|our|some|this|that)\s+", "", q_clean, flags=re.IGNORECASE).strip()
+        if not q_clean:
+            return None
+        q_low = q_clean.lower()
+
+        for ent in carried_entries:
+            nm = str(ent.get("name") or "").strip()
+            if nm.lower() == q_low:
+                return dict(ent)
+
+        existing_names = {str(ent.get("name") or "").strip() for ent in carried_entries if ent.get("name")}
+        umb = CharacterSingularityAndPhysicalInventorySystem.parse_umbrella_or_category_drop_label(
+            q_clean, existing_item_names=existing_names
+        )
+        if umb.get("is_umbrella_category_only"):
+            return None
+
+        q_toks = [
+            CharacterSingularityAndPhysicalInventorySystem._stem_inventory_token(t)
+            for t in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", q_low)
+            if len(t) >= 2 and t not in ("the", "a", "an", "of", "with")
+        ]
+        if not q_toks:
+            return None
+        q_set = set(q_toks)
+
+        scored: List[Tuple[float, Dict[str, Any]]] = []
+        for ent in carried_entries:
+            nm = str(ent.get("name") or "").strip()
+            nm_toks = [
+                CharacterSingularityAndPhysicalInventorySystem._stem_inventory_token(t)
+                for t in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", nm.lower())
+                if len(t) >= 2 and t not in ("the", "a", "an", "of", "with")
+            ]
+            if not nm_toks:
+                continue
+            nm_set = set(nm_toks)
+            if nm_set == q_set:
+                return dict(ent)
+            inter = q_set.intersection(nm_set)
+            if not inter:
+                continue
+            if q_set.issubset(nm_set) or nm_set.issubset(q_set):
+                jacc = len(inter) / max(1, len(q_set.union(nm_set)))
+                scored.append((0.75 + 0.25 * jacc, dict(ent)))
+            else:
+                jacc = len(inter) / max(1, len(q_set.union(nm_set)))
+                if jacc >= 0.60:
+                    scored.append((jacc, dict(ent)))
+
+        if not scored:
+            return None
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        if len(scored) == 1:
+            return scored[0][1]
+        if scored[0][0] - scored[1][0] >= 0.20:
+            return scored[0][1]
+        return None
+
+    @staticmethod
+    def match_carried_items_for_category_or_bulk_drop(
+        carried_entries: Sequence[Mapping[str, Any]],
+        selector: Mapping[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """
+        SUB-76: Expands a category/domain/weight bulk-drop selector across all carried & nested items:
+          - Protects everyday worn clothing (`is_everyday_worn_attire`) and worn carry bags (`is_worn_carry_bag`)
+            unless `include_worn_attire=True`.
+          - Respects `excluded_item_names`.
+          - Applies physical mass filtering when `heavy_items_only=True` or `min_unit_or_stack_weight_kg` is set
+            (matching items whose single-unit mass `>= 1.5 kg` OR carried stack mass `>= 2.5 kg`).
+          - Expands domain keywords across morphological stems and `INVENTORY_DOMAIN_FACET_CLUSTERS` so category
+            requests like `'heavy industrial gear'`, `'heavy tools'`, or `'weapons'` resolve every matching
+            dynamically generated item regardless of exact item naming.
+        """
+        if not carried_entries or not isinstance(selector, Mapping):
+            return []
+
+        drop_all = bool(selector.get("drop_all_carried_non_worn", False))
+        heavy_only = bool(selector.get("heavy_items_only", False))
+        include_worn = bool(selector.get("include_worn_attire", False))
+        raw_min_wt = selector.get("min_unit_or_stack_weight_kg")
+        explicit_min_wt = _safe_float(raw_min_wt, -1.0) if raw_min_wt is not None else -1.0
+
+        excl_names_low: Set[str] = set()
+        for ex_nm in (selector.get("excluded_item_names") or []):
+            ex_s = str(ex_nm or "").strip()
+            if not ex_s:
+                continue
+            excl_names_low.add(ex_s.lower())
+            resolved_ex = CharacterSingularityAndPhysicalInventorySystem.resolve_canonical_carried_item_match(
+                ex_s, carried_entries
+            )
+            if resolved_ex:
+                excl_names_low.add(str(resolved_ex.get("name") or "").strip().lower())
+
+        raw_kws = [str(k or "").strip().lower() for k in (selector.get("category_or_domain_keywords") or []) if str(k or "").strip()]
+        narrow_domain_kws: List[str] = []
+        for kw in raw_kws:
+            if kw in CharacterSingularityAndPhysicalInventorySystem.HEAVY_MASS_QUALIFIER_TOKENS:
+                heavy_only = True
+                continue
+            if kw in CharacterSingularityAndPhysicalInventorySystem.BROAD_UMBRELLA_GEAR_NOUNS:
+                continue
+            if kw in ("all", "everything", "various", "assorted", "carried", "held"):
+                continue
+            narrow_domain_kws.append(kw)
+
+        expanded_accept_stems: Set[str] = set()
+        matched_facets: Set[str] = set()
+        for d_kw in narrow_domain_kws:
+            d_stem = CharacterSingularityAndPhysicalInventorySystem._stem_inventory_token(d_kw)
+            expanded_accept_stems.add(d_kw)
+            expanded_accept_stems.add(d_stem)
+            for facet_key, facet_vocab in CharacterSingularityAndPhysicalInventorySystem.INVENTORY_DOMAIN_FACET_CLUSTERS.items():
+                facet_stems = {CharacterSingularityAndPhysicalInventorySystem._stem_inventory_token(ft) for ft in facet_vocab}
+                if d_kw == facet_key or d_stem == facet_key or d_kw in facet_vocab or d_stem in facet_stems:
+                    matched_facets.add(facet_key)
+                    for ft in facet_vocab:
+                        expanded_accept_stems.add(ft)
+                        expanded_accept_stems.add(CharacterSingularityAndPhysicalInventorySystem._stem_inventory_token(ft))
+            if "industrial" in matched_facets and heavy_only:
+                # Heavy industrial gear encompasses heavy tools and heavy raw/fabrication hardware
+                for sibling_facet in ("tool", "material"):
+                    for ft in CharacterSingularityAndPhysicalInventorySystem.INVENTORY_DOMAIN_FACET_CLUSTERS[sibling_facet]:
+                        expanded_accept_stems.add(ft)
+                        expanded_accept_stems.add(CharacterSingularityAndPhysicalInventorySystem._stem_inventory_token(ft))
+
+        min_unit_kg = explicit_min_wt if explicit_min_wt > 0.0 else (1.5 if heavy_only else 0.0)
+        min_stack_kg = explicit_min_wt if explicit_min_wt > 0.0 else (2.5 if heavy_only else 0.0)
+
+        if not drop_all and not heavy_only and explicit_min_wt <= 0.0 and not narrow_domain_kws:
+            return []
+
+        matched: List[Dict[str, Any]] = []
+        for ent in carried_entries:
+            nm = str(ent.get("name") or "").strip()
+            if not nm or nm.lower() in excl_names_low:
+                continue
+            if not include_worn and (bool(ent.get("is_everyday_worn_attire")) or bool(ent.get("is_worn_carry_bag"))):
+                continue
+
+            u_wt = _safe_float(ent.get("unit_weight_kg"), 0.35)
+            s_wt = _safe_float(ent.get("stack_weight_kg"), u_wt)
+            if (heavy_only or explicit_min_wt > 0.0) and (u_wt < min_unit_kg and s_wt < min_stack_kg):
+                continue
+
+            if drop_all or not narrow_domain_kws:
+                matched.append(dict(ent))
+                continue
+
+            it_obj = ent.get("item") or {}
+            item_blob = f"{nm} | {it_obj.get('category', '')} | {it_obj.get('description', '')} | {it_obj.get('status', '')}".lower()
+            raw_item_toks = re.findall(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", item_blob)
+            item_tok_and_stems: Set[str] = set()
+            for it_t in raw_item_toks:
+                item_tok_and_stems.add(it_t)
+                item_tok_and_stems.add(CharacterSingularityAndPhysicalInventorySystem._stem_inventory_token(it_t))
+                if "-" in it_t:
+                    for sub_t in it_t.split("-"):
+                        if len(sub_t) >= 2:
+                            item_tok_and_stems.add(sub_t)
+                            item_tok_and_stems.add(CharacterSingularityAndPhysicalInventorySystem._stem_inventory_token(sub_t))
+
+            if item_tok_and_stems.intersection(expanded_accept_stems):
+                matched.append(dict(ent))
+
+        return matched
+
+    @staticmethod
+    def _build_transferred_item_mutation(
+        source_item: Mapping[str, Any],
+        actor_name: str,
+        location_name: str,
+        transfer_action: str,
+        target_container_name: str,
+        quantity_to_transfer: int,
+        existing_items_by_name_low: Dict[str, Dict[str, Any]],
+        current_elapsed_hours: float,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """
+        SUB-76: Produces updated `items` row dicts (respecting `UNIQUE KEY (campaign_id, name)`) for dropping an
+        existing carried/nested item to `location_name` or placing it into `target_container_name`, including
+        full-stack transfers and partial-stack splits.
+        """
+        src = dict(source_item)
+        src_name = str(src.get("name") or "").strip()
+        held_qty = max(1, _safe_int(src.get("quantity"), 1))
+        xfer_qty = held_qty if (quantity_to_transfer <= 0 or quantity_to_transfer >= held_qty) else max(1, int(quantity_to_transfer))
+        is_partial = xfer_qty < held_qty
+
+        phys = CharacterSingularityAndPhysicalInventorySystem.infer_item_physical_profile(
+            name=src_name,
+            category=str(src.get("category") or ""),
+            description=str(src.get("description") or ""),
+            status=str(src.get("status") or ""),
+            is_quest_critical=bool(src.get("is_quest_critical", False)),
+        )
+        unit_wt = _safe_float(src.get("weight_kg"), -1.0)
+        if unit_wt <= 0.0:
+            unit_wt = float(phys["weight_kg"])
+        unit_vol = _safe_float(src.get("volume_liters"), -1.0)
+        if unit_vol <= 0.0:
+            unit_vol = float(phys["volume_liters"])
+        comp_val = _safe_float(src.get("compressibility"), -1.0)
+        if comp_val < 0.0:
+            comp_val = float(phys["compressibility"])
+
+        total_xfer_wt = round(unit_wt * xfer_qty, 3)
+        prev_holder = str(src.get("owner_id") or src.get("holder_or_location") or actor_name).strip() or actor_name
+
+        # Determine destination (`location` vs `container` with SUB-48 volume overflow check)
+        eff_action = "place_in_container" if (transfer_action == "place_in_container" and target_container_name) else "drop_to_location"
+        dest_ot = "location"
+        dest_oid = location_name
+        dest_cs = "on_surface"
+        dest_scope = "Location_Inventory"
+        dest_holder = location_name
+        dest_is_comp = False
+        dest_status = f"Dropped at {location_name}"
+        mutated_rows: List[Dict[str, Any]] = []
+
+        if eff_action == "place_in_container":
+            cont_row = existing_items_by_name_low.get(target_container_name.lower())
+            if cont_row and str(cont_row.get("name") or "").strip().lower() != src_name.lower():
+                canon_cont_nm = str(cont_row.get("name") or target_container_name).strip()
+                existing_children = [
+                    ch for ch in existing_items_by_name_low.values()
+                    if str(ch.get("owner_type") or "").strip().lower() == "container"
+                    and str(ch.get("owner_id") or "").strip().lower() == canon_cont_nm.lower()
+                    and str(ch.get("name") or "").strip().lower() != src_name.lower()
+                    and not ch.get("is_archived")
+                    and _safe_int(ch.get("quantity"), 1) > 0
+                ]
+                cand_for_cont = dict(src)
+                cand_for_cont["quantity"] = xfer_qty
+                cand_for_cont["weight_kg"] = unit_wt
+                cand_for_cont["volume_liters"] = unit_vol
+                cand_for_cont["compressibility"] = comp_val
+                ins_res = CharacterSingularityAndPhysicalInventorySystem.evaluate_container_insertion(
+                    container_item=cont_row,
+                    existing_contents=existing_children,
+                    candidate_item=cand_for_cont,
+                    surrounding_location=location_name,
+                )
+                for sq_ch in (ins_res.get("updated_existing_contents") or []):
+                    if sq_ch.get("is_compressed"):
+                        sq_nm = str(sq_ch.get("name") or "").strip()
+                        if sq_nm and sq_nm.lower() in existing_items_by_name_low:
+                            existing_items_by_name_low[sq_nm.lower()]["is_compressed"] = True
+                            mutated_rows.append(dict(existing_items_by_name_low[sq_nm.lower()]))
+                upd_c = ins_res["updated_candidate_item"]
+                if ins_res.get("fell_out"):
+                    dest_ot = "location"
+                    dest_oid = str(upd_c.get("owner_id") or location_name)
+                    dest_cs = "on_surface"
+                    dest_scope = "Location_Inventory"
+                    dest_holder = dest_oid
+                    dest_is_comp = False
+                    dest_status = str(upd_c.get("status") or f"Fell out onto {location_name}")
+                else:
+                    dest_ot = "container"
+                    dest_oid = canon_cont_nm
+                    dest_cs = "inside_container"
+                    dest_scope = "Container_Stored"
+                    dest_holder = f"Inside {canon_cont_nm}"
+                    dest_is_comp = bool(upd_c.get("is_compressed", False))
+                    dest_status = f"Stowed inside {canon_cont_nm}"
+            else:
+                dest_ot = "container"
+                dest_oid = target_container_name
+                dest_cs = "inside_container"
+                dest_scope = "Container_Stored"
+                dest_holder = f"Inside {target_container_name}"
+                dest_is_comp = False
+                dest_status = f"Stowed inside {target_container_name}"
+
+        if not is_partial:
+            moved = dict(src)
+            moved["quantity"] = held_qty
+            moved["owner_type"] = dest_ot
+            moved["owner_id"] = dest_oid
+            moved["carry_state"] = dest_cs
+            moved["container_scope"] = dest_scope
+            moved["holder_or_location"] = dest_holder
+            moved["status"] = dest_status
+            moved["weight_kg"] = unit_wt
+            moved["volume_liters"] = unit_vol
+            moved["compressibility"] = comp_val
+            moved["is_compressed"] = dest_is_comp
+            moved["previous_location"] = prev_holder
+            moved["last_moved_by"] = actor_name
+            moved["unattended_since_hours"] = float(current_elapsed_hours) if dest_ot == "location" else -1.0
+            moved["is_archived"] = False
+            existing_items_by_name_low[src_name.lower()] = moved
+            mutated_rows.append(moved)
+        else:
+            rem_qty = held_qty - xfer_qty
+            rem_row = dict(src)
+            rem_row["quantity"] = rem_qty
+            rem_row["weight_kg"] = unit_wt
+            rem_row["volume_liters"] = unit_vol
+            rem_row["compressibility"] = comp_val
+            existing_items_by_name_low[src_name.lower()] = rem_row
+            mutated_rows.append(rem_row)
+
+            split_suffix = f"(In {dest_oid})" if dest_ot == "container" else f"(At {dest_oid})"
+            split_name = _clip(f"{src_name} {split_suffix}", 124)
+            existing_split = existing_items_by_name_low.get(split_name.lower())
+            prev_split_qty = _safe_int(existing_split.get("quantity"), 0) if (existing_split and not existing_split.get("is_archived")) else 0
+            dropped_row = dict(existing_split or src)
+            dropped_row.pop("item_id", None)
+            dropped_row["name"] = split_name
+            dropped_row["quantity"] = prev_split_qty + xfer_qty
+            dropped_row["owner_type"] = dest_ot
+            dropped_row["owner_id"] = dest_oid
+            dropped_row["carry_state"] = dest_cs
+            dropped_row["container_scope"] = dest_scope
+            dropped_row["holder_or_location"] = dest_holder
+            dropped_row["status"] = dest_status
+            dropped_row["weight_kg"] = unit_wt
+            dropped_row["volume_liters"] = unit_vol
+            dropped_row["compressibility"] = comp_val
+            dropped_row["is_compressed"] = dest_is_comp
+            dropped_row["previous_location"] = prev_holder
+            dropped_row["last_moved_by"] = actor_name
+            dropped_row["unattended_since_hours"] = float(current_elapsed_hours) if dest_ot == "location" else -1.0
+            dropped_row["is_archived"] = False
+            existing_items_by_name_low[split_name.lower()] = dropped_row
+            mutated_rows.append(dropped_row)
+
+        event = {
+            "item_name": src_name,
+            "quantity_transferred": xfer_qty,
+            "step_1_spawned_into": None,
+            "step_2_transferred_to": f"{dest_ot}:{dest_oid}",
+            "pickup_blocked_too_heavy": False,
+            "weight_kg": total_xfer_wt,
+            "message": (
+                f"{actor_name} dropped {xfer_qty}x '{src_name}' ({total_xfer_wt:.3g} kg) at '{dest_oid}'."
+                if dest_ot == "location"
+                else f"{actor_name} stowed {xfer_qty}x '{src_name}' ({total_xfer_wt:.3g} kg) inside '{dest_oid}'."
+            ),
+        }
+        return mutated_rows, event
 
     @staticmethod
     def detect_and_lazy_spawn_interacted_scenery(
@@ -67623,43 +70738,223 @@ class CharacterSingularityAndPhysicalInventorySystem:
         current_elapsed_hours: float = 0.0,
         authoritative_interactions: Optional[Sequence[Any]] = None,
         llm_authoritative: bool = False,
+        authoritative_held_transfers: Optional[Sequence[Any]] = None,
+        authoritative_category_selectors: Optional[Sequence[Any]] = None,
+        known_people_names: Optional[Set[str]] = None,
+        known_location_names: Optional[Set[str]] = None,
     ) -> Dict[str, Any]:
         """
-        Lazy Scenery Instantiation (SUB-48 + SUB-64 Authoritative Focused LLM Boundary):
-          - When `llm_authoritative=True`, iterates ONLY `normalize_authoritative_scenery_interactions(authoritative_interactions)`.
-            An empty `[]` returns `0` spawns immediately with ZERO prose-regex scanning, while dynamic world objects
-            (not restricted to any static regex word list) instantiate with deterministic mass/volume/lift physics.
+        Authoritative Held-Inventory Transfer, Category Bulk Drop & Lazy Scenery Engine (SUB-48 + SUB-64 + SUB-76):
+          - When `llm_authoritative=True`, executes strictly from structured LLM payloads
+            (`authoritative_held_transfers`, `authoritative_category_selectors`, `authoritative_interactions`)
+            with ZERO prose-regex scanning:
+              1. Drops/stows exact carried or nested items from `authoritative_held_transfers` (promoting any
+                 umbrella category phrase into `category_selectors`).
+              2. Executes `authoritative_interactions` on EXISTING carried/location/container items (`drop_to_location`,
+                 `place_in_container`, `pick_up_and_acquire`) instead of skipping items already in `existing_items`,
+                 and promotes umbrella `drop_to_location` labels into `category_selectors` rather than spawning fake scenery.
+              3. Expands `authoritative_category_selectors` across all matching carried/nested items so category-level
+                 prompts (`'drop the heavy industrial gear'`, `'drop the various heavy items'`) transfer every concrete
+                 matching item onto `location_name` (or into `target_container_name`).
+              4. Lazy-spawns newly interacted concrete physical room scenery objects with deterministic mass/volume physics.
           - When `llm_authoritative=False` (offline direct unit calls), uses bounded offline scenery profiles.
         """
         act_txt = str(action_text or "").strip()
         loc_clean = str(location_name or "Current Location").strip() or "Current Location"
         actor_clean = str(actor_name or "Protagonist").strip() or "Protagonist"
 
-        existing_names_low = {
-            str(it.get("name") or "").strip().lower()
-            for it in (existing_items or [])
-            if isinstance(it, dict) and not it.get("is_archived") and _safe_int(it.get("quantity"), 1) > 0
-        }
+        existing_items_by_name_low: Dict[str, Dict[str, Any]] = {}
+        for it in (existing_items or []):
+            if isinstance(it, Mapping) and not it.get("is_archived") and _safe_int(it.get("quantity"), 1) > 0:
+                it_nm_k = str(it.get("name") or "").strip()
+                if it_nm_k:
+                    existing_items_by_name_low[it_nm_k.lower()] = dict(it)
+
+        existing_names_low: Set[str] = set(existing_items_by_name_low.keys())
+        existing_canon_names: Set[str] = {str(v.get("name") or "").strip() for v in existing_items_by_name_low.values()}
         max_lift_kg = max(10.0, _safe_float(actor_carry_capacity_kg, 25.0) * 2.0)
         cur_w = max(0.0, _safe_float(actor_current_weight_kg, 0.0))
 
         spawned_items: List[Dict[str, Any]] = []
+        transferred_by_name_low: Dict[str, Dict[str, Any]] = {}
         transitions: List[Dict[str, Any]] = []
 
         if llm_authoritative:
             norm_interactions = normalize_authoritative_scenery_interactions(authoritative_interactions)
-            if not norm_interactions:
+            norm_held_transfers = normalize_authoritative_held_inventory_transfers(authoritative_held_transfers)
+            norm_cat_selectors = list(normalize_authoritative_category_drop_selectors(authoritative_category_selectors))
+
+            if not norm_interactions and not norm_held_transfers and not norm_cat_selectors:
                 return {
                     "spawned_items": [],
+                    "transferred_existing_items": [],
                     "transition_events": [],
                 }
+
+            carried_entries = CharacterSingularityAndPhysicalInventorySystem.collect_character_carried_and_nested_items(
+                character_name=actor_clean,
+                all_items=list(existing_items_by_name_low.values()),
+                protagonist_name=actor_clean,
+                current_location=loc_clean,
+                known_people_names=known_people_names,
+                known_location_names=known_location_names,
+            )
+            already_dropped_source_low: Set[str] = set()
+
+            def _apply_carried_entry_transfer(
+                ent: Mapping[str, Any],
+                action_kind: str,
+                tgt_container: str,
+                qty_req: int,
+            ) -> None:
+                nonlocal cur_w
+                src_nm = str(ent.get("name") or "").strip()
+                if not src_nm or src_nm.lower() in already_dropped_source_low:
+                    return
+                live_src = existing_items_by_name_low.get(src_nm.lower())
+                if not live_src:
+                    return
+                mut_rows, ev = CharacterSingularityAndPhysicalInventorySystem._build_transferred_item_mutation(
+                    source_item=live_src,
+                    actor_name=actor_clean,
+                    location_name=loc_clean,
+                    transfer_action=action_kind,
+                    target_container_name=tgt_container,
+                    quantity_to_transfer=qty_req,
+                    existing_items_by_name_low=existing_items_by_name_low,
+                    current_elapsed_hours=current_elapsed_hours,
+                )
+                already_dropped_source_low.add(src_nm.lower())
+                # Reduce actor's active carried mass if dropped to location or placed into a non-carried container
+                dest_tag = str(ev.get("step_2_transferred_to") or "")
+                moved_to_carried_cont = False
+                if dest_tag.startswith("container:"):
+                    c_nm_dest = dest_tag.split(":", 1)[1].strip().lower()
+                    moved_to_carried_cont = any(
+                        str(ce.get("name") or "").strip().lower() == c_nm_dest and str(ce.get("name") or "").strip().lower() not in already_dropped_source_low
+                        for ce in carried_entries
+                    )
+                if not moved_to_carried_cont:
+                    cur_w = max(0.0, cur_w - _safe_float(ev.get("weight_kg"), 0.0))
+                for mr in mut_rows:
+                    mr_nm = str(mr.get("name") or "").strip()
+                    if mr_nm:
+                        transferred_by_name_low[mr_nm.lower()] = mr
+                        existing_names_low.add(mr_nm.lower())
+                transitions.append(ev)
+
+            # Pass A: Explicit `authoritative_held_transfers`
+            for tr_spec in norm_held_transfers:
+                q_nm = str(tr_spec.get("item_name") or "").strip()
+                act_k = str(tr_spec.get("transfer_action") or "drop_to_location")
+                tgt_c = str(tr_spec.get("target_container_name") or "").strip()
+                q_cnt = _safe_int(tr_spec.get("quantity_to_transfer"), 0)
+                matched_ent = CharacterSingularityAndPhysicalInventorySystem.resolve_canonical_carried_item_match(
+                    q_nm, carried_entries
+                )
+                if matched_ent is not None:
+                    _apply_carried_entry_transfer(matched_ent, act_k, tgt_c, q_cnt)
+                else:
+                    umb_tr = CharacterSingularityAndPhysicalInventorySystem.parse_umbrella_or_category_drop_label(
+                        q_nm, existing_item_names=existing_canon_names
+                    )
+                    if umb_tr.get("is_umbrella_category_only") and isinstance(umb_tr.get("selector"), dict):
+                        promoted_sel = dict(umb_tr["selector"])
+                        promoted_sel["transfer_action"] = act_k
+                        promoted_sel["target_container_name"] = tgt_c
+                        norm_cat_selectors.append(promoted_sel)
+
+            # Pass B: `authoritative_interactions` (handle existing items first; lazy-spawn only genuine new scenery)
             for it_spec in norm_interactions:
                 canon_label = str(it_spec["object_name"]).strip()
                 cat_label = str(it_spec.get("category") or "Scenery").strip() or "Scenery"
                 kind = str(it_spec.get("interaction_kind") or "inspect_in_place")
+                tgt_cont = str(it_spec.get("target_container_name") or "").strip()
                 qty = max(1, _safe_int(it_spec.get("quantity"), 1))
+                drop_all_q = bool(it_spec.get("drop_all_quantity", True))
+
+                if kind in ("drop_to_location", "place_in_container"):
+                    matched_carried = CharacterSingularityAndPhysicalInventorySystem.resolve_canonical_carried_item_match(
+                        canon_label, carried_entries
+                    )
+                    if matched_carried is not None:
+                        eff_xfer_q = 0 if drop_all_q else qty
+                        _apply_carried_entry_transfer(matched_carried, kind, tgt_cont, eff_xfer_q)
+                        continue
+                    umb_int = CharacterSingularityAndPhysicalInventorySystem.parse_umbrella_or_category_drop_label(
+                        canon_label, category_text=cat_label, existing_item_names=existing_canon_names
+                    )
+                    if umb_int.get("is_umbrella_category_only") and isinstance(umb_int.get("selector"), dict):
+                        promoted_sel = dict(umb_int["selector"])
+                        promoted_sel["transfer_action"] = kind
+                        promoted_sel["target_container_name"] = tgt_cont
+                        norm_cat_selectors.append(promoted_sel)
+                        continue
+                    if kind == "drop_to_location":
+                        # Do not lazy-spawn nonexistent phantom items when the interaction was a drop request
+                        continue
+
                 if canon_label.lower() in existing_names_low:
+                    ex_row = existing_items_by_name_low.get(canon_label.lower())
+                    if ex_row and kind == "pick_up_and_acquire":
+                        ex_own = CharacterSingularityAndPhysicalInventorySystem.resolve_item_universal_ownership(
+                            ex_row,
+                            protagonist_name=actor_clean,
+                            current_location=loc_clean,
+                            known_people_names=known_people_names,
+                            known_location_names=known_location_names,
+                        )
+                        if not (ex_own["owner_type"] == "character" and ex_own["owner_id"].strip().lower() == actor_clean.lower()):
+                            ex_phys = CharacterSingularityAndPhysicalInventorySystem.infer_item_physical_profile(
+                                name=str(ex_row.get("name") or canon_label),
+                                category=str(ex_row.get("category") or cat_label),
+                                description=str(ex_row.get("description") or ""),
+                                status=str(ex_row.get("status") or ""),
+                                is_quest_critical=bool(ex_row.get("is_quest_critical", False)),
+                            )
+                            ex_u_wt = _safe_float(ex_row.get("weight_kg"), -1.0)
+                            if ex_u_wt <= 0.0:
+                                ex_u_wt = float(ex_phys["weight_kg"])
+                            ex_tot_wt = round(ex_u_wt * max(1, _safe_int(ex_row.get("quantity"), 1)), 3)
+                            ex_sig = str(ex_row.get("significance_tier") or ex_phys["significance_tier"])
+                            if ex_sig == "immovable_scenery" or bool(it_spec.get("is_immovable_fixture", False)) or (cur_w + ex_tot_wt) > max_lift_kg:
+                                transitions.append({
+                                    "item_name": str(ex_row.get("name") or canon_label),
+                                    "step_1_spawned_into": None,
+                                    "step_2_transferred_to": None,
+                                    "pickup_blocked_too_heavy": True,
+                                    "weight_kg": ex_tot_wt,
+                                    "max_lift_kg": max_lift_kg,
+                                    "message": (
+                                        f"'{ex_row.get('name') or canon_label}' ({ex_tot_wt:.1f} kg) is too heavy or immovable "
+                                        f"for {actor_clean} to pick up (max lift {max_lift_kg:.1f} kg)."
+                                    ),
+                                })
+                            else:
+                                cur_w += ex_tot_wt
+                                picked = dict(ex_row)
+                                picked["owner_type"] = "character"
+                                picked["owner_id"] = actor_clean
+                                picked["carry_state"] = "held"
+                                picked["container_scope"] = "Carried_On_Person"
+                                picked["holder_or_location"] = actor_clean
+                                picked["status"] = f"Picked up from {loc_clean}"
+                                picked["is_compressed"] = False
+                                picked["unattended_since_hours"] = -1.0
+                                picked["previous_location"] = ex_own["owner_id"] or loc_clean
+                                picked["last_moved_by"] = actor_clean
+                                existing_items_by_name_low[canon_label.lower()] = picked
+                                transferred_by_name_low[canon_label.lower()] = picked
+                                transitions.append({
+                                    "item_name": str(picked.get("name") or canon_label),
+                                    "step_1_spawned_into": None,
+                                    "step_2_transferred_to": f"character:{actor_clean}",
+                                    "pickup_blocked_too_heavy": False,
+                                    "weight_kg": ex_tot_wt,
+                                    "message": f"{actor_clean} picked up '{picked.get('name') or canon_label}' ({ex_tot_wt:.3g} kg) from '{loc_clean}'.",
+                                })
                     continue
+
                 existing_names_low.add(canon_label.lower())
                 phys = dict(
                     CharacterSingularityAndPhysicalInventorySystem.infer_item_physical_profile(
@@ -67704,7 +70999,6 @@ class CharacterSingularityAndPhysicalInventorySystem:
                 }
 
                 if kind in ("pick_up_and_acquire", "place_in_container"):
-                    tgt_cont = str(it_spec.get("target_container_name") or "").strip()
                     if phys["significance_tier"] == "immovable_scenery" or (cur_w + total_item_wt) > max_lift_kg:
                         transitions.append({
                             "item_name": canon_label,
@@ -67722,9 +71016,9 @@ class CharacterSingularityAndPhysicalInventorySystem:
                         cur_w += total_item_wt
                         item_row_auth["owner_type"] = "container"
                         item_row_auth["owner_id"] = tgt_cont
-                        item_row_auth["carry_state"] = "stowed"
-                        item_row_auth["container_scope"] = f"Container:{tgt_cont}"
-                        item_row_auth["holder_or_location"] = tgt_cont
+                        item_row_auth["carry_state"] = "inside_container"
+                        item_row_auth["container_scope"] = "Container_Stored"
+                        item_row_auth["holder_or_location"] = f"Inside {tgt_cont}"
                         item_row_auth["status"] = f"Stowed inside {tgt_cont}"
                         item_row_auth["unattended_since_hours"] = -1.0
                         item_row_auth["last_moved_by"] = actor_clean
@@ -67770,8 +71064,29 @@ class CharacterSingularityAndPhysicalInventorySystem:
                         "message": f"Lazy-spawned '{canon_label}' into Location Inventory '{loc_clean}' upon interaction.",
                     })
                 spawned_items.append(item_row_auth)
+
+            # Pass C: Category / domain / mass-threshold bulk drop expansion (`norm_cat_selectors`)
+            if norm_cat_selectors:
+                remaining_carried = [
+                    ce for ce in carried_entries
+                    if str(ce.get("name") or "").strip().lower() not in already_dropped_source_low
+                ]
+                for sel in norm_cat_selectors:
+                    matched_bulk = CharacterSingularityAndPhysicalInventorySystem.match_carried_items_for_category_or_bulk_drop(
+                        remaining_carried, sel
+                    )
+                    sel_act = str(sel.get("transfer_action") or "drop_to_location")
+                    sel_cont = str(sel.get("target_container_name") or "").strip()
+                    for m_ent in matched_bulk:
+                        _apply_carried_entry_transfer(m_ent, sel_act, sel_cont, 0)
+                    remaining_carried = [
+                        ce for ce in carried_entries
+                        if str(ce.get("name") or "").strip().lower() not in already_dropped_source_low
+                    ]
+
             return {
                 "spawned_items": spawned_items,
+                "transferred_existing_items": list(transferred_by_name_low.values()),
                 "transition_events": transitions,
             }
 
@@ -67872,6 +71187,7 @@ class CharacterSingularityAndPhysicalInventorySystem:
 
         return {
             "spawned_items": spawned_items,
+            "transferred_existing_items": [],
             "transition_events": transitions,
         }
 
@@ -68069,6 +71385,686 @@ class CharacterSingularityAndPhysicalInventorySystem:
             "significant_relocated_or_picked_up": significant_relocated_or_picked_up,
         }
 
+    # ------------------------------------------------------------------
+    # 7. SUB-77: ON-PERSON EQUIPPED & HELD INVENTORY REPORT (`/inventory`, `/inv`)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def classify_on_person_inventory_slot(
+        entry: Mapping[str, Any],
+        matched_device: Optional[Mapping[str, Any]] = None,
+    ) -> str:
+        """
+        SUB-77: Classifies an on-person carried/nested entry into one of four mutually exclusive slots:
+          - 'stowed_in_carried_containers'
+          - 'held_in_hands'
+          - 'equipped_and_worn'
+          - 'carried_on_person'
+        """
+        if bool(entry.get("is_nested_in_carried_container")):
+            return "stowed_in_carried_containers"
+
+        raw_it = entry.get("item") if isinstance(entry.get("item"), Mapping) else {}
+        cs = str(entry.get("carry_state") or raw_it.get("carry_state") or "carried").strip().lower()
+        raw_cs = str(raw_it.get("carry_state") or "").strip().lower()
+        status_low = str(raw_it.get("status") or "").strip().lower()
+        holder_low = str(raw_it.get("holder_or_location") or "").strip().lower()
+        blob_low = f"{status_low} {holder_low}"
+
+        if cs == "held" or any(
+            cue in blob_low
+            for cue in (
+                "in hand",
+                "right hand",
+                "left hand",
+                "both hands",
+                "wielding",
+                "wielded",
+                "gripping",
+                "held in",
+                "holding in",
+            )
+        ):
+            return "held_in_hands"
+
+        if (
+            cs == "worn"
+            or raw_cs == "equipped"
+            or any(
+                cue in blob_low
+                for cue in (
+                    "worn",
+                    "wearing",
+                    "dressed",
+                    "equipped",
+                    "holstered",
+                    "sheathed",
+                    "slung",
+                    "strapped",
+                    "belted",
+                    "harnessed",
+                    "clipped to belt",
+                    "mounted on",
+                )
+            )
+        ):
+            return "equipped_and_worn"
+
+        if matched_device and bool(matched_device.get("is_active")):
+            dev_holder_low = str(matched_device.get("holder_or_location") or "").strip().lower()
+            if any(k in dev_holder_low for k in ("hand", "held", "wield")):
+                return "held_in_hands"
+            return "equipped_and_worn"
+
+        return "carried_on_person"
+
+    @staticmethod
+    def compile_character_on_person_inventory_report(
+        character_name: str,
+        all_items: Sequence[Mapping[str, Any]],
+        carry_capacity_kg: float = 25.0,
+        protagonist_name: str = "",
+        current_location: str = "",
+        known_people_names: Optional[Set[str]] = None,
+        known_location_names: Optional[Set[str]] = None,
+        equipment_devices: Optional[Sequence[Mapping[str, Any]]] = None,
+        contaminants: Optional[Sequence[Mapping[str, Any]]] = None,
+        mode_or_filter: str = "",
+    ) -> Dict[str, Any]:
+        """
+        SUB-77: Compiles an authoritative, zero-LLM-call on-person inventory report for `character_name`,
+        partitioning equipped/worn attire & gear, held-in-hand items, carried on-person items, and items
+        stowed inside worn/carried containers while cross-referencing SUB-22 stateful device activations,
+        SUB-25 item surface contaminants, container utilization, and SUB-48 encumbrance.
+        """
+        char_clean = str(character_name or protagonist_name or "Protagonist").strip()
+        char_low = char_clean.lower()
+        pc_clean = str(protagonist_name or char_clean).strip()
+        pc_low = pc_clean.lower()
+        loc_clean = str(current_location or "Current Location").strip()
+        loc_low = loc_clean.lower()
+
+        raw_mode = re.sub(r"\s+", " ", str(mode_or_filter or "").strip())
+        raw_mode_low = raw_mode.lower()
+        if raw_mode_low in ("", "status", "list", "on-person", "on_person", "person", "self"):
+            view_mode = "on_person"
+            keyword_filter = ""
+        elif raw_mode_low in ("equipped", "worn", "attire", "clothing", "armor", "gear"):
+            view_mode = "equipped"
+            keyword_filter = ""
+        elif raw_mode_low in ("held", "hand", "hands", "wielded", "wielding"):
+            view_mode = "held"
+            keyword_filter = ""
+        elif raw_mode_low in ("carried", "pocket", "pockets"):
+            view_mode = "carried"
+            keyword_filter = ""
+        elif raw_mode_low in ("containers", "container", "bags", "bag", "stowed", "nested", "pack", "packs"):
+            view_mode = "containers"
+            keyword_filter = ""
+        elif raw_mode_low in ("room", "location", "here", "floor", "nearby", "ground", "area"):
+            view_mode = "room"
+            keyword_filter = ""
+        elif raw_mode_low in ("all", "full", "everything"):
+            view_mode = "all"
+            keyword_filter = ""
+        else:
+            view_mode = "filter"
+            keyword_filter = raw_mode
+
+        active_items: List[Dict[str, Any]] = [
+            dict(it)
+            for it in (all_items or [])
+            if isinstance(it, Mapping) and not it.get("is_archived") and _safe_int(it.get("quantity"), 1) > 0
+        ]
+
+        people_set: Set[str] = {str(n).strip() for n in (known_people_names or set()) if str(n).strip()}
+        if char_clean:
+            people_set.add(char_clean)
+        if pc_clean:
+            people_set.add(pc_clean)
+        loc_set: Set[str] = {str(n).strip() for n in (known_location_names or set()) if str(n).strip()}
+        if loc_clean:
+            loc_set.add(loc_clean)
+
+        carried_entries = CharacterSingularityAndPhysicalInventorySystem.collect_character_carried_and_nested_items(
+            character_name=char_clean,
+            all_items=active_items,
+            protagonist_name=pc_clean,
+            current_location=loc_clean,
+            known_people_names=people_set,
+            known_location_names=loc_set,
+        )
+
+        # Index SUB-22 stateful equipment devices
+        device_by_name_low: Dict[str, Dict[str, Any]] = {}
+        standalone_on_person_devices: List[Dict[str, Any]] = []
+        carried_names_low = {str(e.get("name") or "").strip().lower() for e in carried_entries}
+        is_target_protagonist = (char_low == pc_low)
+
+        for dev in (equipment_devices or []):
+            if not isinstance(dev, Mapping):
+                continue
+            d_name = str(dev.get("device_name") or "").strip()
+            if not d_name:
+                continue
+            dev_dict = dict(dev)
+            device_by_name_low[d_name.lower()] = dev_dict
+            if d_name.lower() in carried_names_low:
+                continue
+            d_holder = str(dev.get("holder_or_location") or "").strip()
+            d_holder_low = d_holder.lower()
+            belongs_to_char = (
+                d_holder_low == char_low
+                or d_holder_low.startswith(f"{char_low}'s ")
+                or d_holder_low in (f"carried by {char_low}", f"worn by {char_low}", f"held by {char_low}")
+                or (
+                    is_target_protagonist
+                    and d_holder_low in (
+                        "player_inventory",
+                        "carried_on_person",
+                        "protagonist",
+                        "on person",
+                        "worn",
+                        "held",
+                        "equipped",
+                        "self",
+                    )
+                )
+            )
+            if belongs_to_char:
+                standalone_on_person_devices.append(dev_dict)
+
+        # Synthesize entries for standalone on-person SUB-22 devices not yet present in `items`
+        synthetic_items_for_enc: List[Dict[str, Any]] = []
+        for s_dev in standalone_on_person_devices:
+            d_name = str(s_dev.get("device_name") or "").strip()
+            d_type = str(s_dev.get("device_type") or "Device").strip()
+            d_holder_low = str(s_dev.get("holder_or_location") or "").strip().lower()
+            d_cs = (
+                "held"
+                if any(k in d_holder_low for k in ("hand", "held", "wield"))
+                else ("worn" if any(k in d_holder_low for k in ("worn", "equipped", "strapped", "holster")) else "carried")
+            )
+            phys_d = CharacterSingularityAndPhysicalInventorySystem.infer_item_physical_profile(
+                name=d_name,
+                category=d_type,
+                description=str(s_dev.get("active_turn_effect") or ""),
+                status="Active" if s_dev.get("is_active") else "Inactive",
+            )
+            synth_it: Dict[str, Any] = {
+                "name": d_name,
+                "category": d_type or "Equipment",
+                "quantity": 1,
+                "container_scope": "Carried_On_Person",
+                "holder_or_location": char_clean,
+                "owner_type": "character",
+                "owner_id": char_clean,
+                "carry_state": d_cs,
+                "weight_kg": float(phys_d["weight_kg"]),
+                "volume_liters": float(phys_d["volume_liters"]),
+                "status": "Active (Switched ON)" if s_dev.get("is_active") else f"Inactive ({s_dev.get('disabled_reason') or 'Switched Off'})",
+                "description": str(s_dev.get("active_turn_effect") or ""),
+                "is_container": False,
+                "is_quest_critical": False,
+            }
+            synthetic_items_for_enc.append(synth_it)
+            carried_entries.append({
+                "item": synth_it,
+                "name": d_name,
+                "carry_state": d_cs,
+                "quantity": 1,
+                "unit_weight_kg": round(float(phys_d["weight_kg"]), 4),
+                "stack_weight_kg": round(float(phys_d["weight_kg"]), 4),
+                "is_container": False,
+                "is_nested_in_carried_container": False,
+                "parent_container_name": "",
+                "is_everyday_worn_attire": False,
+                "is_worn_carry_bag": False,
+            })
+
+        combined_items_for_metrics = active_items + synthetic_items_for_enc
+        attire_state = CharacterSingularityAndPhysicalInventorySystem.evaluate_character_attire_and_nakedness(
+            character_name=char_clean,
+            all_items=combined_items_for_metrics,
+            protagonist_name=pc_clean,
+            current_location=loc_clean,
+            known_people_names=people_set,
+            known_location_names=loc_set,
+        )
+        encumbrance = CharacterSingularityAndPhysicalInventorySystem.compute_character_encumbrance(
+            character_name=char_clean,
+            all_items=combined_items_for_metrics,
+            carry_capacity_kg=carry_capacity_kg,
+            protagonist_name=pc_clean,
+            current_location=loc_clean,
+            known_people_names=people_set,
+            known_location_names=loc_set,
+        )
+
+        # Index item-level surface contaminants (SUB-25)
+        contam_by_surface_low: Dict[str, List[str]] = {}
+        for c_row in (contaminants or []):
+            if not isinstance(c_row, Mapping):
+                continue
+            cov = _safe_int(c_row.get("coverage_level"), 0)
+            if cov <= 0:
+                continue
+            surf = str(c_row.get("target_surface") or "").strip()
+            c_nm = str(c_row.get("contaminant_name") or "").strip()
+            if surf and c_nm:
+                contam_by_surface_low.setdefault(surf.lower(), []).append(f"{c_nm} ({cov}%)")
+
+        # Index container children across all active items for accurate container capacity reporting
+        cont_names_all = {
+            str(it.get("name") or "").strip()
+            for it in active_items
+            if bool(it.get("is_container"))
+        }
+        children_by_cont_low: Dict[str, List[Dict[str, Any]]] = {}
+        nearby_room_raw: List[Tuple[Dict[str, Any], str]] = []
+        off_site_stash_raw: List[Tuple[Dict[str, Any], str]] = []
+
+        for it in active_items:
+            it_nm = str(it.get("name") or "").strip()
+            if not it_nm:
+                continue
+            own = CharacterSingularityAndPhysicalInventorySystem.resolve_item_universal_ownership(
+                it,
+                protagonist_name=pc_clean,
+                current_location=loc_clean,
+                known_people_names=people_set,
+                known_location_names=loc_set,
+                known_container_names=cont_names_all,
+            )
+            sc_norm = normalize_container_scope(
+                it.get("container_scope"),
+                it.get("holder_or_location", ""),
+                _safe_int(it.get("quantity"), 1),
+                it.get("status", ""),
+            )
+            if own["owner_type"] == "container" and own["owner_id"].strip():
+                children_by_cont_low.setdefault(own["owner_id"].strip().lower(), []).append(it)
+            elif own["owner_type"] == "location":
+                if sc_norm in ("Loft_Workbench_&_Pantry", "Off-Site_Stashes"):
+                    off_site_stash_raw.append((it, sc_norm))
+                elif loc_low and own["owner_id"].strip().lower() == loc_low:
+                    nearby_room_raw.append((it, ""))
+
+        # Include items stored inside room-owned containers at `current_location` under nearby_room_items
+        room_cont_queue = [
+            str(r_it.get("name") or "").strip()
+            for r_it, _ in nearby_room_raw
+            if bool(r_it.get("is_container")) and str(r_it.get("name") or "").strip()
+        ]
+        visited_room_cont: Set[str] = set()
+        while room_cont_queue:
+            rc_nm = room_cont_queue.pop(0)
+            if rc_nm.lower() in visited_room_cont:
+                continue
+            visited_room_cont.add(rc_nm.lower())
+            for ch_r in children_by_cont_low.get(rc_nm.lower(), []):
+                nearby_room_raw.append((ch_r, rc_nm))
+                if bool(ch_r.get("is_container")):
+                    room_cont_queue.append(str(ch_r.get("name") or "").strip())
+
+        def _enrich_item_record(
+            raw_it: Mapping[str, Any],
+            slot_key: str,
+            carry_state_val: str,
+            parent_container_name: str = "",
+            stash_scope: str = "",
+        ) -> Dict[str, Any]:
+            nm = str(raw_it.get("name") or "").strip()
+            cat = str(raw_it.get("category") or "General").strip() or "General"
+            qty = max(1, _safe_int(raw_it.get("quantity"), 1))
+            status_str = str(raw_it.get("status") or "Intact").strip() or "Intact"
+            desc_str = str(raw_it.get("description") or "").strip()
+            phys = CharacterSingularityAndPhysicalInventorySystem.infer_item_physical_profile(
+                name=nm,
+                category=cat,
+                description=desc_str,
+                status=status_str,
+                is_quest_critical=bool(raw_it.get("is_quest_critical", False)),
+            )
+            unit_w = _safe_float(raw_it.get("weight_kg"), -1.0)
+            if unit_w <= 0.0:
+                unit_w = float(phys["weight_kg"])
+            unit_v = _safe_float(raw_it.get("volume_liters"), -1.0)
+            if unit_v <= 0.0:
+                unit_v = float(phys["volume_liters"])
+            comp_v = _safe_float(raw_it.get("compressibility"), -1.0)
+            if comp_v < 0.0:
+                comp_v = float(phys["compressibility"])
+            is_comp = bool(raw_it.get("is_compressed", False))
+            eff_unit_v = (
+                CharacterSingularityAndPhysicalInventorySystem.compute_effective_compressed_volume(unit_v, comp_v, 1.0)
+                if is_comp and comp_v > 0.0
+                else unit_v
+            )
+            stack_w = round(unit_w * qty, 4)
+            stack_v = round(eff_unit_v * qty, 4)
+
+            is_cont = bool(raw_it.get("is_container")) or bool(phys["is_container"])
+            cont_summary: Optional[Dict[str, Any]] = None
+            if is_cont:
+                ch_list = children_by_cont_low.get(nm.lower(), [])
+                used_l = 0.0
+                used_kg = 0.0
+                for ch in ch_list:
+                    ch_q = max(1, _safe_int(ch.get("quantity"), 1))
+                    ch_ph = CharacterSingularityAndPhysicalInventorySystem.infer_item_physical_profile(
+                        name=str(ch.get("name") or ""),
+                        category=str(ch.get("category") or ""),
+                        description=str(ch.get("description") or ""),
+                    )
+                    cw = _safe_float(ch.get("weight_kg"), -1.0)
+                    if cw <= 0.0:
+                        cw = float(ch_ph["weight_kg"])
+                    cv = _safe_float(ch.get("volume_liters"), -1.0)
+                    if cv <= 0.0:
+                        cv = float(ch_ph["volume_liters"])
+                    ccomp = _safe_float(ch.get("compressibility"), -1.0)
+                    if ccomp < 0.0:
+                        ccomp = float(ch_ph["compressibility"])
+                    ceff_v = (
+                        CharacterSingularityAndPhysicalInventorySystem.compute_effective_compressed_volume(cv, ccomp, 1.0)
+                        if ch.get("is_compressed") and ccomp > 0.0
+                        else cv
+                    )
+                    used_l += ceff_v * ch_q
+                    used_kg += cw * ch_q
+                max_l = _safe_float(raw_it.get("container_max_volume_liters"), 0.0)
+                if max_l <= 0.0:
+                    max_l = float(phys["container_max_volume_liters"])
+                max_kg = _safe_float(raw_it.get("container_max_weight_kg"), 0.0)
+                if max_kg <= 0.0:
+                    max_kg = float(phys["container_max_weight_kg"])
+                frag = _safe_float(raw_it.get("structural_fragility"), float(phys.get("structural_fragility", 0.25)))
+                brk_prob = CharacterSingularityAndPhysicalInventorySystem.compute_overweight_container_break_probability(
+                    used_kg, max_kg, frag
+                )
+                cont_summary = {
+                    "child_stacks": len(ch_list),
+                    "used_volume_liters": round(used_l, 4),
+                    "max_volume_liters": round(max_l, 4),
+                    "used_weight_kg": round(used_kg, 4),
+                    "max_weight_kg": round(max_kg, 4),
+                    "overweight_rupture_risk_pct": round(brk_prob * 100.0, 1),
+                }
+
+            matched_dev = device_by_name_low.get(nm.lower())
+            dev_badge = ""
+            if matched_dev:
+                pwr = str(matched_dev.get("power_source") or "Battery")
+                chg = _safe_float(matched_dev.get("charge_or_fuel_pct"), 100.0)
+                pwr_tag = f"{chg:.0f}% {pwr}" if pwr in ("Battery", "Fuel") else pwr
+                if matched_dev.get("is_active"):
+                    dev_badge = f"ACTIVE · {pwr_tag}"
+                else:
+                    dis_r = str(matched_dev.get("disabled_reason") or "Off").strip()
+                    dev_badge = f"OFF ({dis_r}) · {pwr_tag}" if dis_r and dis_r.lower() not in ("none", "off", "switched off") else f"OFF · {pwr_tag}"
+
+            filter_cap = _safe_float(raw_it.get("filter_capacity"), 1.0)
+            has_filter = (
+                filter_cap < 0.999
+                or any(k in f"{nm.lower()} {cat.lower()}" for k in ("respirator", "gas mask", "rebreather", "air filter", "mask filter"))
+            )
+
+            return {
+                "name": nm,
+                "category": cat,
+                "quantity": qty,
+                "slot": slot_key,
+                "carry_state": carry_state_val,
+                "status": status_str,
+                "description": desc_str,
+                "unit_weight_kg": round(unit_w, 4),
+                "stack_weight_kg": stack_w,
+                "unit_volume_liters": round(eff_unit_v, 4),
+                "stack_volume_liters": stack_v,
+                "is_compressed": is_comp,
+                "is_container": is_cont,
+                "container_summary": cont_summary,
+                "parent_container_name": parent_container_name,
+                "stash_scope": stash_scope,
+                "is_quest_critical": bool(raw_it.get("is_quest_critical", False)),
+                "device_badge": dev_badge,
+                "contaminants": list(contam_by_surface_low.get(nm.lower(), [])),
+                "filter_pct": round(max(0.0, min(1.0, filter_cap)) * 100.0, 1) if has_filter else None,
+            }
+
+        equipped_and_worn: List[Dict[str, Any]] = []
+        held_in_hands: List[Dict[str, Any]] = []
+        carried_on_person: List[Dict[str, Any]] = []
+        stowed_in_carried_containers: List[Dict[str, Any]] = []
+
+        for entry in carried_entries:
+            nm_low = str(entry.get("name") or "").strip().lower()
+            matched_dev = device_by_name_low.get(nm_low)
+            slot_k = CharacterSingularityAndPhysicalInventorySystem.classify_on_person_inventory_slot(
+                entry,
+                matched_device=matched_dev,
+            )
+            enriched = _enrich_item_record(
+                raw_it=entry["item"],
+                slot_key=slot_k,
+                carry_state_val=str(entry.get("carry_state") or "carried"),
+                parent_container_name=str(entry.get("parent_container_name") or ""),
+            )
+            if slot_k == "equipped_and_worn":
+                equipped_and_worn.append(enriched)
+            elif slot_k == "held_in_hands":
+                held_in_hands.append(enriched)
+            elif slot_k == "stowed_in_carried_containers":
+                stowed_in_carried_containers.append(enriched)
+            else:
+                carried_on_person.append(enriched)
+
+        for bucket in (equipped_and_worn, held_in_hands, carried_on_person, stowed_in_carried_containers):
+            bucket.sort(key=lambda r: (str(r.get("parent_container_name") or "").lower(), str(r.get("name") or "").lower()))
+
+        nearby_room_items = [
+            _enrich_item_record(r_it, "nearby_room", "on_surface", parent_container_name=p_cont)
+            for r_it, p_cont in nearby_room_raw
+        ]
+        nearby_room_items.sort(key=lambda r: (str(r.get("parent_container_name") or "").lower(), str(r.get("name") or "").lower()))
+
+        off_site_stash_items = [
+            _enrich_item_record(s_it, "off_site_stash", "on_surface", stash_scope=s_sc)
+            for s_it, s_sc in off_site_stash_raw
+        ]
+        off_site_stash_items.sort(key=lambda r: (str(r.get("stash_scope") or ""), str(r.get("name") or "").lower()))
+
+        all_on_person = equipped_and_worn + held_in_hands + carried_on_person + stowed_in_carried_containers
+        filtered_matches: List[Dict[str, Any]] = []
+        if view_mode == "filter" and keyword_filter:
+            kw_low = keyword_filter.lower()
+            for rec in all_on_person:
+                haystack = " ".join([
+                    str(rec.get("name") or ""),
+                    str(rec.get("category") or ""),
+                    str(rec.get("status") or ""),
+                    str(rec.get("description") or ""),
+                    str(rec.get("parent_container_name") or ""),
+                    str(rec.get("device_badge") or ""),
+                    str(rec.get("slot") or ""),
+                ]).lower()
+                if kw_low in haystack:
+                    filtered_matches.append(rec)
+
+        total_on_person_stacks = len(all_on_person)
+        total_on_person_units = sum(int(r["quantity"]) for r in all_on_person)
+
+        return {
+            "character_name": char_clean,
+            "current_location": loc_clean,
+            "view_mode": view_mode,
+            "keyword_filter": keyword_filter,
+            "attire_banner": str(attire_state.get("status_banner") or ""),
+            "is_naked": bool(attire_state.get("is_naked", False)),
+            "is_carrying_nothing": bool(attire_state.get("is_carrying_nothing", False)),
+            "encumbrance": encumbrance,
+            "equipped_and_worn": equipped_and_worn,
+            "held_in_hands": held_in_hands,
+            "carried_on_person": carried_on_person,
+            "stowed_in_carried_containers": stowed_in_carried_containers,
+            "filtered_matches": filtered_matches,
+            "nearby_room_items": nearby_room_items,
+            "off_site_stash_items": off_site_stash_items,
+            "total_on_person_stacks": total_on_person_stacks,
+            "total_on_person_units": total_on_person_units,
+        }
+
+    @staticmethod
+    def format_character_on_person_inventory_cli(report: Mapping[str, Any]) -> str:
+        """
+        SUB-77: Renders the structured `compile_character_on_person_inventory_report` dictionary into a
+        clean, scannable terminal inventory display for `/inventory` (`/inv`).
+        """
+        char_nm = str(report.get("character_name") or "Protagonist")
+        cur_loc = str(report.get("current_location") or "Current Location")
+        view_mode = str(report.get("view_mode") or "on_person")
+        kw_filter = str(report.get("keyword_filter") or "")
+        attire_banner = str(report.get("attire_banner") or "CLOTHED")
+        enc = report.get("encumbrance") if isinstance(report.get("encumbrance"), Mapping) else {}
+
+        tot_w = _safe_float(enc.get("total_weight_kg"), 0.0)
+        cap_w = max(0.1, _safe_float(enc.get("carry_capacity_kg"), 25.0))
+        max_lift_w = _safe_float(enc.get("max_lift_kg"), cap_w * 2.0)
+        tot_v = _safe_float(enc.get("total_volume_liters"), 0.0)
+        load_pct = (tot_w / cap_w) * 100.0
+        tier = str(enc.get("encumbrance_tier") or "Unencumbered").replace("_", " ")
+        penalty_note = str(enc.get("penalty_note") or "")
+
+        eq_list = list(report.get("equipped_and_worn") or [])
+        held_list = list(report.get("held_in_hands") or [])
+        car_list = list(report.get("carried_on_person") or [])
+        stow_list = list(report.get("stowed_in_carried_containers") or [])
+        room_list = list(report.get("nearby_room_items") or [])
+        stash_list = list(report.get("off_site_stash_items") or [])
+        filt_list = list(report.get("filtered_matches") or [])
+
+        has_any_carried_container = any(
+            bool(r.get("is_container"))
+            for r in (eq_list + held_list + car_list)
+        )
+
+        lines: List[str] = [
+            f"\n=== ON-PERSON INVENTORY & EQUIPMENT: {char_nm} @ {cur_loc} ===",
+            f"  Posture / Attire : {attire_banner}",
+            f"  Physical Load    : {tot_w:.2f} / {cap_w:.2f} kg ({load_pct:.0f}% · Max Lift {max_lift_w:.1f} kg) | Volume: {tot_v:.2f} L",
+            f"  Encumbrance Tier : {tier}" + (f" — {penalty_note}" if penalty_note else ""),
+            (
+                f"  On-Person Counts : {int(report.get('total_on_person_stacks') or 0)} stack(s) "
+                f"({int(report.get('total_on_person_units') or 0)} unit(s)) — "
+                f"Equipped/Worn: {len(eq_list)} | Held in Hand: {len(held_list)} | "
+                f"Carried: {len(car_list)} | In Bags: {len(stow_list)}"
+            ),
+        ]
+
+        def _fmt_item_line(rec: Mapping[str, Any]) -> str:
+            nm = str(rec.get("name") or "Item")
+            qty = max(1, _safe_int(rec.get("quantity"), 1))
+            qty_str = f" (x{qty})" if qty > 1 else ""
+            cat = str(rec.get("category") or "General")
+            uw = _safe_float(rec.get("unit_weight_kg"), 0.0)
+            sw = _safe_float(rec.get("stack_weight_kg"), uw * qty)
+            sv = _safe_float(rec.get("stack_volume_liters"), 0.0)
+            wt_str = f"{sw:.4g} kg ({uw:.4g} kg ea)" if qty > 1 else f"{sw:.4g} kg"
+            comp_str = " compressed" if rec.get("is_compressed") else ""
+            vol_str = f"{sv:.4g} L{comp_str}"
+            status_s = str(rec.get("status") or "Intact")
+
+            badges: List[str] = []
+            p_cont = str(rec.get("parent_container_name") or "").strip()
+            if p_cont:
+                badges.append(f"Inside {p_cont}")
+            s_scope = str(rec.get("stash_scope") or "").strip()
+            if s_scope:
+                badges.append(s_scope)
+            dev_b = str(rec.get("device_badge") or "").strip()
+            if dev_b:
+                badges.append(f"Device: {dev_b}")
+            c_sum = rec.get("container_summary") if isinstance(rec.get("container_summary"), Mapping) else None
+            if c_sum is not None:
+                ov_pct = _safe_float(c_sum.get("overweight_rupture_risk_pct"), 0.0)
+                ov_s = f" · OVERWEIGHT {ov_pct:.0f}% RUPTURE RISK" if ov_pct > 0.0 else ""
+                badges.append(
+                    f"Container: {c_sum['used_volume_liters']:.4g}/{c_sum['max_volume_liters']:.4g} L, "
+                    f"{c_sum['used_weight_kg']:.4g}/{c_sum['max_weight_kg']:.4g} kg, "
+                    f"{int(c_sum['child_stacks'])} stack(s){ov_s}"
+                )
+            if rec.get("filter_pct") is not None:
+                badges.append(f"Filter: {float(rec['filter_pct']):.0f}%")
+            contams = list(rec.get("contaminants") or [])
+            if contams:
+                badges.append(f"Contaminants: {', '.join(contams)}")
+            if rec.get("is_quest_critical"):
+                badges.append("QUEST-CRITICAL")
+
+            badge_suffix = "".join(f" [{b}]" for b in badges)
+            desc_raw = str(rec.get("description") or "").strip()
+            desc_suffix = f" — {_clip(desc_raw, 110)}" if desc_raw else ""
+            return f"    - {nm}{qty_str} [{cat} | {wt_str}, {vol_str} | {status_s}]{badge_suffix}{desc_suffix}"
+
+        def _append_section(header: str, rows: Sequence[Mapping[str, Any]], empty_label: str = "(None)") -> None:
+            lines.append(f"\n  [{header}]")
+            if not rows:
+                lines.append(f"    {empty_label}")
+            else:
+                for r in rows:
+                    lines.append(_fmt_item_line(r))
+
+        if view_mode == "filter":
+            _append_section(
+                f"On-Person Matches for '{kw_filter}' ({len(filt_list)})",
+                filt_list,
+                empty_label=f"(No equipped, held, carried, or bag-stowed items matched '{kw_filter}')",
+            )
+        elif view_mode == "equipped":
+            _append_section("Equipped & Worn on Body", eq_list)
+        elif view_mode == "held":
+            _append_section("Held in Hands / Wielded", held_list)
+        elif view_mode == "carried":
+            _append_section("Carried on Person", car_list)
+        elif view_mode == "containers":
+            carried_containers = [r for r in (eq_list + held_list + car_list) if bool(r.get("is_container"))]
+            _append_section("Worn & Carried Containers", carried_containers, empty_label="(No containers worn or carried on person)")
+            _append_section("Stowed Inside On-Person Containers", stow_list, empty_label="(All carried containers are currently empty)")
+        elif view_mode == "room":
+            _append_section(
+                f"Nearby Room Inventory @ {cur_loc}",
+                room_list,
+                empty_label=f"(No loose or dropped items resting at {cur_loc})",
+            )
+        else:
+            # Default 'on_person' and 'all' modes
+            _append_section("Equipped & Worn on Body", eq_list, empty_label="(None — unclothed / nothing equipped on body)")
+            _append_section("Held in Hands / Wielded", held_list, empty_label="(Hands empty)")
+            _append_section("Carried on Person", car_list, empty_label="(None)")
+            if stow_list or has_any_carried_container or view_mode == "all":
+                _append_section(
+                    "Stowed Inside On-Person Containers",
+                    stow_list,
+                    empty_label="(Carried containers are empty)",
+                )
+            if view_mode == "all":
+                _append_section(
+                    f"Nearby Room Inventory @ {cur_loc}",
+                    room_list,
+                    empty_label=f"(No loose or dropped items resting at {cur_loc})",
+                )
+                if stash_list:
+                    _append_section("Off-Site Stashes & Pantry", stash_list)
+            elif room_list:
+                lines.append(
+                    f"\n  [*] Nearby at {cur_loc}: {len(room_list)} item stack(s) resting in room "
+                    "(run '/inventory room' to list)."
+                )
+
+        lines.append("")
+        return "\n".join(lines)
+
 
 # Explicit module-level bindings for package and standalone combiner compatibility
 detect_authorized_cloning_event = CharacterSingularityAndPhysicalInventorySystem.detect_authorized_cloning_event
@@ -68091,10 +72087,25 @@ compute_overweight_container_break_probability = (
     CharacterSingularityAndPhysicalInventorySystem.compute_overweight_container_break_probability
 )
 evaluate_container_lift_attempt = CharacterSingularityAndPhysicalInventorySystem.evaluate_container_lift_attempt
+parse_umbrella_or_category_drop_label = CharacterSingularityAndPhysicalInventorySystem.parse_umbrella_or_category_drop_label
+collect_character_carried_and_nested_items = (
+    CharacterSingularityAndPhysicalInventorySystem.collect_character_carried_and_nested_items
+)
+resolve_canonical_carried_item_match = CharacterSingularityAndPhysicalInventorySystem.resolve_canonical_carried_item_match
+match_carried_items_for_category_or_bulk_drop = (
+    CharacterSingularityAndPhysicalInventorySystem.match_carried_items_for_category_or_bulk_drop
+)
 detect_and_lazy_spawn_interacted_scenery = (
     CharacterSingularityAndPhysicalInventorySystem.detect_and_lazy_spawn_interacted_scenery
 )
 sweep_unattended_location_inventories = CharacterSingularityAndPhysicalInventorySystem.sweep_unattended_location_inventories
+classify_on_person_inventory_slot = CharacterSingularityAndPhysicalInventorySystem.classify_on_person_inventory_slot
+compile_character_on_person_inventory_report = (
+    CharacterSingularityAndPhysicalInventorySystem.compile_character_on_person_inventory_report
+)
+format_character_on_person_inventory_cli = (
+    CharacterSingularityAndPhysicalInventorySystem.format_character_on_person_inventory_cli
+)
 
 # =====================================================================
 # [37] COGNITION SYSTEM — eternal_fiction/systems/cognition/documents_multimedia_and_libraries.py (DocumentMultimediaAndLibrarySystem)
@@ -77324,7 +81335,7 @@ class AnalysisWorkstationSystem:
             ("narrative_turn_history", ("turn", "narrative", "loop", "repeat", "story", "transcript", "said", "wrote", "assume", "reverting", "reverted", "former state", "appears to be")),
             ("position_debug_logs", ("position", "position tracking log", "redundant entries", "state of wakefulness", "teleport", "debug", "debug_logging", "debug logging", "one-time fix", "one time fix", "rubber", "rubber-band", "rubber banded", "rubber-banded", "where am i", "wrong room", "wrong location")),
             ("bio_and_situational_needs", ("filter", "air", "need", "needs", "/needs", "bio", "libido", "bladder", "hunger", "thirst", "energy", "sleep", "asleep", "awakened", "wakefulness", "pain", "hygiene", "hygeine", "solids", "contaminant", "affliction", "saturation", "nutrition", "nutritional", "health", "treatment", "injury", "anatomy", "body part")),
-            ("items_and_equipment", ("filter", "item", "equip", "capacity", "device", "inventory", "upgrade", "enhanced", "account", "money", "pod", "tank", "vessel", "chamber", "container", "medkit")),
+            ("items_and_equipment", ("filter", "item", "equip", "capacity", "device", "inventory", "/inventory", "/inv", "upgrade", "enhanced", "account", "money", "pod", "tank", "vessel", "chamber", "container", "medkit")),
             ("actions_plans_and_lifecycles", ("sleep", "asleep", "awakened", "wakefulness", "walking and talking", "interpreted as being asleep", "waking", "wake", "ongoing", "action", "continu", "plan", "lifecycle", "tactic", "reflex", "condition", "coma", "stun", "gestat", "extract", "directive", "objective", "health", "treatment", "recovery", "reapply", "anatom")),
             ("audit_and_prior_notes", ("audit", "consistency", "desync", "note", "diagnostic", "error", "warning", "analysis")),
             ("harness_subsystems", ("harness", "code", "python", "function", "pipeline", "thread", "parallel", "category", "systematic", "architecture")),
@@ -86679,7 +90690,1011 @@ propagate_dropped_interdimensional_items_across_worlds = InterdimensionalTransit
 format_interdimensional_separation_prompt_block = InterdimensionalTransitAndRiftSystem.format_interdimensional_separation_prompt_block
 
 # =====================================================================
-# [45] RUNTIME SYSTEM — eternal_fiction/runtime/pool_and_terminal.py (ModelTaskRouterSystem)
+# [45] RUNTIME SYSTEM — eternal_fiction/runtime/multiprocess_cpu_pool.py (MulticoreCpuWorkerPoolSystem)
+# =====================================================================
+
+_CPU_WORKER_SCHEMA_REGISTRY: Dict[str, Any] = {
+    "CampaignStatePayload": CampaignStatePayload,
+    "CollectiveGroupActionOutcome": CollectiveGroupActionOutcome,
+    "CombinedTurnSemanticDelta": CombinedTurnSemanticDelta,
+    "CrossBuildingMoveVerificationPayload": CrossBuildingMoveVerificationPayload,
+    "DailyWorldEventSchedulePayload": DailyWorldEventSchedulePayload,
+    "DeepGameAnalysisOutcome": DeepGameAnalysisOutcome,
+    "EndgameWorldWeavePayload": EndgameWorldWeavePayload,
+    "NPCActionOutcome": NPCActionOutcome,
+    "NPCLifeRoutineSpec": NPCLifeRoutineSpec,
+    "ScreenplaySceneMetadataPayload": ScreenplaySceneMetadataPayload,
+    "ScreenplaySceneTurnOutcome": ScreenplaySceneTurnOutcome,
+    "SimpleMindGroupActionOutcome": SimpleMindGroupActionOutcome,
+    "SimpleMindNPCActionOutcome": SimpleMindNPCActionOutcome,
+    "SingleNeedFulfillmentVerdict": SingleNeedFulfillmentVerdict,
+    "StateAuditAndRepairReport": StateAuditAndRepairReport,
+    "TurnChronosAndActivityDelta": TurnChronosAndActivityDelta,
+    "TurnGastrointestinalIngestionReportPayload": TurnGastrointestinalIngestionReportPayload,
+    "TurnInventoryAndScenerySemanticPayload": TurnInventoryAndScenerySemanticPayload,
+    "TurnMediaAndLibrarySemanticPayload": TurnMediaAndLibrarySemanticPayload,
+    "TurnMovementAndDoorBypassSemanticPayload": TurnMovementAndDoorBypassSemanticPayload,
+    "TurnSpatialRoutineAnomalyDelta": TurnSpatialRoutineAnomalyDelta,
+    "TurnTacticalContingencyDelta": TurnTacticalContingencyDelta,
+    "WorldEventResolutionOutcome": WorldEventResolutionOutcome,
+}
+
+_SANITIZED_OLLAMA_SCHEMA_CACHE: Dict[str, Dict[str, Any]] = {}
+_SANITIZED_OLLAMA_SCHEMA_LOCK = threading.Lock()
+
+
+def _sanitize_ollama_json_schema_tree(raw_schema: Any, _depth: int = 0) -> Any:
+    """
+    Pure recursive JSON-Schema normalizer for Ollama / llama.cpp GBNF grammar compilation:
+      1. Strips dict-valued `additionalProperties` that destabilize GBNF `$defs` compilation.
+      2. Populates root `required` keys when every field has a default so GBNF cannot emit trivial `{}`.
+    """
+    if _depth > 24:
+        return raw_schema
+    if isinstance(raw_schema, list):
+        return [_sanitize_ollama_json_schema_tree(item, _depth + 1) for item in raw_schema]
+    if not isinstance(raw_schema, dict):
+        return raw_schema
+
+    out: Dict[str, Any] = {}
+    for k, v in raw_schema.items():
+        if k == "additionalProperties" and isinstance(v, dict):
+            continue
+        if k in ("properties", "$defs", "definitions") and isinstance(v, dict):
+            out[k] = {
+                pk: _sanitize_ollama_json_schema_tree(pv, _depth + 1)
+                for pk, pv in v.items()
+            }
+        elif k in ("items", "anyOf", "oneOf", "allOf"):
+            out[k] = _sanitize_ollama_json_schema_tree(v, _depth + 1)
+        else:
+            out[k] = v
+
+    props = out.get("properties")
+    if isinstance(props, dict) and len(props) > 0:
+        if _depth == 0 and not out.get("required"):
+            out["required"] = list(props.keys())
+    return out
+
+
+def _pure_pcm_floats_to_wav_bytes(samples: Any, sample_rate: int = SAMPLE_RATE) -> bytes:
+    """Encodes mono float samples `[-1.0, 1.0]` into 16-bit PCM RIFF WAV bytes (NumPy fast-path + stdlib fallback)."""
+    buf = io.BytesIO()
+    if not isinstance(np, HeadlessStub):
+        arr = np.asarray(samples, dtype=np.float32)
+        clipped = np.clip(arr, -1.0, 1.0)
+        pcm16_bytes = (clipped * 32767.0).astype(np.int16).tobytes()
+    else:
+        import array
+        seq = list(samples) if not isinstance(samples, list) else samples
+        pcm_arr = array.array(
+            "h",
+            (max(-32767, min(32767, int(max(-1.0, min(1.0, float(x))) * 32767.0))) for x in seq),
+        )
+        pcm16_bytes = pcm_arr.tobytes()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm16_bytes)
+    return buf.getvalue()
+
+
+def _synthesize_procedural_audio_in_worker(payload: Dict[str, Any]) -> bytes:
+    """
+    Pure CPU waveform & DSP synthesizer executed inside worker processes (no `pygame` dependency):
+    Supports `kind` in `('ready_ding', 'sfx', 'ambient_loop', 'apply_dsp')`.
+    """
+    kind = str(payload.get("kind") or "sfx").strip().lower()
+    sr = max(8000, _safe_int(payload.get("sample_rate"), SAMPLE_RATE))
+    seed_val = _safe_int(payload.get("seed"), 0)
+
+    if isinstance(np, HeadlessStub):
+        # Lightweight deterministic stdlib waveform fallback when numpy is stubbed in headless CI
+        dur = 0.30 if kind != "ambient_loop" else 0.50
+        n_samp = max(64, int(sr * dur))
+        freq = 1046.5 if kind == "ready_ding" else (110.0 if kind == "ambient_loop" else 440.0)
+        samples = [
+            0.35 * math.sin(2.0 * math.pi * freq * (i / float(sr))) * math.exp(-(i / float(sr)) * 3.0)
+            for i in range(n_samp)
+        ]
+        if kind == "apply_dsp":
+            raw_b = payload.get("pcm_bytes") or b""
+            if isinstance(raw_b, (bytes, bytearray)) and len(raw_b) > 44 and bytes(raw_b[:4]) == b"RIFF":
+                return bytes(raw_b)
+        return _pure_pcm_floats_to_wav_bytes(samples, sample_rate=sr)
+
+    rng = np.random.default_rng(seed_val if seed_val > 0 else None)
+
+    if kind == "ready_ding":
+        dur = 0.65
+        t = np.linspace(0, dur, int(sr * dur), endpoint=False)
+        tone1 = np.sin(2 * np.pi * 1046.5 * t) * np.exp(-t * 9.0)
+        tone2 = np.where(t > 0.12, np.sin(2 * np.pi * 1567.98 * (t - 0.12)) * np.exp(-(t - 0.12) * 6.5), 0.0)
+        sig = (tone1 * 0.5 + tone2 * 0.6) * 0.75
+        return _pure_pcm_floats_to_wav_bytes(sig, sample_rate=sr)
+
+    if kind == "apply_dsp":
+        pcm_bytes = bytes(payload.get("pcm_bytes") or b"")
+        mode = str(payload.get("mode") or "none").strip().lower()
+        if pcm_bytes[:4] == b"RIFF":
+            try:
+                with wave.open(io.BytesIO(pcm_bytes), "rb") as wf:
+                    raw_pcm = wf.readframes(wf.getnframes())
+            except Exception:
+                data_idx = pcm_bytes.find(b"data")
+                raw_pcm = pcm_bytes[data_idx + 8:] if data_idx != -1 else pcm_bytes[44:]
+        else:
+            raw_pcm = pcm_bytes
+        if len(raw_pcm) % 2 != 0:
+            raw_pcm = raw_pcm[:-1]
+        audio = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        if len(audio) == 0 or mode == "none":
+            return _pure_pcm_floats_to_wav_bytes(audio, sample_rate=sr)
+        if mode == "subconscious":
+            d1 = int(0.011 * sr)
+            d2 = int(0.023 * sr)
+            r1 = np.zeros_like(audio)
+            r2 = np.zeros_like(audio)
+            if len(audio) > d1:
+                r1[d1:] = audio[:-d1] * 0.22
+            if len(audio) > d2:
+                r2[d2:] = audio[:-d2] * 0.14
+            processed = audio * 0.90 + r1 + r2
+        elif mode == "canister":
+            delay_samples = int(0.0035 * sr)
+            comb = np.zeros_like(audio)
+            if len(audio) > delay_samples:
+                comb[delay_samples:] = audio[:-delay_samples] * 0.35
+            t = np.arange(len(audio)) / float(sr)
+            ring_mod = 1.0 + 0.08 * np.sin(2 * np.pi * 180.0 * t)
+            processed = (audio + comb) * ring_mod
+        elif mode == "core_chorus":
+            d1 = int(0.028 * sr)
+            d2 = int(0.065 * sr)
+            echo1 = np.zeros_like(audio)
+            echo2 = np.zeros_like(audio)
+            if len(audio) > d1:
+                echo1[d1:] = audio[:-d1] * 0.40
+            if len(audio) > d2:
+                echo2[d2:] = audio[:-d2] * 0.25
+            processed = audio * 0.85 + echo1 + echo2
+        else:
+            processed = audio
+        return _pure_pcm_floats_to_wav_bytes(processed, sample_rate=sr)
+
+    if kind == "ambient_loop":
+        dur = 8.0
+        n = int(sr * dur)
+        t = np.linspace(0, dur, n, endpoint=False)
+        key = str(payload.get("scene_key") or "").lower()
+        if any(w in key for w in ("wind", "outdoor", "forest", "street", "field", "snow", "wilderness")):
+            white = rng.normal(0, 0.06, n)
+            kernel = np.ones(75) / 75.0
+            wind = np.convolve(white, kernel, mode="same")
+            gust = 0.6 + 0.4 * np.sin(2 * np.pi * 0.125 * t)
+            sig = wind * gust
+        elif any(w in key for w in ("tavern", "crowd", "market", "hall", "palace", "station", "lobby")):
+            white = rng.normal(0, 0.04, n)
+            kernel = np.ones(120) / 120.0
+            murmur = np.convolve(white, kernel, mode="same")
+            warmth = 0.05 * np.sin(2 * np.pi * 65.0 * t)
+            sig = murmur + warmth
+        else:
+            sig = 0.07 * np.sin(2 * np.pi * 55.0 * t) + 0.04 * np.sin(2 * np.pi * 82.4 * t)
+        return _pure_pcm_floats_to_wav_bytes(sig, sample_rate=sr)
+
+    # Default: 'sfx'
+    name = str(payload.get("sfx_name") or "").lower().strip()
+    if "sword" in name or "blade" in name or "clash" in name:
+        dur = 0.45
+        t = np.linspace(0, dur, int(sr * dur), endpoint=False)
+        ring = (np.sin(2 * np.pi * 2800 * t) + 0.6 * np.sin(2 * np.pi * 4150 * t)) * np.exp(-t * 10)
+        scrape = rng.normal(0, 0.3, len(t)) * np.exp(-t * 25)
+        sig = (ring + scrape) * 0.6
+    elif "water" in name or "splash" in name or "wash" in name or "bath" in name:
+        dur = 0.85
+        t = np.linspace(0, dur, int(sr * dur), endpoint=False)
+        noise = rng.normal(0, 0.6, len(t))
+        mod = np.sin(2 * np.pi * 6.0 * t) * np.exp(-t * 2.5)
+        sig = noise * mod * 0.45
+    elif "footstep" in name or "door" in name or "knock" in name:
+        dur = 0.25
+        t = np.linspace(0, dur, int(sr * dur), endpoint=False)
+        thud = np.sin(2 * np.pi * 110 * t) * np.exp(-t * 35)
+        sig = thud * 0.8
+    elif "heartbeat" in name or "pulse" in name:
+        dur = 1.0
+        t = np.linspace(0, dur, int(sr * dur), endpoint=False)
+        lub = np.exp(-((t - 0.15) ** 2) / 0.002) * np.sin(2 * np.pi * 55 * t)
+        dub = np.exp(-((t - 0.38) ** 2) / 0.002) * np.sin(2 * np.pi * 48 * t)
+        sig = (lub + 0.8 * dub) * 0.85
+    elif "pneumatic" in name or "hiss" in name or "wind" in name or "sigh" in name or "gasp" in name:
+        dur = 1.0
+        t = np.linspace(0, dur, int(sr * dur), endpoint=False)
+        noise = rng.normal(0, 1, len(t))
+        env = np.exp(-t * 3.5) * (1 - np.exp(-t * 40))
+        sig = noise * env * 0.40
+    else:
+        dur = 0.20
+        t = np.linspace(0, dur, int(sr * dur), endpoint=False)
+        sig = np.sin(2 * np.pi * 880 * t) * np.exp(-t * 14) * 0.5
+    return _pure_pcm_floats_to_wav_bytes(sig, sample_rate=sr)
+
+
+def _analyze_reconciliation_shard_in_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Executes one pure-CPU campaign-state reconciliation & audit analysis shard inside a worker process.
+    Allows independent regex/graph scans over `people`, `locations`, `items`, `events`, and `memories`
+    to run concurrently across multiple CPU cores instead of serially on the main GIL thread.
+    """
+    shard = str(payload.get("shard") or "").strip().lower()
+    pc_name = str(payload.get("protagonist_name") or "").strip()
+    cur_loc = str(payload.get("current_location") or "").strip()
+    turn_text = str(payload.get("turn_text") or "")
+
+    if shard == "ontic_and_epistemic":
+        people = payload.get("people") or ()
+        locations = payload.get("locations") or ()
+        non_corporeal_actors: List[str] = []
+        placeholder_locations: List[str] = []
+        for p in people:
+            if not isinstance(p, Mapping):
+                continue
+            nm = str(p.get("name") or "").strip()
+            if not nm or (pc_name and nm.lower() == pc_name.lower()):
+                continue
+            ontic = classify_entity_ontic_reality(
+                name=nm,
+                role=str(p.get("role") or ""),
+                description=str(p.get("description") or ""),
+                turn_text=turn_text,
+            )
+            if not ontic.get("is_corporeal_world_actor", True) or is_non_corporeal_or_imaginary_actor_cue(
+                nm, role=str(p.get("role") or ""), turn_text=turn_text
+            ):
+                non_corporeal_actors.append(nm)
+        for loc in locations:
+            if not isinstance(loc, Mapping):
+                continue
+            lnm = str(loc.get("name") or "").strip()
+            if lnm and not LocationManager.is_verified_physical_location_phrase(lnm):
+                placeholder_locations.append(lnm)
+        return {
+            "shard": shard,
+            "worker_pid": os.getpid(),
+            "dirty": bool(non_corporeal_actors or placeholder_locations),
+            "non_corporeal_actors": non_corporeal_actors,
+            "unverified_locations": placeholder_locations,
+        }
+
+    if shard == "singularity_and_inventory":
+        people = payload.get("people") or ()
+        items = payload.get("items") or ()
+        seen_names: Dict[str, str] = {}
+        duplicate_monikers: List[str] = []
+        animal_speech_suspects: List[str] = []
+        for p in people:
+            if not isinstance(p, Mapping):
+                continue
+            nm = str(p.get("name") or "").strip()
+            if not nm:
+                continue
+            norm_key = re.sub(r"\s+", " ", nm.lower()).strip()
+            if norm_key in seen_names:
+                duplicate_monikers.append(nm)
+            else:
+                seen_names[norm_key] = nm
+            if is_non_sapient_animal_speaker_cue(nm, f"{p.get('role', '')} {p.get('description', '')}"):
+                act_txt = str(p.get("current_activity") or "")
+                if '"' in act_txt or "says " in act_txt.lower():
+                    animal_speech_suspects.append(nm)
+        total_carried_kg = 0.0
+        zero_qty_items = 0
+        for it in items:
+            if not isinstance(it, Mapping):
+                continue
+            qty = _safe_int(it.get("quantity"), 1)
+            if qty <= 0:
+                zero_qty_items += 1
+                continue
+            scope = str(it.get("container_or_holder") or it.get("holder_or_location") or "").strip()
+            if scope in ("Carried_On_Person", "Equipped", "Held") or (pc_name and scope.lower() == pc_name.lower()):
+                w_kg = max(0.0, _safe_float(it.get("weight_kg"), 0.0))
+                total_carried_kg += w_kg * max(1, qty)
+        return {
+            "shard": shard,
+            "worker_pid": os.getpid(),
+            "dirty": bool(duplicate_monikers or animal_speech_suspects),
+            "duplicate_monikers": duplicate_monikers,
+            "animal_speech_suspects": animal_speech_suspects,
+            "total_carried_kg": round(total_carried_kg, 3),
+            "zero_qty_items": zero_qty_items,
+        }
+
+    if shard == "spatial_atlas_and_hierarchy":
+        locations = payload.get("locations") or ()
+        known_by_low = {
+            str(loc.get("name") or "").strip().lower(): loc
+            for loc in locations
+            if isinstance(loc, Mapping) and str(loc.get("name") or "").strip()
+        }
+        hierarchy_map: Dict[str, Dict[str, str]] = {}
+        missing_hierarchy_count = 0
+        for loc in locations:
+            if not isinstance(loc, Mapping):
+                continue
+            lnm = str(loc.get("name") or "").strip()
+            if not lnm:
+                continue
+            b_id = extract_building_scope_id_for_location(lnm, known_locations_by_name=known_by_low)
+            c_id = extract_settlement_scope_id_for_location(lnm, known_locations_by_name=known_by_low)
+            _site, sub_r = LocationManager.split_site_and_subroom(lnm)
+            hierarchy_map[lnm] = {
+                "major_area": str(c_id or ""),
+                "building": str(b_id or ""),
+                "room": str(sub_r or lnm),
+            }
+            if not str(loc.get("hierarchy_json") or "").strip():
+                missing_hierarchy_count += 1
+        return {
+            "shard": shard,
+            "worker_pid": os.getpid(),
+            "dirty": missing_hierarchy_count > 0,
+            "analyzed_locations": len(hierarchy_map),
+            "missing_hierarchy_count": missing_hierarchy_count,
+            "current_location_components": hierarchy_map.get(cur_loc, {}),
+        }
+
+    # Default: 'memory_and_event_scope'
+    events = payload.get("events") or ()
+    memories = payload.get("associative_memories") or ()
+    unscoped_events = 0
+    cross_actor_suspects = 0
+    pc_low = pc_name.lower()
+    for ev in events:
+        if isinstance(ev, Mapping) and not str(ev.get("location") or "").strip():
+            unscoped_events += 1
+    for mem in memories:
+        if not isinstance(mem, Mapping):
+            continue
+        owner = str(mem.get("owner_actor") or mem.get("actor_name") or "").strip().lower()
+        txt = str(mem.get("memory_text") or mem.get("summary") or "").lower()
+        if owner and pc_low and owner != pc_low and "[subconscious" in txt:
+            cross_actor_suspects += 1
+    return {
+        "shard": shard or "memory_and_event_scope",
+        "worker_pid": os.getpid(),
+        "dirty": bool(unscoped_events > 0 or cross_actor_suspects > 0),
+        "unscoped_events": unscoped_events,
+        "cross_actor_suspects": cross_actor_suspects,
+    }
+
+
+def _prepare_npc_dossier_in_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Pre-computes per-NPC or per-group spatial proximity tier, simple-mind cognitive classification,
+    and compact visible-location context in parallel inside a CPU worker process.
+    """
+    entity = dict(payload.get("entity") or {})
+    player_loc = str(payload.get("player_location") or "").strip()
+    known_locations = payload.get("known_locations") or ()
+    known_by_low = {
+        str(kl.get("name") or "").strip().lower(): kl
+        for kl in known_locations
+        if isinstance(kl, Mapping) and str(kl.get("name") or "").strip()
+    }
+    ent_loc = str(entity.get("location") or "").strip()
+    prox_tier = NPCOrchestrator.classify_actor_spatial_proximity_tier(
+        actor_location=ent_loc,
+        player_location=player_loc,
+        known_locations_by_name=known_by_low,
+    )
+    sm_info = NPCOrchestrator.classify_simple_mind_entity_or_group(entity)
+    nearby_room_names: List[str] = []
+    if ent_loc:
+        ent_bldg = str(
+            extract_building_scope_id_for_location(ent_loc, known_locations_by_name=known_by_low) or ""
+        ).strip().lower()
+        for kl in known_locations:
+            if not isinstance(kl, Mapping):
+                continue
+            knm = str(kl.get("name") or "").strip()
+            if not knm or knm.lower() == ent_loc.lower():
+                continue
+            kb = str(
+                kl.get("building_id")
+                or extract_building_scope_id_for_location(knm, known_locations_by_name=known_by_low)
+                or ""
+            ).strip().lower()
+            if ent_bldg and kb == ent_bldg:
+                nearby_room_names.append(knm)
+                if len(nearby_room_names) >= 8:
+                    break
+    return {
+        "name": str(entity.get("name") or entity.get("group_name") or ""),
+        "worker_pid": os.getpid(),
+        "proximity_tier": prox_tier,
+        "is_simple_mind": bool(sm_info.get("is_simple_mind", False)),
+        "mind_archetype": str(sm_info.get("mind_archetype") or "full_sentient"),
+        "prompt_token_tier": "compact_simple_mind" if sm_info.get("is_simple_mind") else "full_sentient",
+        "nearby_same_building_rooms": nearby_room_names,
+    }
+
+
+def _ef_cpu_worker_execute_task(task_spec: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Top-level picklable worker process task dispatcher for `MulticoreCpuWorkerPoolSystem`.
+    Executes in isolated `spawn` child worker processes (with `IS_MULTIPROCESS_CPU_WORKER == True`).
+    """
+    t0 = time.perf_counter()
+    op = str(task_spec.get("op") or "ping_worker").strip().lower()
+    payload = task_spec.get("payload") if isinstance(task_spec.get("payload"), dict) else {}
+
+    if op == "ping_worker":
+        hold_ms = max(0.0, min(250.0, float(payload.get("hold_ms") or 0.0)))
+        if hold_ms > 0.0:
+            time.sleep(hold_ms / 1000.0)
+        return {
+            "ok": True,
+            "op": op,
+            "worker_pid": os.getpid(),
+            "is_cpu_worker": bool(IS_MULTIPROCESS_CPU_WORKER),
+            "cpu_count": os.cpu_count() or 1,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    if op == "sanitize_json_schema":
+        raw_schema = payload.get("raw_schema")
+        sanitized = _sanitize_ollama_json_schema_tree(raw_schema, 0)
+        return {
+            "ok": True,
+            "op": op,
+            "worker_pid": os.getpid(),
+            "result": sanitized,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    if op == "parse_pydantic_schema_dict":
+        raw_text = str(payload.get("raw_text") or "")
+        schema_name = str(payload.get("schema_name") or "").strip()
+        if schema_name == "CampaignStatePayload":
+            model_inst = parse_campaign_state_payload_resilient(raw_text, raise_on_error=False)
+            dumped = model_inst.model_dump() if hasattr(model_inst, "model_dump") else model_inst.dict()
+        elif schema_name in _CPU_WORKER_SCHEMA_REGISTRY:
+            schema_cls = _CPU_WORKER_SCHEMA_REGISTRY[schema_name]
+            model_inst = parse_pydantic_schema_resilient(raw_text, schema_cls)
+            dumped = model_inst.model_dump() if hasattr(model_inst, "model_dump") else model_inst.dict()
+        else:
+            parsed_dict, _ = repair_and_parse_json_dict(raw_text)
+            dumped = parsed_dict if isinstance(parsed_dict, dict) else {}
+        return {
+            "ok": True,
+            "op": op,
+            "worker_pid": os.getpid(),
+            "schema_name": schema_name,
+            "result": dumped,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    if op == "scrub_narrative_and_extract_hud":
+        raw_narrative = str(payload.get("raw_narrative") or "")
+        sanitized = strip_leaked_json(raw_narrative)
+        if not sanitized.strip() and raw_narrative.strip():
+            sanitized = _strip_balanced_tag_blocks(
+                raw_narrative,
+                ("SCENE_VISUAL", "STATE_DELTA", "HUD_SYNC"),
+            ).strip()
+        clean_prose = _strip_balanced_tag_blocks(
+            sanitized,
+            ("SCENE_VISUAL", "STATE_DELTA", "HUD_SYNC"),
+        )
+        clean_prose = sanitize_narrative_amorphous_crowd_voices(clean_prose)
+        hud_sync = extract_inline_hud_sync(raw_narrative)
+        return {
+            "ok": True,
+            "op": op,
+            "worker_pid": os.getpid(),
+            "result": {
+                "sanitized_narrative": sanitized,
+                "clean_prose": clean_prose,
+                "hud_sync": hud_sync,
+            },
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    if op == "synthesize_procedural_audio":
+        wav_bytes = _synthesize_procedural_audio_in_worker(payload)
+        return {
+            "ok": True,
+            "op": op,
+            "worker_pid": os.getpid(),
+            "result": wav_bytes,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    if op == "analyze_state_reconciliation_shard":
+        shard_report = _analyze_reconciliation_shard_in_worker(payload)
+        return {
+            "ok": True,
+            "op": op,
+            "worker_pid": os.getpid(),
+            "result": shard_report,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    if op == "prepare_npc_turn_dossier":
+        dossier = _prepare_npc_dossier_in_worker(payload)
+        return {
+            "ok": True,
+            "op": op,
+            "worker_pid": os.getpid(),
+            "result": dossier,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    raise ValueError(f"Unknown CPU worker task operation: '{op}'")
+
+
+class MulticoreCpuWorkerPoolSystem:
+    """
+    SUB-79 Managed Multi-Core CPU Worker Process Pool (`ProcessPoolExecutor` over `spawn` context):
+      - Bypasses Python's single-core GIL for pure-CPU turn bottlenecks (procedural audio/DSP waveform convolution,
+        campaign state reconciliation & deterministic audit scans, batch Pydantic JSON schema sanitization & resilient
+        parsing, narrative scrubbing, and parallel NPC spatial/cognitive dossier assembly).
+      - Spawned child worker processes set `IS_MULTIPROCESS_CPU_WORKER == True`, skipping `pygame`, `pymysql`, `genai`,
+        and `readline` imports, and sleep inside kernel pipe `read()` at 0.0% CPU whenever idle between turns.
+    """
+
+    def __init__(self, requested_workers: Any = "auto"):
+        self._lock = threading.Lock()
+        self._requested_raw: Any = requested_workers
+        self._target_workers: int = parse_cpu_worker_processes(requested_workers)
+        self._executor: Optional[concurrent.futures.ProcessPoolExecutor] = None
+        self._active_workers: int = 0
+        self._fallback_inline_reason: str = ""
+        self._observed_worker_pids: Set[int] = set()
+        self._total_tasks_submitted: int = 0
+        self._total_multiprocess_tasks: int = 0
+        self._total_inline_tasks: int = 0
+        self._total_batches_parallelized: int = 0
+
+    @staticmethod
+    def _ensure_spawn_pythonpath() -> None:
+        """
+        Ensures the directory containing `eternal_fiction/` or standalone `EternalFiction.py` is present in
+        `os.environ['PYTHONPATH']` before spawning worker subprocesses so both modular and standalone modes
+        import cleanly regardless of the caller's working directory or in-memory `sys.path` mutations.
+        """
+        candidate_dirs: List[str] = []
+        try:
+            app_root = get_application_root_dir()
+            if app_root and os.path.isdir(app_root):
+                candidate_dirs.append(os.path.abspath(app_root))
+        except Exception:
+            pass
+        try:
+            here_dir = os.path.dirname(os.path.abspath(__file__))
+            if here_dir and os.path.isdir(here_dir) and here_dir not in candidate_dirs:
+                candidate_dirs.append(here_dir)
+        except Exception:
+            pass
+        for sp in list(sys.path[:3]):
+            if sp and os.path.isdir(sp):
+                abs_sp = os.path.abspath(sp)
+                if (
+                    os.path.isfile(os.path.join(abs_sp, "EternalFiction.py"))
+                    or os.path.isdir(os.path.join(abs_sp, "eternal_fiction"))
+                ) and abs_sp not in candidate_dirs:
+                    candidate_dirs.append(abs_sp)
+
+        if not candidate_dirs:
+            return
+        existing = os.environ.get("PYTHONPATH", "")
+        existing_parts = [p for p in existing.split(os.pathsep) if p]
+        merged: List[str] = []
+        for d in candidate_dirs + existing_parts:
+            if d not in merged:
+                merged.append(d)
+        os.environ["PYTHONPATH"] = os.pathsep.join(merged)
+
+    def configure_workers(self, requested_workers: Any) -> int:
+        """Updates the target worker process count (`'auto'`, `1..32`, or `'off'`/`0`), recreating the pool if resized."""
+        new_count = parse_cpu_worker_processes(requested_workers)
+        old_exec: Optional[concurrent.futures.ProcessPoolExecutor] = None
+        with self._lock:
+            self._requested_raw = requested_workers
+            if new_count != self._target_workers:
+                self._target_workers = new_count
+                old_exec = self._executor
+                self._executor = None
+                self._active_workers = 0
+                self._observed_worker_pids.clear()
+                self._fallback_inline_reason = ""
+        if old_exec is not None:
+            try:
+                old_exec.shutdown(wait=True, cancel_futures=True)
+            except TypeError:
+                old_exec.shutdown(wait=True)
+            except Exception:
+                pass
+        return new_count
+
+    def _get_or_create_executor(self) -> Optional[concurrent.futures.ProcessPoolExecutor]:
+        if IS_MULTIPROCESS_CPU_WORKER:
+            return None
+        with self._lock:
+            if self._target_workers <= 1:
+                return None
+            if self._executor is not None:
+                return self._executor
+            if self._fallback_inline_reason:
+                return None
+            try:
+                self._ensure_spawn_pythonpath()
+                mp_ctx = multiprocessing.get_context("spawn")
+                pool = concurrent.futures.ProcessPoolExecutor(
+                    max_workers=self._target_workers,
+                    mp_context=mp_ctx,
+                )
+                self._executor = pool
+                self._active_workers = self._target_workers
+                return pool
+            except Exception as exc:
+                self._fallback_inline_reason = f"{type(exc).__name__}: {exc}"
+                self._executor = None
+                self._active_workers = 0
+                return None
+
+    def shutdown(self, wait: bool = True) -> None:
+        old_exec: Optional[concurrent.futures.ProcessPoolExecutor] = None
+        with self._lock:
+            old_exec = self._executor
+            self._executor = None
+            self._active_workers = 0
+        if old_exec is not None:
+            try:
+                old_exec.shutdown(wait=wait, cancel_futures=True)
+            except TypeError:
+                old_exec.shutdown(wait=wait)
+            except Exception:
+                pass
+
+    def execute_tasks_parallel(
+        self,
+        task_specs: Sequence[Dict[str, Any]],
+        min_items_for_multiprocess: int = 2,
+        timeout_seconds: float = 120.0,
+    ) -> List[Dict[str, Any]]:
+        """
+        Executes a batch of serializable CPU task specifications across the multi-core worker process pool
+        when `len(task_specs) >= min_items_for_multiprocess` and `target_workers >= 2`, preserving input order.
+        Automatically falls back to inline execution for single-item calls or if multiprocessing is disabled.
+        """
+        specs = list(task_specs or ())
+        if not specs:
+            return []
+
+        executor = (
+            self._get_or_create_executor()
+            if len(specs) >= max(1, int(min_items_for_multiprocess))
+            else None
+        )
+        if executor is None:
+            out_inline: List[Dict[str, Any]] = []
+            for sp in specs:
+                res = _ef_cpu_worker_execute_task(sp)
+                out_inline.append(res)
+            with self._lock:
+                self._total_tasks_submitted += len(specs)
+                self._total_inline_tasks += len(specs)
+            return out_inline
+
+        try:
+            futures = [executor.submit(_ef_cpu_worker_execute_task, sp) for sp in specs]
+            results: List[Dict[str, Any]] = [fut.result(timeout=timeout_seconds) for fut in futures]
+            pids = {int(r["worker_pid"]) for r in results if isinstance(r, dict) and r.get("worker_pid")}
+            with self._lock:
+                self._total_tasks_submitted += len(specs)
+                self._total_multiprocess_tasks += len(specs)
+                self._total_batches_parallelized += 1
+                self._observed_worker_pids.update(pids)
+            return results
+        except Exception as exc:
+            # Self-heal broken process pool cleanly and complete batch inline so no turn ever fails
+            with self._lock:
+                self._fallback_inline_reason = f"{type(exc).__name__}: {exc}"
+            self.shutdown(wait=False)
+            out_fb = [_ef_cpu_worker_execute_task(sp) for sp in specs]
+            with self._lock:
+                self._total_tasks_submitted += len(specs)
+                self._total_inline_tasks += len(specs)
+            return out_fb
+
+    def warmup_and_probe_workers(self, hold_ms: float = 25.0) -> Dict[str, Any]:
+        """
+        Dispatches `target_workers` concurrent `ping_worker` tasks simultaneously (holding briefly so the OS
+        assigns each task to a distinct idle worker process) and returns active worker PIDs and core count.
+        """
+        n_target = max(1, self._target_workers)
+        if n_target <= 1:
+            single = _ef_cpu_worker_execute_task({"op": "ping_worker", "payload": {"hold_ms": 0.0}})
+            return {
+                "multiprocess_enabled": False,
+                "configured_workers": self._target_workers,
+                "distinct_worker_pids": [int(single["worker_pid"])],
+                "main_pid": os.getpid(),
+                "all_workers_isolated": False,
+            }
+        tasks = [
+            {"op": "ping_worker", "payload": {"hold_ms": float(hold_ms)}}
+            for _ in range(n_target)
+        ]
+        replies = self.execute_tasks_parallel(tasks, min_items_for_multiprocess=1, timeout_seconds=30.0)
+        main_pid = os.getpid()
+        worker_pids = sorted({int(r["worker_pid"]) for r in replies if isinstance(r, dict) and r.get("worker_pid")})
+        isolated = all(pid != main_pid for pid in worker_pids) and all(
+            bool(r.get("is_cpu_worker")) for r in replies
+        )
+        return {
+            "multiprocess_enabled": bool(isolated and len(worker_pids) >= 1),
+            "configured_workers": self._target_workers,
+            "distinct_worker_pids": worker_pids,
+            "distinct_worker_count": len(worker_pids),
+            "main_pid": main_pid,
+            "all_workers_isolated": isolated,
+            "fallback_reason": self._fallback_inline_reason,
+        }
+
+    def get_status_snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "requested_setting": str(self._requested_raw),
+                "target_workers": self._target_workers,
+                "pool_initialized": self._executor is not None,
+                "active_workers": self._active_workers if self._executor is not None else 0,
+                "detected_cpu_cores": os.cpu_count() or 1,
+                "main_pid": os.getpid(),
+                "observed_worker_pids": sorted(self._observed_worker_pids),
+                "total_tasks_submitted": self._total_tasks_submitted,
+                "total_multiprocess_tasks": self._total_multiprocess_tasks,
+                "total_inline_tasks": self._total_inline_tasks,
+                "total_batches_parallelized": self._total_batches_parallelized,
+                "fallback_inline_reason": self._fallback_inline_reason,
+            }
+
+    @staticmethod
+    def get_cached_sanitized_ollama_schema(resp_schema: Any) -> Any:
+        """
+        Memoizes sanitized Pydantic JSON Schemas by schema class so repeated structured LLM calls
+        (including parallel micro-need, semantic-boundary, and NPC turns) skip regenerating and
+        recursively traversing nested `$defs` trees on the main GIL thread.
+        """
+        if resp_schema is None:
+            return None
+        cache_key = ""
+        if isinstance(resp_schema, type):
+            cache_key = f"{getattr(resp_schema, '__module__', '')}.{getattr(resp_schema, '__qualname__', resp_schema.__name__)}"
+            with _SANITIZED_OLLAMA_SCHEMA_LOCK:
+                cached = _SANITIZED_OLLAMA_SCHEMA_CACHE.get(cache_key)
+            if cached is not None:
+                return copy.deepcopy(cached)
+
+        if hasattr(resp_schema, "model_json_schema"):
+            raw = resp_schema.model_json_schema()
+        elif hasattr(resp_schema, "schema"):
+            raw = resp_schema.schema()
+        elif isinstance(resp_schema, dict):
+            raw = resp_schema
+        else:
+            return None
+
+        sanitized = _sanitize_ollama_json_schema_tree(raw, 0)
+        if cache_key and isinstance(sanitized, dict):
+            with _SANITIZED_OLLAMA_SCHEMA_LOCK:
+                _SANITIZED_OLLAMA_SCHEMA_CACHE[cache_key] = copy.deepcopy(sanitized)
+        return sanitized
+
+
+_SHARED_CPU_WORKER_POOL: Optional[MulticoreCpuWorkerPoolSystem] = None
+_SHARED_CPU_WORKER_POOL_LOCK = threading.Lock()
+
+
+def get_shared_cpu_worker_pool(requested_workers: Any = None) -> MulticoreCpuWorkerPoolSystem:
+    """Returns the process-wide `MulticoreCpuWorkerPoolSystem` singleton (reconfiguring if `requested_workers` is passed)."""
+    global _SHARED_CPU_WORKER_POOL
+    with _SHARED_CPU_WORKER_POOL_LOCK:
+        if _SHARED_CPU_WORKER_POOL is None:
+            init_req = requested_workers if requested_workers is not None else "auto"
+            _SHARED_CPU_WORKER_POOL = MulticoreCpuWorkerPoolSystem(requested_workers=init_req)
+            return _SHARED_CPU_WORKER_POOL
+    if requested_workers is not None:
+        _SHARED_CPU_WORKER_POOL.configure_workers(requested_workers)
+    return _SHARED_CPU_WORKER_POOL
+
+
+def shutdown_shared_cpu_worker_pool(wait: bool = False) -> None:
+    """Cleanly terminates all spawned CPU worker subprocesses on `/quit`, `EOFError`, or interpreter exit."""
+    global _SHARED_CPU_WORKER_POOL
+    pool_ref: Optional[MulticoreCpuWorkerPoolSystem] = None
+    with _SHARED_CPU_WORKER_POOL_LOCK:
+        pool_ref = _SHARED_CPU_WORKER_POOL
+        _SHARED_CPU_WORKER_POOL = None
+    if pool_ref is not None:
+        pool_ref.shutdown(wait=wait)
+
+
+if not IS_MULTIPROCESS_CPU_WORKER:
+    atexit.register(shutdown_shared_cpu_worker_pool)
+
+
+def synthesize_audio_batch_parallel(audio_specs: Sequence[Dict[str, Any]]) -> List[bytes]:
+    """Synthesizes multiple procedural ambient/SFX/DSP WAV buffers concurrently across CPU worker processes."""
+    specs = [{"op": "synthesize_procedural_audio", "payload": dict(sp)} for sp in (audio_specs or ())]
+    if not specs:
+        return []
+    pool = get_shared_cpu_worker_pool()
+    replies = pool.execute_tasks_parallel(specs, min_items_for_multiprocess=2)
+    return [bytes(r.get("result") or b"") for r in replies]
+
+
+def parse_schemas_batch_parallel(items: Sequence[Tuple[str, Any]]) -> List[Any]:
+    """
+    Parses and validates multiple `(raw_json_text, SchemaClass)` LLM outputs in parallel across CPU worker
+    processes, hydrating each validated `model_dump()` dict back into its target `SchemaClass` instance.
+    """
+    pairs = list(items or ())
+    if not pairs:
+        return []
+    specs = [
+        {
+            "op": "parse_pydantic_schema_dict",
+            "payload": {
+                "raw_text": str(raw_txt or ""),
+                "schema_name": getattr(cls_obj, "__name__", str(cls_obj or "")),
+            },
+        }
+        for raw_txt, cls_obj in pairs
+    ]
+    pool = get_shared_cpu_worker_pool()
+    replies = pool.execute_tasks_parallel(specs, min_items_for_multiprocess=2)
+    hydrated: List[Any] = []
+    for (_raw_txt, cls_obj), rep in zip(pairs, replies):
+        dumped = rep.get("result") if isinstance(rep, dict) else {}
+        if isinstance(cls_obj, type) and hasattr(cls_obj, "model_validate") and isinstance(dumped, dict):
+            try:
+                hydrated.append(cls_obj.model_validate(dumped))
+                continue
+            except Exception:
+                pass
+        if isinstance(cls_obj, type) and callable(cls_obj) and isinstance(dumped, dict):
+            try:
+                hydrated.append(cls_obj(**dumped))
+                continue
+            except Exception:
+                pass
+        hydrated.append(dumped)
+    return hydrated
+
+
+def run_parallel_state_reconciliation_shards(snapshot: Mapping[str, Any], turn_text: str = "") -> Dict[str, Any]:
+    """
+    Splits full-campaign deterministic reconciliation & audit pre-scanning into 4 independent CPU shards
+    (`ontic_and_epistemic`, `singularity_and_inventory`, `spatial_atlas_and_hierarchy`, `memory_and_event_scope`)
+    and executes them concurrently across the multi-core CPU worker pool.
+    """
+    camp = snapshot.get("campaign") if isinstance(snapshot.get("campaign"), Mapping) else {}
+    pc_name = str(
+        snapshot.get("protagonist_name")
+        or (camp or {}).get("character_name")
+        or ""
+    ).strip()
+    cur_loc = str(snapshot.get("current_location") or "").strip()
+    people = list(snapshot.get("people") or ())
+    locations = list(snapshot.get("locations") or ())
+    items = list(snapshot.get("items") or ())
+    events = list(snapshot.get("events") or ())
+    assoc_mems = list(snapshot.get("associative_memories") or ())
+
+    specs = [
+        {
+            "op": "analyze_state_reconciliation_shard",
+            "payload": {
+                "shard": "ontic_and_epistemic",
+                "protagonist_name": pc_name,
+                "current_location": cur_loc,
+                "turn_text": turn_text,
+                "people": people,
+                "locations": locations,
+            },
+        },
+        {
+            "op": "analyze_state_reconciliation_shard",
+            "payload": {
+                "shard": "singularity_and_inventory",
+                "protagonist_name": pc_name,
+                "current_location": cur_loc,
+                "people": people,
+                "items": items,
+            },
+        },
+        {
+            "op": "analyze_state_reconciliation_shard",
+            "payload": {
+                "shard": "spatial_atlas_and_hierarchy",
+                "protagonist_name": pc_name,
+                "current_location": cur_loc,
+                "locations": locations,
+            },
+        },
+        {
+            "op": "analyze_state_reconciliation_shard",
+            "payload": {
+                "shard": "memory_and_event_scope",
+                "protagonist_name": pc_name,
+                "current_location": cur_loc,
+                "events": events,
+                "associative_memories": assoc_mems,
+            },
+        },
+    ]
+    pool = get_shared_cpu_worker_pool()
+    replies = pool.execute_tasks_parallel(specs, min_items_for_multiprocess=2)
+    by_shard: Dict[str, Any] = {}
+    worker_pids: Set[int] = set()
+    for rep in replies:
+        if isinstance(rep, dict):
+            if rep.get("worker_pid"):
+                worker_pids.add(int(rep["worker_pid"]))
+            res_d = rep.get("result")
+            if isinstance(res_d, dict) and res_d.get("shard"):
+                by_shard[str(res_d["shard"])] = res_d
+    return {
+        "shards": by_shard,
+        "any_dirty": any(bool(v.get("dirty")) for v in by_shard.values() if isinstance(v, Mapping)),
+        "worker_pids": sorted(worker_pids),
+    }
+
+
+def prepare_npc_dossiers_batch_parallel(
+    entities: Sequence[Mapping[str, Any]],
+    player_location: str,
+    known_locations: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Pre-computes spatial proximity, simple-mind tier, and same-building rooms for N NPCs/groups across CPU cores."""
+    ent_list = [dict(e) for e in (entities or ()) if isinstance(e, Mapping)]
+    if not ent_list:
+        return []
+    compact_locs = [
+        {
+            "name": str(kl.get("name") or ""),
+            "region": str(kl.get("region") or ""),
+            "building_id": str(kl.get("building_id") or ""),
+            "building_name": str(kl.get("building_name") or ""),
+        }
+        for kl in (known_locations or ())
+        if isinstance(kl, Mapping) and str(kl.get("name") or "").strip()
+    ]
+    specs = [
+        {
+            "op": "prepare_npc_turn_dossier",
+            "payload": {
+                "entity": ent,
+                "player_location": str(player_location or ""),
+                "known_locations": compact_locs,
+            },
+        }
+        for ent in ent_list
+    ]
+    pool = get_shared_cpu_worker_pool()
+    replies = pool.execute_tasks_parallel(specs, min_items_for_multiprocess=2)
+    return [dict(r.get("result") or {}) for r in replies]
+
+
+get_cached_sanitized_ollama_schema = MulticoreCpuWorkerPoolSystem.get_cached_sanitized_ollama_schema
+
+# =====================================================================
+# [46] RUNTIME SYSTEM — eternal_fiction/runtime/pool_and_terminal.py (ModelTaskRouterSystem)
 # =====================================================================
 
 TASK_MODEL_ROUTING_TABLE: Dict[str, str] = {
@@ -87632,9 +92647,11 @@ class TurnResolutionSpinner:
 
     def force_clear(self):
         thread_to_join = None
+        was_running = False
         with self._lock:
             self._depth = 0
             if self._running:
+                was_running = True
                 self._running = False
                 if self._start_time:
                     self.last_elapsed_seconds = max(0.0, time.time() - self._start_time)
@@ -87643,12 +92660,13 @@ class TurnResolutionSpinner:
                 self._thread = None
         if thread_to_join and thread_to_join.is_alive() and threading.current_thread() is not thread_to_join:
             thread_to_join.join(timeout=0.5)
-        with self._lock:
-            try:
-                sys.stdout.write("\r\033[K")
-                sys.stdout.flush()
-            except Exception:
-                pass
+        if was_running:
+            with self._lock:
+                try:
+                    sys.stdout.write("\r\033[K")
+                    sys.stdout.flush()
+                except Exception:
+                    pass
 
     @contextlib.contextmanager
     def active(self, message: str = "Resolving turn"):
@@ -87987,43 +93005,68 @@ wait_for_any_key = ModelTaskRouterSystem.wait_for_any_key
 TURN_SPINNER = TurnResolutionSpinner()
 
 # =====================================================================
-# [46] RUNTIME SYSTEM — eternal_fiction/runtime/audio_and_scene.py (VoiceAndImageHelperSystem)
+# [47] RUNTIME SYSTEM — eternal_fiction/runtime/audio_and_scene.py (VoiceAndImageHelperSystem)
 # =====================================================================
 
 class SceneWindowManager:
     """
     Manages a persistent, non-blocking 800x600 Pygame window that displays
     the current turn's generated scene illustration (POV+PC, Dialogue Closeup, or Isometric Tactical).
+    SUB-79 Zero-Idle-CPU Design:
+      - Lazily opens the SDL window only when the first actual scene image arrives (or `force_open=True`),
+        avoiding an idle X11/Wayland/Mesa software-compositor thread when no visuals have been rendered.
+      - Uses an event-driven `threading.Event` wakeup (`_wake_event.wait(0.50)`) instead of 60ms busy-polling
+        so idle window maintenance consumes ~0.0% CPU while waking in 0ms on new scene frames.
     """
 
-    def __init__(self, enabled: bool = True, asset_dir: str = "./visuals"):
+    def __init__(self, enabled: bool = True, asset_dir: str = "./visuals", lazy_open: bool = True):
         self.enabled = enabled
         self.asset_dir = asset_dir
-        os.makedirs(self.asset_dir, exist_ok=True)
+        if not IS_MULTIPROCESS_CPU_WORKER:
+            os.makedirs(self.asset_dir, exist_ok=True)
         self.width = 800
         self.height = 600
         self._running = False
+        self._idle_mode = False
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._wake_event = threading.Event()
         self._current_image_bytes: Optional[bytes] = None
         self._current_caption: str = "RPG Scene Visualizer"
         self._current_mode: str = "POV_AND_PC"
         self._needs_redraw = False
 
-        if self.enabled:
-            self.start()
+        if self.enabled and not lazy_open and not _HEADLESS_TEST_MODE and not IS_MULTIPROCESS_CPU_WORKER:
+            self.start(force_open=True)
 
-    def start(self):
+    def start(self, force_open: bool = False):
+        if _HEADLESS_TEST_MODE or IS_MULTIPROCESS_CPU_WORKER or not self.enabled:
+            return
+        with self._lock:
+            has_image = self._current_image_bytes is not None
+        if not force_open and not has_image:
+            # Defer spawning SDL display thread until first actual scene image arrives
+            return
         if self._running:
+            self._wake_event.set()
             return
         self._running = True
-        self._thread = threading.Thread(target=self._window_loop, daemon=True)
+        self._wake_event.clear()
+        self._thread = threading.Thread(target=self._window_loop, name="EternalFictionSceneWindow", daemon=True)
         self._thread.start()
+
+    def enter_idle_mode(self):
+        self._idle_mode = True
+
+    def exit_idle_mode(self):
+        self._idle_mode = False
 
     def stop(self):
         self._running = False
+        self._wake_event.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.5)
+        self._thread = None
 
     def _window_loop(self):
         try:
@@ -88041,10 +93084,17 @@ class SceneWindowManager:
             pygame.display.flip()
 
             while self._running:
-                for event in pygame.event.get():
-                    if event.type == pygame.QUIT:
+                self._wake_event.clear()
+                ev_count = 0
+                for event in (pygame.event.get() or ()):
+                    ev_count += 1
+                    if getattr(event, "type", None) == getattr(pygame, "QUIT", -1):
                         self._running = False
                         break
+                    if ev_count >= 64:
+                        break
+                if not self._running:
+                    break
 
                 with self._lock:
                     if self._needs_redraw and self._current_image_bytes:
@@ -88065,7 +93115,8 @@ class SceneWindowManager:
                             print(f"  [Visual Render Notice] Could not blit scene image: {e}")
                         self._needs_redraw = False
 
-                time.sleep(0.06)
+                wait_timeout = 0.75 if self._idle_mode else 0.35
+                self._wake_event.wait(timeout=wait_timeout)
         except Exception as e:
             print(f"  [Visual Window Notice] Display unavailable ({e}). Running without scene window.")
             self._running = False
@@ -88076,6 +93127,9 @@ class SceneWindowManager:
             self._current_mode = mode
             self._current_caption = f"Scene Visualizer — [{mode}] {caption[:60]}"
             self._needs_redraw = True
+        if self.enabled and not self._running:
+            self.start(force_open=True)
+        self._wake_event.set()
 
 
 class ProceduralSoundLab:
@@ -88246,6 +93300,7 @@ class AudioSceneDirector:
             k: v.copy() for k, v in BASE_VOICE_MAP.items()
         }
         self.current_ambient_key: Optional[str] = None
+        self._ambient_paused_for_idle: bool = False
         self.mixer_ready = False
         self._reusable_sound_cache: Dict[str, pygame.mixer.Sound] = {}
         self.speech_history: Deque[Dict[str, Any]] = deque(maxlen=200)
@@ -88255,13 +93310,20 @@ class AudioSceneDirector:
 
         self.sync_voices_from_db()
 
-        if self.enabled:
+        if self.enabled and not _HEADLESS_TEST_MODE and not IS_MULTIPROCESS_CPU_WORKER:
             self._init_mixer()
         self.prune_rolling_tts_cache()
 
     def _init_mixer(self):
+        if _HEADLESS_TEST_MODE or IS_MULTIPROCESS_CPU_WORKER:
+            self.mixer_ready = False
+            return
+        sdl_drv = os.environ.get("SDL_AUDIODRIVER", "").strip().lower()
+        if sdl_drv in ("dummy", "disk"):
+            self.mixer_ready = False
+            return
         try:
-            pygame.mixer.init(frequency=SAMPLE_RATE, size=-16, channels=1, buffer=2048)
+            pygame.mixer.init(frequency=SAMPLE_RATE, size=-16, channels=1, buffer=4096)
             pygame.mixer.set_num_channels(4)
             self.ambient_channel = pygame.mixer.Channel(0)
             self.sfx_channel = pygame.mixer.Channel(1)
@@ -88701,6 +93763,7 @@ class AudioSceneDirector:
     def set_ambient_for_location(self, location_name: str):
         if not self.enabled or not self.mixer_ready:
             return
+        self._ambient_paused_for_idle = False
         if location_name == self.current_ambient_key and self.ambient_channel.get_busy():
             return
         self.current_ambient_key = location_name
@@ -88711,7 +93774,35 @@ class AudioSceneDirector:
             time.sleep(0.1)
         self.ambient_channel.play(sound, loops=-1, fade_ms=1000)
 
+    def enter_idle_input_wait(self, keep_ambient_while_idle: bool = False):
+        """
+        SUB-79 Zero-Idle-CPU Audio Discipline:
+        When waiting at the interactive CLI prompt (`input()`) and `ambient_while_idle` is `off` (default),
+        pauses the infinite `loops=-1` ambient channel so SDL2's audio mixer/resampler thread consumes 0.0% CPU
+        instead of running continuous audio buffer callbacks while idle.
+        """
+        if keep_ambient_while_idle or not self.mixer_ready:
+            return
+        try:
+            if hasattr(self, "ambient_channel") and self.ambient_channel.get_busy():
+                self.ambient_channel.pause()
+                self._ambient_paused_for_idle = True
+        except Exception:
+            pass
+
+    def resume_from_idle_input_wait(self):
+        """Unpauses ambient audio seamlessly when the user submits the next turn input."""
+        if not self.enabled or not self.mixer_ready or not self._ambient_paused_for_idle:
+            return
+        self._ambient_paused_for_idle = False
+        try:
+            if hasattr(self, "ambient_channel"):
+                self.ambient_channel.unpause()
+        except Exception:
+            pass
+
     def stop_ambient(self):
+        self._ambient_paused_for_idle = False
         if self.mixer_ready and self.ambient_channel.get_busy():
             self.ambient_channel.fadeout(600)
         self.current_ambient_key = None
@@ -88725,6 +93816,41 @@ class AudioSceneDirector:
         if wait:
             while self.sfx_channel.get_busy():
                 time.sleep(0.03)
+
+    def _prewarm_uncached_procedural_sounds_parallel(self, execution_queue: Sequence[Dict[str, Any]]) -> None:
+        """
+        SUB-79 Multi-Core Procedural Audio Offloading:
+        Synthesizes any uncached `[AMBIENT: ...]` and `[SFX: ...]` WAV files referenced in `execution_queue`
+        concurrently across CPU worker processes instead of running 192,000-sample `np.convolve` serially on 1 core.
+        """
+        if not self.enabled or not self.mixer_ready:
+            return
+        pending_jobs: List[Tuple[str, Dict[str, Any]]] = []
+        seen_paths: Set[str] = set()
+        for item in (execution_queue or ()):
+            itype = str(item.get("type") or "")
+            raw_val = str(item.get("value") or "").strip()
+            if itype not in ("ambient", "sfx") or not raw_val:
+                continue
+            safe_name = (re.sub(r"[^a-z0-9_]+", "_", raw_val.lower()).strip("_") or "default")[:80]
+            target_dir = self.ambient_dir if itype == "ambient" else self.sfx_dir
+            file_path = os.path.join(target_dir, f"{safe_name}.wav")
+            if file_path in seen_paths or os.path.isfile(file_path):
+                continue
+            seen_paths.add(file_path)
+            if itype == "ambient":
+                pending_jobs.append((file_path, {"kind": "ambient_loop", "scene_key": raw_val, "sample_rate": SAMPLE_RATE}))
+            else:
+                pending_jobs.append((file_path, {"kind": "sfx", "sfx_name": raw_val, "sample_rate": SAMPLE_RATE}))
+        if len(pending_jobs) >= 2:
+            wav_blobs = synthesize_audio_batch_parallel([spec for _fp, spec in pending_jobs])
+            for (fp, _spec), wav_b in zip(pending_jobs, wav_blobs):
+                if wav_b:
+                    try:
+                        with open(fp, "wb") as wf:
+                            wf.write(wav_b)
+                    except OSError:
+                        pass
 
     def compile_speech_to_cache(self, speaker: str, text: str) -> Optional[str]:
         sanitized = strip_leaked_json(text)
@@ -89072,27 +94198,41 @@ class AudioSceneDirector:
                     "wav_path": None,
                 })
 
+        self._prewarm_uncached_procedural_sounds_parallel(execution_queue)
+
         if self.is_tts_model_enabled() and speech_segments_to_compile > 0:
             on_cooldown, rem_secs = self.is_tts_on_cooldown()
+            speech_items = [item for item in execution_queue if item["type"] == "speech"]
             if on_cooldown:
                 print(
                     f"  [TTS Cooldown Active] Voice generation paused for "
                     f"{self._format_duration(rem_secs)} (SFX, ambient & cached clips still active)."
                 )
-                for item in execution_queue:
-                    if item["type"] == "speech":
+                for item in speech_items:
+                    try:
+                        item["wav_path"] = self.compile_speech_to_cache(item["speaker"], item["raw_text"])
+                    except Exception:
+                        item["wav_path"] = None
+            elif len(speech_items) >= 2:
+                log_model_task(f"  [*] Pre-compiling {speech_segments_to_compile} voice segments in parallel for zero-pause playback...")
+                max_tts_workers = min(4, len(speech_items))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_tts_workers) as tts_pool:
+                    futs = [
+                        tts_pool.submit(self.compile_speech_to_cache, item["speaker"], item["raw_text"])
+                        for item in speech_items
+                    ]
+                    for item, fut in zip(speech_items, futs):
                         try:
-                            item["wav_path"] = self.compile_speech_to_cache(item["speaker"], item["raw_text"])
+                            item["wav_path"] = fut.result()
                         except Exception:
                             item["wav_path"] = None
             else:
                 log_model_task(f"  [*] Pre-compiling {speech_segments_to_compile} voice segments for zero-pause playback...")
-                for item in execution_queue:
-                    if item["type"] == "speech":
-                        try:
-                            item["wav_path"] = self.compile_speech_to_cache(item["speaker"], item["raw_text"])
-                        except Exception:
-                            item["wav_path"] = None
+                for item in speech_items:
+                    try:
+                        item["wav_path"] = self.compile_speech_to_cache(item["speaker"], item["raw_text"])
+                    except Exception:
+                        item["wav_path"] = None
 
         TURN_SPINNER.force_clear()
         self.play_ready_chime()
@@ -89485,7 +94625,7 @@ build_ollama_image_model_candidates = VoiceAndImageHelperSystem.build_ollama_ima
 parse_ollama_image_response_bytes = VoiceAndImageHelperSystem.parse_ollama_image_response_bytes
 
 # =====================================================================
-# [47] DATABASE SYSTEM — eternal_fiction/database/connection_and_schema.py (DBConnectionAndSchemaMixin)
+# [48] DATABASE SYSTEM — eternal_fiction/database/connection_and_schema.py (DBConnectionAndSchemaMixin)
 # =====================================================================
 
 DEFAULT_MARIADB_POOL_SIZE = 4
@@ -89842,6 +94982,10 @@ class DBConnectionAndSchemaMixin:
         atexit.register(_atexit_close_pool_weakref, weakref.ref(self._pool))
         self._state_mutation_seq: int = 0
         self._cached_export_full_state: Optional[Tuple[int, int, float, Dict[str, Any]]] = None
+        self._healer_clean_seq_lock = threading.Lock()
+        self._healer_clean_seq_cache: Dict[Tuple[int, str], Tuple[int, Any]] = {}
+        self._healer_memo_hits: int = 0
+        self._healer_memo_runs: int = 0
         self._pos_debug_insert_counter: int = 0
         self._actor_tls = threading.local()
         self._init_database()
@@ -89888,6 +95032,52 @@ class DBConnectionAndSchemaMixin:
     def _bump_state_mutation_seq(self) -> None:
         self._state_mutation_seq = int(getattr(self, "_state_mutation_seq", 0)) + 1
         self._cached_export_full_state = None
+
+    def run_idempotent_campaign_healer_once_per_mutation(
+        self,
+        healer_key: str,
+        healer_fn: Callable[[], Any],
+        campaign_id: Optional[int] = None,
+    ) -> Any:
+        """
+        SUB-79 O(1) Mutation-Sequence Healer Deduplicator:
+        Skips redundant full-table regex/DB reconciliation passes when `_state_mutation_seq` has not
+        changed since `healer_key` last certified or healed `campaign_id`.
+        """
+        cid = int(campaign_id) if campaign_id is not None else int(self.get_active_campaign_id())
+        cur_seq = int(getattr(self, "_state_mutation_seq", 0))
+        lock = getattr(self, "_healer_clean_seq_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._healer_clean_seq_lock = lock
+        cache = getattr(self, "_healer_clean_seq_cache", None)
+        if cache is None:
+            cache = {}
+            self._healer_clean_seq_cache = cache
+
+        ckey = (cid, str(healer_key))
+        with lock:
+            hit = cache.get(ckey)
+            if hit is not None and hit[0] == cur_seq:
+                self._healer_memo_hits = int(getattr(self, "_healer_memo_hits", 0)) + 1
+                return copy.deepcopy(hit[1])
+
+        res = healer_fn()
+        post_seq = int(getattr(self, "_state_mutation_seq", 0))
+        with lock:
+            self._healer_memo_runs = int(getattr(self, "_healer_memo_runs", 0)) + 1
+            if len(cache) > 256:
+                cache.clear()
+            cache[ckey] = (post_seq, copy.deepcopy(res))
+        return res
+
+    def get_healer_deduplication_stats(self) -> Dict[str, int]:
+        return {
+            "state_mutation_seq": int(getattr(self, "_state_mutation_seq", 0)),
+            "healer_memo_hits": int(getattr(self, "_healer_memo_hits", 0)),
+            "healer_memo_runs": int(getattr(self, "_healer_memo_runs", 0)),
+            "cached_entries": len(getattr(self, "_healer_clean_seq_cache", {}) or {}),
+        }
 
     def _open_raw_connection(self, use_db: bool = True):
         cfg = {k: v for k, v in self.config.items() if k not in _NON_PYMYSQL_POOL_CONFIG_KEYS}
@@ -92037,7 +97227,7 @@ class DBConnectionAndSchemaMixin:
             pass
 
 # =====================================================================
-# [48] TEMPORAL SYSTEM — eternal_fiction/systems/temporal/db_temporal.py (DBTemporalAndWorldMixin)
+# [49] TEMPORAL SYSTEM — eternal_fiction/systems/temporal/db_temporal.py (DBTemporalAndWorldMixin)
 # =====================================================================
 
 class DBTemporalAndWorldMixin:
@@ -93889,7 +99079,7 @@ class DBTemporalAndWorldMixin:
             conn.close()
 
 # =====================================================================
-# [49] SPATIAL SYSTEM — eternal_fiction/systems/spatial/db_spatial.py (DBSpatialAndActionsMixin)
+# [50] SPATIAL SYSTEM — eternal_fiction/systems/spatial/db_spatial.py (DBSpatialAndActionsMixin)
 # =====================================================================
 
 class DBSpatialAndActionsMixin:
@@ -99484,10 +104674,12 @@ class DBSpatialAndActionsMixin:
         campaign_id: Optional[int] = None,
         authoritative_interactions: Optional[Sequence[Any]] = None,
         llm_authoritative: bool = False,
+        authoritative_held_transfers: Optional[Sequence[Any]] = None,
+        authoritative_category_selectors: Optional[Sequence[Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Lazy-spawns interacted scenery objects into Location Inventory first, and moves liftable
-        taken scenery objects into `actor_name`'s Character Inventory.
+        SUB-48 / SUB-64 / SUB-76: Executes authoritative held/nested inventory transfers, category-level bulk
+        drops, existing room-item pickups, and lazy scenery object spawning into `items`.
         """
         cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
         actor = str(actor_name or self.get_protagonist_name(cid) or "Protagonist").strip()
@@ -99501,6 +104693,22 @@ class DBSpatialAndActionsMixin:
             with conn.cursor() as cur:
                 cur.execute("SELECT * FROM items WHERE campaign_id = %s AND is_archived = 0 AND quantity > 0;", (cid,))
                 existing_items = list(cur.fetchall() or [])
+                cur.execute("SELECT name FROM people WHERE campaign_id = %s;", (cid,))
+                known_people_names: Set[str] = {
+                    str(r_p.get("name") or "").strip()
+                    for r_p in (cur.fetchall() or [])
+                    if str(r_p.get("name") or "").strip()
+                }
+                if actor:
+                    known_people_names.add(actor)
+                cur.execute("SELECT name FROM locations WHERE campaign_id = %s;", (cid,))
+                known_location_names: Set[str] = {
+                    str(r_l.get("name") or "").strip()
+                    for r_l in (cur.fetchall() or [])
+                    if str(r_l.get("name") or "").strip()
+                }
+                if loc:
+                    known_location_names.add(loc)
                 cur.execute(
                     "SELECT carry_capacity_kg, skills_and_quirks, description FROM people WHERE campaign_id = %s AND LOWER(name) = LOWER(%s) LIMIT 1;",
                     (cid, actor),
@@ -99518,6 +104726,8 @@ class DBSpatialAndActionsMixin:
                     carry_capacity_kg=cap_kg,
                     protagonist_name=str(camp.get("character_name") or ""),
                     current_location=loc,
+                    known_people_names=known_people_names,
+                    known_location_names=known_location_names,
                 )
                 res = detect_and_lazy_spawn_interacted_scenery(
                     action_text=action_text,
@@ -99529,13 +104739,19 @@ class DBSpatialAndActionsMixin:
                     current_elapsed_hours=cur_hrs,
                     authoritative_interactions=authoritative_interactions,
                     llm_authoritative=llm_authoritative,
+                    authoritative_held_transfers=authoritative_held_transfers,
+                    authoritative_category_selectors=authoritative_category_selectors,
+                    known_people_names=known_people_names,
+                    known_location_names=known_location_names,
                 )
+                for tr_it in (res.get("transferred_existing_items") or []):
+                    self._upsert_physical_item_row_cursor(cur, cid, tr_it, current_elapsed_hours=cur_hrs)
                 for sp in (res.get("spawned_items") or []):
                     self._upsert_physical_item_row_cursor(cur, cid, sp, current_elapsed_hours=cur_hrs)
             conn.commit()
         finally:
             conn.close()
-        if res.get("spawned_items") and hasattr(self, "_bump_state_mutation_seq"):
+        if (res.get("spawned_items") or res.get("transferred_existing_items")) and hasattr(self, "_bump_state_mutation_seq"):
             self._bump_state_mutation_seq()
             self._cached_export_full_state = None
         return res
@@ -99590,6 +104806,126 @@ class DBSpatialAndActionsMixin:
             self._bump_state_mutation_seq()
             self._cached_export_full_state = None
         return sweep_res
+
+    def get_character_on_person_inventory_report(
+        self,
+        character_name: Optional[str] = None,
+        mode_or_filter: str = "",
+        campaign_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        SUB-77: Queries live MariaDB `items`, `people`, `locations`, `equipment_devices`, and `contaminants`
+        to compile an authoritative, zero-LLM-call on-person inventory report for `/inventory` (`/inv`).
+        Supports optional `npc <Character Name>` inspection or `<mode_or_filter>` view/keyword filtering.
+        """
+        cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        camp = self.get_active_campaign_meta(cid) or {}
+        pc_name = str(camp.get("character_name") or self.get_protagonist_name(cid) or "Protagonist").strip()
+        cur_loc = str(self.get_current_location(cid) or "Current Location").strip()
+        equipment_devices = self.get_equipment_devices(cid) if hasattr(self, "get_equipment_devices") else []
+
+        conn = self._get_connection(use_db=True)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM items WHERE campaign_id = %s AND is_archived = 0 AND quantity > 0 ORDER BY item_id ASC;",
+                    (cid,),
+                )
+                active_items = list(cur.fetchall() or [])
+                cur.execute("SELECT * FROM people WHERE campaign_id = %s;", (cid,))
+                people_rows = list(cur.fetchall() or [])
+                cur.execute("SELECT name FROM locations WHERE campaign_id = %s;", (cid,))
+                loc_rows = list(cur.fetchall() or [])
+                try:
+                    cur.execute(
+                        "SELECT target_surface, target_type, contaminant_name, coverage_level FROM surface_contaminants WHERE campaign_id = %s AND coverage_level > 0;",
+                        (cid,),
+                    )
+                    contam_rows = list(cur.fetchall() or [])
+                except Exception:
+                    contam_rows = []
+        finally:
+            conn.close()
+
+        known_people_map: Dict[str, Dict[str, Any]] = {}
+        known_people_names: Set[str] = set()
+        for pr in people_rows:
+            p_nm = str(pr.get("name") or "").strip()
+            if p_nm:
+                known_people_names.add(p_nm)
+                known_people_map[p_nm.lower()] = pr
+        if pc_name:
+            known_people_names.add(pc_name)
+
+        known_location_names: Set[str] = {
+            str(lr.get("name") or "").strip()
+            for lr in loc_rows
+            if str(lr.get("name") or "").strip()
+        }
+        if cur_loc:
+            known_location_names.add(cur_loc)
+
+        eff_char = str(character_name or "").strip()
+        eff_filter = re.sub(r"\s+", " ", str(mode_or_filter or "").strip())
+
+        if not eff_char and eff_filter:
+            m_npc = re.match(r"^(?:npc|char|character)\s+(.+)$", eff_filter, flags=re.IGNORECASE)
+            if m_npc:
+                npc_arg = m_npc.group(1).strip()
+                matched_npc = next(
+                    (
+                        p_canon
+                        for p_canon in sorted(known_people_names, key=lambda s: -len(s))
+                        if npc_arg.lower() == p_canon.lower() or npc_arg.lower().startswith(p_canon.lower() + " ")
+                    ),
+                    "",
+                )
+                if matched_npc:
+                    eff_char = matched_npc
+                    eff_filter = npc_arg[len(matched_npc):].strip()
+                else:
+                    eff_char = npc_arg
+                    eff_filter = ""
+            elif eff_filter.lower() in known_people_map and eff_filter.lower() not in (
+                "equipped", "worn", "held", "hands", "carried", "pockets", "containers", "bags", "room", "all",
+            ):
+                eff_char = str(known_people_map[eff_filter.lower()].get("name") or eff_filter).strip()
+                eff_filter = ""
+
+        if not eff_char:
+            eff_char = pc_name
+
+        p_row = known_people_map.get(eff_char.lower()) or {}
+        if eff_char.lower() != pc_name.lower() and p_row.get("location"):
+            eff_loc = str(p_row.get("location") or cur_loc).strip()
+        else:
+            eff_loc = cur_loc
+
+        cap_kg = _safe_float(p_row.get("carry_capacity_kg"), 0.0)
+        if cap_kg <= 0.0:
+            if eff_char.lower() == pc_name.lower():
+                cap_kg = parse_character_carry_capacity_kg(
+                    str(camp.get("character_attributes") or p_row.get("skills_and_quirks") or ""),
+                    str(camp.get("character_concept") or p_row.get("description") or ""),
+                )
+            else:
+                cap_kg = parse_character_carry_capacity_kg(
+                    str(p_row.get("skills_and_quirks") or ""),
+                    str(p_row.get("description") or p_row.get("role") or ""),
+                )
+
+        return compile_character_on_person_inventory_report(
+            character_name=eff_char,
+            all_items=active_items,
+            carry_capacity_kg=cap_kg,
+            protagonist_name=pc_name,
+            current_location=eff_loc,
+            known_people_names=known_people_names,
+            known_location_names=known_location_names,
+            equipment_devices=equipment_devices,
+            contaminants=contam_rows,
+            mode_or_filter=eff_filter,
+        )
 
     def reconcile_and_heal_npc_identities_and_animal_cognition(
         self,
@@ -101124,7 +106460,7 @@ class DBSpatialAndActionsMixin:
         return adj
 
 # =====================================================================
-# [50] BIOLOGY SYSTEM — eternal_fiction/systems/biology/db_biology.py (DBBiologyAndAnatomyMixin)
+# [51] BIOLOGY SYSTEM — eternal_fiction/systems/biology/db_biology.py (DBBiologyAndAnatomyMixin)
 # =====================================================================
 
 class DBBiologyAndAnatomyMixin:
@@ -102862,7 +108198,7 @@ class DBBiologyAndAnatomyMixin:
             conn.close()
 
 # =====================================================================
-# [51] COGNITION SYSTEM — eternal_fiction/systems/cognition/db_cognition.py (DBCognitionAndIdentityMixin)
+# [52] COGNITION SYSTEM — eternal_fiction/systems/cognition/db_cognition.py (DBCognitionAndIdentityMixin)
 # =====================================================================
 
 class DBCognitionAndIdentityMixin:
@@ -103625,12 +108961,166 @@ class DBCognitionAndIdentityMixin:
                 pass
         return res
 
+    def heal_corrupted_npc_groups_in_db(
+        self,
+        campaign_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        SUB-75 Live Campaign Self-Healer for `"None"`, `"Group"`, `"Collective Group"`,
+        and Duplicate-Named Collective NPC Groups:
+        Atomically purges 0-or-1-member `"None"` group artifacts, re-synthesizes unique
+        multi-attempt world-grounded names for genuine collective groups with placeholder
+        or duplicate names, and remaps `people.group_key` + activity prefixes in MariaDB.
+        """
+        cid = int(campaign_id) if campaign_id is not None else self.get_active_campaign_id()
+        camp_meta = self.get_active_campaign_meta(cid) if hasattr(self, "get_active_campaign_meta") else {}
+        w_setting = str((camp_meta or {}).get("world_setting") or "")
+
+        conn = self._get_connection(use_db=True)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM npc_groups WHERE campaign_id = %s ORDER BY group_id ASC;",
+                    (cid,),
+                )
+                raw_groups = list(cur.fetchall() or [])
+                for rg in raw_groups:
+                    m_raw = rg.get("member_names_json") or "[]"
+                    try:
+                        rg["member_names"] = json.loads(m_raw) if isinstance(m_raw, str) else list(m_raw or [])
+                    except Exception:
+                        rg["member_names"] = []
+
+                cur.execute(
+                    "SELECT person_id, name, role, location, COALESCE(group_key, '') AS group_key, "
+                    "COALESCE(current_activity, '') AS current_activity, "
+                    "COALESCE(current_ongoing_action, '') AS current_ongoing_action "
+                    "FROM people WHERE campaign_id = %s ORDER BY person_id ASC;",
+                    (cid,),
+                )
+                raw_people = list(cur.fetchall() or [])
+                orig_people_by_id = {int(pr["person_id"]): dict(pr) for pr in raw_people if pr.get("person_id") is not None}
+
+                heal_res = reconcile_and_heal_corrupted_npc_groups(
+                    npc_groups=raw_groups,
+                    people_rows=raw_people,
+                    world_setting=w_setting,
+                    campaign_id=cid,
+                )
+                if not heal_res.get("did_heal"):
+                    return heal_res
+
+                surviving_ids = {
+                    int(hg["group_id"])
+                    for hg in heal_res["npc_groups"]
+                    if hg.get("group_id") is not None
+                }
+                for rg in raw_groups:
+                    gid = rg.get("group_id")
+                    if gid is not None and int(gid) not in surviving_ids:
+                        cur.execute("DELETE FROM npc_groups WHERE group_id = %s;", (int(gid),))
+
+                for hg in heal_res["npc_groups"]:
+                    gid = hg.get("group_id")
+                    if gid is None:
+                        continue
+                    m_list = [str(m).strip() for m in (hg.get("member_names") or []) if str(m).strip()]
+                    m_json = json.dumps(m_list, ensure_ascii=False)
+                    m_cnt = max(len(m_list), _safe_int(hg.get("member_count"), max(1, len(m_list))))
+                    cur.execute(
+                        """
+                        UPDATE npc_groups
+                        SET group_key = %s,
+                            group_name = %s,
+                            collective_type = %s,
+                            member_names_json = %s,
+                            member_count = %s
+                        WHERE group_id = %s;
+                        """,
+                        (
+                            _clip(str(hg.get("group_key") or ""), 128),
+                            _clip(str(hg.get("group_name") or ""), 191),
+                            _clip(str(hg.get("collective_type") or "Group"), 64),
+                            m_json,
+                            m_cnt,
+                            int(gid),
+                        ),
+                    )
+
+                for hp in heal_res["people"]:
+                    pid = hp.get("person_id")
+                    if pid is None:
+                        continue
+                    orig_p = orig_people_by_id.get(int(pid), {})
+                    new_pgk = _clip(str(hp.get("group_key") or ""), 128)
+                    new_act = _clip(str(hp.get("current_activity") or ""), 255)
+                    new_ong = _clip(str(hp.get("current_ongoing_action") or ""), 255)
+                    if (
+                        new_pgk != str(orig_p.get("group_key") or "")
+                        or new_act != str(orig_p.get("current_activity") or "")
+                        or new_ong != str(orig_p.get("current_ongoing_action") or "")
+                    ):
+                        cur.execute(
+                            """
+                            UPDATE people
+                            SET group_key = %s,
+                                current_activity = %s,
+                                current_ongoing_action = %s
+                            WHERE person_id = %s;
+                            """,
+                            (new_pgk, new_act, new_ong, int(pid)),
+                        )
+            conn.commit()
+            return heal_res
+        finally:
+            conn.close()
+
     def get_npc_groups(
         self,
         campaign_id: Optional[int] = None,
         include_dissolved: bool = False,
+        _skip_auto_heal: bool = False,
     ) -> List[Dict[str, Any]]:
         cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        conn = self._get_connection(use_db=True)
+        needs_heal = False
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM npc_groups WHERE campaign_id = %s ORDER BY group_id ASC;",
+                    (cid,),
+                )
+                rows = cur.fetchall() or []
+                if not _skip_auto_heal and rows:
+                    seen_gn_low: Set[str] = set()
+                    for probe_r in rows:
+                        p_gn = re.sub(r"\s+", " ", str(probe_r.get("group_name") or "").strip()).strip()
+                        p_gk = str(probe_r.get("group_key") or "").strip().lower()
+                        is_crowd_ok = p_gn.lower() == "crowd" and "crowd" not in seen_gn_low
+                        if (
+                            not p_gn
+                            or (not is_crowd_ok and is_generic_placeholder_group_name(p_gn))
+                            or is_null_or_no_group_sentinel(p_gk or p_gn)
+                            or p_gk in ("", "none", "null", "group", "collective_group")
+                            or p_gn.lower() in seen_gn_low
+                        ):
+                            needs_heal = True
+                            break
+                        seen_gn_low.add(p_gn.lower())
+        finally:
+            conn.close()
+
+        if needs_heal and not _skip_auto_heal:
+            try:
+                self.heal_corrupted_npc_groups_in_db(campaign_id=cid)
+            except Exception:
+                pass
+            return self.get_npc_groups(
+                campaign_id=cid,
+                include_dissolved=include_dissolved,
+                _skip_auto_heal=True,
+            )
+
         conn = self._get_connection(use_db=True)
         try:
             with conn.cursor() as cur:
@@ -103687,26 +109177,187 @@ class DBCognitionAndIdentityMixin:
         replace_all: bool = False,
     ) -> None:
         cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        camp_meta = self.get_active_campaign_meta(cid) if hasattr(self, "get_active_campaign_meta") else {}
+        w_setting = str((camp_meta or {}).get("world_setting") or "")
         conn = self._get_connection(use_db=True)
         try:
             with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT name, role, location FROM people WHERE campaign_id = %s ORDER BY person_id ASC;",
+                    (cid,),
+                )
+                db_people_rows = list(cur.fetchall() or [])
+
+                db_existing_by_key: Dict[str, Dict[str, Any]] = {}
                 if replace_all:
                     cur.execute("DELETE FROM npc_groups WHERE campaign_id = %s;", (cid,))
+                else:
+                    cur.execute(
+                        "SELECT * FROM npc_groups WHERE campaign_id = %s ORDER BY group_id ASC;",
+                        (cid,),
+                    )
+                    for ex_r in (cur.fetchall() or []):
+                        ex_m_raw = ex_r.get("member_names_json") or "[]"
+                        try:
+                            ex_r["member_names"] = json.loads(ex_m_raw) if isinstance(ex_m_raw, str) else list(ex_m_raw or [])
+                        except Exception:
+                            ex_r["member_names"] = []
+                        ex_k = str(ex_r.get("group_key") or "").strip()
+                        if ex_k:
+                            db_existing_by_key[ex_k] = ex_r
+
+                batch_saved_groups: List[Dict[str, Any]] = []
+                batch_taken_names_low: Set[str] = set()
+                batch_taken_keys_low: Set[str] = set()
+
                 for g in (groups or []):
+                    if hasattr(g, "model_dump"):
+                        g = g.model_dump()
+                    elif hasattr(g, "dict") and not isinstance(g, dict):
+                        g = g.dict()
                     if not isinstance(g, dict):
                         continue
-                    gname = _clip(str(g.get("group_name") or "").strip(), 191)
-                    if not gname:
-                        continue
-                    gkey = _clip(str(g.get("group_key") or normalize_npc_group_key(gname)), 128)
-                    preset = infer_collective_group_preset(gname, g.get("member_names"))
-                    ctype = _clip(str(g.get("collective_type") or preset["collective_type"]), 64)
+                    raw_members = g.get("member_names") if isinstance(g.get("member_names"), list) else []
+                    members = [
+                        str(m).strip()
+                        for m in raw_members
+                        if m is not None and str(m).strip() and not is_null_or_no_group_sentinel(m)
+                    ]
+                    raw_cnt = g.get("unit_count") if g.get("unit_count") is not None else g.get("member_count")
+                    raw_gn_val = g.get("group_name")
+                    raw_gk_val = g.get("group_key")
+
+                    is_null_gn = is_null_or_no_group_sentinel(raw_gn_val)
+                    is_null_gk = is_null_or_no_group_sentinel(raw_gk_val)
+                    # Reject bogus 0-or-1-member "None" ghost records so no group named "None" is ever persisted
+                    if is_null_gn and is_null_gk:
+                        if not members and (raw_cnt is None or _safe_int(raw_cnt, 0) <= 0):
+                            continue
+                        if len(members) <= 1 and (raw_cnt is None or _safe_int(raw_cnt, 0) <= 1):
+                            continue
+
+                    raw_gname = "" if is_null_gn else re.sub(r"\s+", " ", str(raw_gn_val or "").strip()).strip()
+                    raw_gkey = "" if is_null_gk else str(raw_gk_val or "").strip()
                     loc = _clip(str(g.get("location") or "Current Scene"), 128)
                     anc = _clip(str(g.get("anchor_location") or loc), 128)
+
+                    is_uncollided_crowd = (
+                        raw_gname.lower() == "crowd"
+                        and "crowd" not in batch_taken_names_low
+                        and "crowd" not in batch_taken_keys_low
+                    )
+                    is_placeholder_gn = (
+                        not raw_gname
+                        or (not is_uncollided_crowd and is_generic_placeholder_group_name(raw_gname))
+                    )
+                    cand_key = normalize_npc_group_key(raw_gkey or raw_gname) if not is_placeholder_gn else ""
+                    preset_probe = infer_collective_group_preset(raw_gname if not is_placeholder_gn else "", members)
+                    provisional_ctype = _clip(str(g.get("collective_type") or preset_probe["collective_type"]), 64)
+
+                    in_batch_collision = bool(
+                        (raw_gname and raw_gname.lower() in batch_taken_names_low)
+                        or (cand_key and cand_key in batch_taken_keys_low)
+                    )
+
+                    matched_db_existing: Optional[Dict[str, Any]] = None
+                    if not replace_all and not is_placeholder_gn and not in_batch_collision:
+                        if cand_key and cand_key in db_existing_by_key:
+                            matched_db_existing = db_existing_by_key[cand_key]
+                        else:
+                            for db_eg in db_existing_by_key.values():
+                                if str(db_eg.get("group_name") or "").strip().lower() == raw_gname.lower():
+                                    matched_db_existing = db_eg
+                                    break
+
+                    disjoint_db_collision = False
+                    if matched_db_existing is not None:
+                        if not are_npc_groups_compatible_for_merge(
+                            existing_group=matched_db_existing,
+                            incoming_location=loc,
+                            incoming_members=members,
+                            incoming_collective_type=provisional_ctype,
+                        ):
+                            disjoint_db_collision = True
+
+                    # SUB-78 Singleton Named-NPC Group Firewall:
+                    # Do NOT persist brand-new 1-member named groups (`len(members) == 1` and `unit_count <= 1`)
+                    # when not merging into an existing compatible group and not an amorphous ambient crowd.
+                    provisional_amorphous = is_amorphous_civilian_crowd_group(
+                        group_name=raw_gname or provisional_ctype,
+                        collective_type=provisional_ctype,
+                        description=str(g.get("description") or ""),
+                        member_names=members,
+                    )
+                    eff_incoming_cnt = _safe_int(raw_cnt, len(members) if members else 12)
+                    if (
+                        not provisional_amorphous
+                        and (matched_db_existing is None or disjoint_db_collision)
+                        and len(members) <= 1
+                        and eff_incoming_cnt <= 1
+                    ):
+                        for lone_m in members:
+                            cur.execute(
+                                "UPDATE people SET group_key = '' WHERE campaign_id = %s AND LOWER(name) = LOWER(%s) AND LOWER(group_key) = LOWER(%s);",
+                                (cid, _clip(lone_m, 128), cand_key or raw_gkey or raw_gname),
+                            )
+                        continue
+
+                    if is_placeholder_gn or in_batch_collision or disjoint_db_collision:
+                        reserved_db_groups = [
+                            eg for eg in db_existing_by_key.values()
+                            if disjoint_db_collision or matched_db_existing is None or eg is not matched_db_existing
+                        ]
+                        synth_name = synthesize_unique_npc_group_name(
+                            preferred_name="" if is_placeholder_gn else raw_gname,
+                            collective_type=provisional_ctype,
+                            member_names=members,
+                            people_rows=db_people_rows,
+                            location=loc,
+                            disposition=str(g.get("disposition") or ""),
+                            world_setting=w_setting,
+                            existing_groups=batch_saved_groups + reserved_db_groups,
+                            taken_names=batch_taken_names_low,
+                            taken_keys=batch_taken_keys_low,
+                            campaign_id=cid,
+                        )
+                        gname = _clip(synth_name, 191)
+                        gkey = _clip(normalize_npc_group_key(gname), 128)
+                        old_corrupt_key = str(g.get("group_key") or "").strip()
+                        if (
+                            not replace_all
+                            and old_corrupt_key
+                            and old_corrupt_key.lower() in ("none", "null", "group", "collective_group")
+                            and old_corrupt_key != gkey
+                        ):
+                            cur.execute(
+                                "DELETE FROM npc_groups WHERE campaign_id = %s AND LOWER(group_key) = LOWER(%s);",
+                                (cid, old_corrupt_key),
+                            )
+                            cur.execute(
+                                "UPDATE people SET group_key = %s WHERE campaign_id = %s AND LOWER(group_key) = LOWER(%s);",
+                                (gkey, cid, old_corrupt_key),
+                            )
+                    else:
+                        gname = _clip(raw_gname, 191)
+                        gkey = _clip(cand_key or normalize_npc_group_key(gname), 128)
+
+                    if not gname or not gkey:
+                        continue
+
+                    batch_taken_names_low.add(gname.lower())
+                    batch_taken_keys_low.add(gkey.lower())
+                    batch_saved_groups.append({
+                        "group_key": gkey,
+                        "group_name": gname,
+                        "collective_type": provisional_ctype,
+                        "location": loc,
+                        "member_names": members,
+                    })
+
+                    preset = infer_collective_group_preset(gname, members)
+                    ctype = _clip(str(g.get("collective_type") or preset["collective_type"]), 64)
                     disp = _clip(str(g.get("disposition") or preset["disposition"]), 64)
-                    members = g.get("member_names") if isinstance(g.get("member_names"), list) else []
-                    m_json = json.dumps([str(m).strip() for m in members if str(m).strip()], ensure_ascii=False)
-                    raw_cnt = g.get("unit_count") if g.get("unit_count") is not None else g.get("member_count")
+                    m_json = json.dumps(members, ensure_ascii=False)
                     m_cnt = max(len(members), _safe_int(raw_cnt, max(1, len(members) or 12)))
                     c_act = str(g.get("current_collective_action") or g.get("current_activity") or preset["default_action"])
                     is_amorphous_g = is_amorphous_civilian_crowd_group(
@@ -103801,12 +109452,14 @@ class DBCognitionAndIdentityMixin:
         unit_count: Optional[int] = None,
         disposition: str = "",
         current_activity: str = "",
+        force_distinct_group: bool = False,
     ) -> Dict[str, Any]:
         cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
-        st = self.export_full_state()
-        people_rows = st.get("people") or []
+        people_rows = (self.get_people(cid) or []) if hasattr(self, "get_people") else ((self.export_full_state() or {}).get("people") or [])
+        camp_meta = (self.get_active_campaign_meta(cid) if hasattr(self, "get_active_campaign_meta") else None) or {}
+        w_setting = str(camp_meta.get("world_setting") or "")
         existing_groups = self.get_npc_groups(cid)
-        cur_loc = location or self.get_current_location()
+        cur_loc = location or (self.get_current_location(cid) if hasattr(self, "get_current_location") else "")
         eff_members = member_names if member_names is not None else member_queries
         eff_count = unit_count if unit_count is not None else member_count
         updated_people, updated_groups, g_rec = group_npcs_into_collective(
@@ -103818,6 +109471,9 @@ class DBCognitionAndIdentityMixin:
             location=cur_loc,
             collective_type=collective_type,
             disposition=disposition,
+            world_setting=w_setting,
+            campaign_id=cid,
+            force_distinct_group=force_distinct_group,
         )
         if current_activity:
             g_rec["current_activity"] = current_activity
@@ -104539,6 +110195,89 @@ class DBCognitionAndIdentityMixin:
         finally:
             conn.close()
 
+    def consolidate_and_reconcile_npc_groups_in_db(
+        self,
+        player_location: Optional[str] = None,
+        max_active_groups_per_location: int = 2,
+        campaign_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        SUB-78 Live DB Group Consolidation & Building-Scoped Group Hibernation:
+          - Dissolves 0-member orphaned groups and 1-member (`unit_count <= 1`) singleton named-NPC groups,
+            releasing lone NPCs (`people.group_key = ''`) back to staggered individual simulation.
+          - Consolidates redundant co-located splinter groups sharing compatible `(location, collective_type, disposition)`.
+          - Hibernates collective `npc_groups` located in a different building than `player_location` (`BUILDING_HIBERNATION_REASON`)
+            and wakes building-hibernated groups when the player enters their building.
+        """
+        cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
+        cur_loc_eff = str(player_location if player_location is not None else (self.get_current_location(cid) or "")).strip()
+        existing_groups = self.get_npc_groups(campaign_id=cid, include_dissolved=False)
+        if not existing_groups:
+            return {
+                "npc_groups": [],
+                "dissolved_group_keys": [],
+                "ungrouped_singleton_people": [],
+                "merged_group_keys": [],
+                "hibernated_diff_building_group_keys": [],
+                "woken_same_building_group_keys": [],
+                "changed": False,
+            }
+        people_rows = self.get_people(cid) if hasattr(self, "get_people") else []
+        known_locs = self.get_locations(cid) if hasattr(self, "get_locations") else []
+        people_before_by_name = {
+            str(p.get("name") or "").strip().lower(): (
+                str(p.get("group_key") or ""),
+                bool(p.get("is_hibernating", False)),
+                str(p.get("sim_tier") or ""),
+                str(p.get("hibernation_reason") or ""),
+            )
+            for p in people_rows
+            if str(p.get("name") or "").strip()
+        }
+        rec = consolidate_and_reconcile_npc_groups(
+            npc_groups=existing_groups,
+            people_rows=people_rows,
+            player_location=cur_loc_eff,
+            known_locations=known_locs,
+            max_active_groups_per_location=max_active_groups_per_location,
+        )
+        if rec["changed"]:
+            self.save_npc_groups(rec["npc_groups"], campaign_id=cid, replace_all=True)
+            conn = self._get_connection(use_db=True)
+            try:
+                with conn.cursor() as cur:
+                    for p in rec["people"]:
+                        p_nm = str(p.get("name") or "").strip()
+                        if not p_nm:
+                            continue
+                        prev_tup = people_before_by_name.get(p_nm.lower())
+                        new_tup = (
+                            str(p.get("group_key") or ""),
+                            bool(p.get("is_hibernating", False)),
+                            str(p.get("sim_tier") or "Active"),
+                            str(p.get("hibernation_reason") or ""),
+                        )
+                        if prev_tup != new_tup:
+                            cur.execute(
+                                """
+                                UPDATE people
+                                SET group_key = %s, is_hibernating = %s, sim_tier = %s, hibernation_reason = %s
+                                WHERE campaign_id = %s AND LOWER(name) = LOWER(%s);
+                                """,
+                                (
+                                    _clip(new_tup[0], 128),
+                                    1 if new_tup[1] else 0,
+                                    _clip(new_tup[2] or "Active", 32),
+                                    _clip(new_tup[3], 255),
+                                    cid,
+                                    _clip(p_nm, 128),
+                                ),
+                            )
+                conn.commit()
+            finally:
+                conn.close()
+        return rec
+
     def reconcile_building_scoped_npc_hibernation_db(
         self,
         player_location: Optional[str] = None,
@@ -104546,14 +110285,16 @@ class DBCognitionAndIdentityMixin:
         campaign_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
-        SUB-73 DB helper invoked when the player enters a building or moves across buildings:
-        hibernates NPCs in other buildings and wakes NPCs in the entered building using the
-        elapsed clock delta (`current_total_hours - npc_last_turn_hours`) to mark them `active` or `delayed`.
+        SUB-73 / SUB-78 DB helper invoked when the player enters a building or moves across buildings:
+        hibernates NPCs AND collective `npc_groups` in other buildings and wakes NPCs/groups in the entered
+        building using the elapsed clock delta (`current_total_hours - npc_last_turn_hours`).
         """
         cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
         prev_in = getattr(self, "_active_player_turn_input", "")
         if player_location:
             self.set_world_state_value("current_location", player_location, campaign_id=cid)
+        cur_loc_eff = str(player_location or self.get_current_location(cid) or "")
+        grp_rec = self.consolidate_and_reconcile_npc_groups_in_db(player_location=cur_loc_eff, campaign_id=cid)
         try:
             self._active_player_turn_input = player_input
             turn_num, roster = self.refresh_and_get_npc_simulation_roster(campaign_id=cid)
@@ -104570,12 +110311,14 @@ class DBCognitionAndIdentityMixin:
             if r.get("building_entry_resolution_state") == "delayed"
         ]
         hibernating = [r for r in roster if str(r.get("hibernation_reason") or "") == BUILDING_HIBERNATION_REASON]
-        cur_loc_eff = str(player_location or self.get_current_location(cid) or "")
         locs_map_eff = {str(x.get("name") or "").strip().lower(): x for x in (self.get_locations(cid) or [])}
         return {
             "turn_number": turn_num,
             "player_building_id": extract_building_scope_id_for_location(cur_loc_eff, known_locations_by_name=locs_map_eff),
             "hibernated_diff_building_names": [str(r.get("name") or "") for r in hibernating],
+            "hibernated_diff_building_group_keys": grp_rec.get("hibernated_diff_building_group_keys", []),
+            "woken_same_building_group_keys": grp_rec.get("woken_same_building_group_keys", []),
+            "dissolved_singleton_group_keys": grp_rec.get("dissolved_group_keys", []),
             "woken_active_count": len(active_woken),
             "woken_delayed_count": len(delayed_woken),
             "hibernating_other_buildings_count": len(hibernating),
@@ -104592,13 +110335,20 @@ class DBCognitionAndIdentityMixin:
         interrupted_npc_names: Optional[List[str]] = None,
         interrupted_locations: Optional[List[str]] = None,
         campaign_id: Optional[int] = None,
+        desired_turn_duration_seconds: Optional[float] = None,
+        elapsed_turn_seconds: float = 0.0,
+        observed_avg_call_seconds: Optional[float] = None,
+        parallel_workers: int = 1,
+        force_all_active: bool = False,
     ) -> Dict[str, Any]:
         """
-        SUB-41 Delta-Driven NPC Orchestrator entry point:
-          - Replaces fixed Active/Slowed/Hibernating interval cycling with dynamic orchestration across
-            the player's authoritative world-clock delta `[t_start, t_start + player_delta_hours]`.
-          - Schedules parallel and staggered NPC turns, allows cross-delta ongoing actions (`continuing_ongoing_npcs`)
-            to continue past `t_end`, dampens unengaged consecutive-turn streaks, and stamps `consecutive_turns_acted`.
+        SUB-41 / SUB-78 Delta-Driven & Latency-Budgeted NPC + Collective Group Orchestrator entry point:
+          - Auto-consolidates `npc_groups` (dissolving 0/1-member singleton groups, merging redundant splinter groups,
+            and hibernating off-building groups) BEFORE building the simulation roster.
+          - Computes an adaptive LLM call budget & effective stagger stride from `desired_turn_duration_seconds`,
+            `elapsed_turn_seconds`, and `observed_avg_call_seconds`.
+          - Schedules both individual NPCs and collective `npc_groups` with same-building different-room staggered rotation
+            and unified `[due, Slowed skipped, Hib skipped]` telemetry!
         """
         cid = campaign_id if campaign_id is not None else self.get_active_campaign_id()
         delta_h = max(0.02, round(float(player_delta_hours or getattr(self, "last_hours_advanced", 0.08) or 0.08), 3))
@@ -104626,27 +110376,94 @@ class DBCognitionAndIdentityMixin:
             if str(extra_l).strip():
                 int_locs.add(str(extra_l).strip().lower())
 
-        active_groups = self.get_npc_groups(campaign_id=cid, include_dissolved=False)
+        pc_loc = self.get_current_location(cid)
+        known_locs = self.get_locations(cid) if hasattr(self, "get_locations") else []
+        known_locs_by_low = {
+            str(kl.get("name") or "").strip().lower(): kl
+            for kl in (known_locs or [])
+            if isinstance(kl, Mapping) and str(kl.get("name") or "").strip()
+        }
+
+        # Step 1 (SUB-78): Consolidate & self-heal `npc_groups` BEFORE building the individual NPC roster
+        # so any dissolved singleton group members immediately rejoin individual staggered scheduling!
+        grp_reconcile = self.consolidate_and_reconcile_npc_groups_in_db(player_location=pc_loc, campaign_id=cid)
+        all_groups = self.get_npc_groups(campaign_id=cid, include_dissolved=False)
         active_group_keys = {
             normalize_npc_group_key(str(g.get("group_key") or g.get("group_name") or ""))
-            for g in active_groups
+            for g in all_groups
             if not bool(g.get("is_hibernating", False))
+            and str(g.get("autonomy_tag") or NPC_AUTONOMY_CANDIDATE).strip().upper() == NPC_AUTONOMY_CANDIDATE
         }
         hibernating_group_keys = {
             normalize_npc_group_key(str(g.get("group_key") or g.get("group_name") or ""))
-            for g in active_groups
+            for g in all_groups
             if bool(g.get("is_hibernating", False))
+            and str(g.get("autonomy_tag") or NPC_AUTONOMY_CANDIDATE).strip().upper() == NPC_AUTONOMY_CANDIDATE
         }
 
         turn_num, roster = self.refresh_and_get_npc_simulation_roster(campaign_id=cid)
         camp = self.get_active_campaign_meta() or {}
-        pc_loc = self.get_current_location()
         eff_p_in = str(player_input or getattr(self, "_active_player_turn_input", "") or "")
+        pc_name_str = str(camp.get("character_name") or "")
+        antag_name_str = str(camp.get("antagonist_name") or "")
+
+        # Step 2 (SUB-78): Estimate co-located urgent vs same-building off-room pool size & compute adaptive LLM budget
+        eff_target_dur = (
+            float(desired_turn_duration_seconds)
+            if desired_turn_duration_seconds is not None
+            else parse_desired_turn_duration_seconds(
+                (self.load_settings() or {}).get("desired_turn_duration_seconds", "600")
+                if hasattr(self, "load_settings")
+                else "600",
+                default=600.0,
+            )
+        )
+        urgent_coloc_est = 0
+        same_bldg_offroom_est = 0
+        for r_est in roster:
+            r_nm = str(r_est.get("name") or "").strip()
+            if not r_nm or (pc_name_str and r_nm.lower() == pc_name_str.lower()):
+                continue
+            if is_person_deceased(r_est) or bool(r_est.get("is_hibernating", False)):
+                continue
+            r_gk = normalize_npc_group_key(str(r_est.get("group_key") or ""))
+            if r_gk and (r_gk in active_group_keys or r_gk in hibernating_group_keys):
+                continue
+            pt = classify_actor_spatial_proximity_tier(str(r_est.get("location") or ""), pc_loc, known_locs_by_low)
+            if pt == "same_room":
+                urgent_coloc_est += 1
+            elif pt == "same_building_diff_room":
+                same_bldg_offroom_est += 1
+        for g_est in all_groups:
+            if bool(g_est.get("is_hibernating", False)):
+                continue
+            if str(g_est.get("autonomy_tag") or NPC_AUTONOMY_CANDIDATE).strip().upper() != NPC_AUTONOMY_CANDIDATE:
+                continue
+            pt_g = classify_actor_spatial_proximity_tier(str(g_est.get("location") or ""), pc_loc, known_locs_by_low)
+            if pt_g == "same_room":
+                urgent_coloc_est += 1
+            elif pt_g == "same_building_diff_room":
+                same_bldg_offroom_est += 1
+
+        adaptive_budget = compute_adaptive_turn_llm_call_budget(
+            desired_turn_duration_seconds=eff_target_dur,
+            elapsed_turn_seconds=elapsed_turn_seconds,
+            observed_avg_call_seconds=observed_avg_call_seconds,
+            parallel_workers=parallel_workers,
+            urgent_colocated_count=urgent_coloc_est,
+            same_building_candidate_count=same_bldg_offroom_est,
+            base_same_building_stride=1 if force_all_active else 3,
+        )
+        eff_stride = 1 if force_all_active else int(adaptive_budget["effective_stagger_stride"])
+        max_sub_cap = None if not adaptive_budget["budget_enabled"] else int(adaptive_budget["max_sub_turns_cap"])
 
         routines_by_npc: Dict[str, Dict[str, Any]] = {}
         for r_npc in roster:
             r_nm = str(r_npc.get("name") or "").strip()
             if not r_nm:
+                continue
+            # Skip routine DB lookup for simple-minded entities (zombies, wild animals, oozes)
+            if classify_simple_mind_entity_or_group(r_npc, antagonist_name=antag_name_str)["is_simple_mind"]:
                 continue
             try:
                 r_spec = self.get_npc_life_routine(r_nm, campaign_id=cid)
@@ -104662,18 +110479,104 @@ class DBCognitionAndIdentityMixin:
             current_turn=turn_num,
             player_location=pc_loc,
             player_input=eff_p_in,
-            protagonist_name=str(camp.get("character_name") or ""),
-            antagonist_name=str(camp.get("antagonist_name") or ""),
+            protagonist_name=pc_name_str,
+            antagonist_name=antag_name_str,
             active_group_keys=active_group_keys,
             hibernating_group_keys=hibernating_group_keys,
             interrupted_npc_names=int_names,
             interrupted_locations=int_locs,
             routines_by_npc=routines_by_npc,
             days_rolled_over=days_rolled_over,
+            same_building_stagger_stride=eff_stride,
+            known_locations=known_locs,
+            max_sub_turns_override=max_sub_cap,
         )
 
+        group_plan = plan_collective_groups_for_clock_delta(
+            npc_groups=all_groups,
+            current_turn=turn_num,
+            player_location=pc_loc,
+            player_input=eff_p_in,
+            player_delta_hours=delta_h,
+            days_rolled_over=days_rolled_over,
+            same_building_stagger_stride=eff_stride,
+            known_locations=known_locs,
+            force_all_active=force_all_active,
+        )
+
+        scheduled_npcs: List[Dict[str, Any]] = list(plan["scheduled_npcs"])
+        scheduled_groups: List[Dict[str, Any]] = list(group_plan["scheduled_groups"])
+        staggered_deferred_npcs: List[Dict[str, Any]] = list(plan["staggered_deferred_npcs"])
+        staggered_deferred_groups: List[Dict[str, Any]] = list(group_plan["staggered_deferred_groups"])
+        hibernating_skipped_groups: List[Dict[str, Any]] = list(group_plan["hibernating_skipped_groups"])
+        total_budget_deferred = int(plan["stats"].get("budget_deferred_count") or 0) + int(
+            group_plan.get("budget_deferred_groups_count") or 0
+        )
+
+        # Step 3 (SUB-78): Enforce unified `max_total_llm_calls` across (individual NPCs + collective groups) combined!
+        # Co-located (`_is_direct_scene`) entities always sort ahead of off-room same-building entities.
+        max_total_calls = int(adaptive_budget["max_total_llm_calls"])
+        if adaptive_budget["budget_enabled"] and not force_all_active and (len(scheduled_npcs) + len(scheduled_groups)) > max_total_calls:
+            combined_entries: List[Tuple[str, Dict[str, Any]]] = [
+                ("npc", sn) for sn in scheduled_npcs
+            ] + [
+                ("group", sg) for sg in scheduled_groups
+            ]
+            combined_entries.sort(
+                key=lambda pair: (
+                    0 if bool(pair[1].get("_is_direct_scene")) else 1,
+                    -float(pair[1].get("_orchestrator_priority") or 0.0),
+                    0 if pair[0] == "npc" else 1,
+                )
+            )
+            kept_entries = combined_entries[:max(0, max_total_calls)]
+            dropped_entries = combined_entries[max(0, max_total_calls):]
+            scheduled_npcs = [item for kind, item in kept_entries if kind == "npc"]
+            scheduled_groups = [item for kind, item in kept_entries if kind == "group"]
+            for kind, dropped in dropped_entries:
+                d_copy = dict(dropped)
+                d_copy["_defer_reason"] = "turn_duration_budget_cap"
+                total_budget_deferred += 1
+                if kind == "npc":
+                    staggered_deferred_npcs.append(d_copy)
+                else:
+                    staggered_deferred_groups.append(d_copy)
+
+        allow_routine_llm_flag = bool(adaptive_budget["allow_routine_inference_llm"])
+        for sn in scheduled_npcs:
+            sn["_allow_routine_inference_llm"] = allow_routine_llm_flag and not bool(sn.get("_is_simple_mind"))
+
+        plan["scheduled_npcs"] = scheduled_npcs
+        plan["staggered_deferred_npcs"] = staggered_deferred_npcs
+        plan["scheduled_groups"] = scheduled_groups
+        plan["staggered_deferred_groups"] = staggered_deferred_groups
+        plan["hibernating_skipped_groups"] = hibernating_skipped_groups
+        plan["adaptive_budget"] = adaptive_budget
+        plan["group_reconciliation"] = grp_reconcile
+
+        combined_due = len(scheduled_npcs) + len(scheduled_groups)
+        combined_slowed_skipped = (
+            len(staggered_deferred_npcs)
+            + len(plan["continuing_ongoing_npcs"])
+            + len(staggered_deferred_groups)
+        )
+        combined_hib_skipped = len(plan["hibernating_skipped_npcs"]) + len(hibernating_skipped_groups)
+        plan["stats"].update({
+            "due_count": combined_due,
+            "due_npcs_individual_count": len(scheduled_npcs),
+            "due_groups_count": len(scheduled_groups),
+            "active_due_count": sum(1 for n in scheduled_npcs if n.get("sim_tier") == "Active") + len(scheduled_groups),
+            "staggered_deferred_count": len(staggered_deferred_npcs) + len(staggered_deferred_groups),
+            "skipped_slowed_count": combined_slowed_skipped,
+            "skipped_hibernating_count": combined_hib_skipped,
+            "skipped_hibernating_groups_count": len(hibernating_skipped_groups),
+            "budget_deferred_count": total_budget_deferred,
+            "effective_stagger_stride": eff_stride,
+            "desired_turn_duration_seconds": adaptive_budget["desired_turn_duration_seconds"],
+            "max_total_llm_calls": max_total_calls,
+        })
+
         # Handle interrupted ongoing NPC actions and stamp acted metadata + consecutive_turns_acted
-        scheduled_npcs: List[Dict[str, Any]] = plan["scheduled_npcs"]
         for sn in scheduled_npcs:
             if sn.get("_was_interrupted") and (
                 _safe_float(sn.get("busy_until_hours"), 0.0) > float(plan["t_start_hours"])
@@ -104699,7 +110602,7 @@ class DBCognitionAndIdentityMixin:
                         )
                 deferred_ids = [
                     int(dn["person_id"])
-                    for dn in (plan["staggered_deferred_npcs"] + plan["continuing_ongoing_npcs"])
+                    for dn in (staggered_deferred_npcs + plan["continuing_ongoing_npcs"])
                     if dn.get("person_id") is not None
                 ]
                 if deferred_ids:
@@ -108577,6 +114480,13 @@ class DBCognitionAndIdentityMixin:
         healed_group_count = 0
         tagged_people_count = 0
 
+        # SUB-75: First heal any corrupted "None" / "Group" / duplicate collective group names & orphaned sentinel group_keys
+        try:
+            sub75_heal = self.heal_corrupted_npc_groups_in_db(campaign_id=cid)
+            healed_group_count += len(sub75_heal.get("renamed_groups") or []) + len(sub75_heal.get("purged_group_keys") or [])
+        except Exception:
+            pass
+
         conn = self._get_connection(use_db=True)
         surviving_people_rows: List[Dict[str, Any]] = []
         try:
@@ -108859,7 +114769,7 @@ class DBCognitionAndIdentityMixin:
         }
 
 # =====================================================================
-# [52] CONFLICT SYSTEM — eternal_fiction/systems/conflict/db_conflict.py (DBConflictAndEventsMixin)
+# [53] CONFLICT SYSTEM — eternal_fiction/systems/conflict/db_conflict.py (DBConflictAndEventsMixin)
 # =====================================================================
 
 class DBConflictAndEventsMixin:
@@ -111584,7 +117494,7 @@ class DBConflictAndEventsMixin:
         woke_up = bool(getattr(outcome, "awoke_from_sleep", False))
         went_to_sleep = bool(getattr(outcome, "entered_sleep", False))
         enter_hib = bool(getattr(outcome, "enter_hibernation", False))
-        join_grp = str(getattr(outcome, "join_or_form_group_name", "") or "").strip()
+        join_grp = sanitize_optional_group_join_directive(getattr(outcome, "join_or_form_group_name", None)) or ""
         leave_grp = bool(getattr(outcome, "leave_current_group", False))
         prev_loc = "Unspecified"
         npc_role = "NPC"
@@ -111880,12 +117790,31 @@ class DBConflictAndEventsMixin:
 
         if join_grp:
             try:
-                self.group_npcs_in_db(
-                    group_name=join_grp,
-                    member_queries=[c_name],
-                    location=new_loc,
-                    campaign_id=cid,
-                )
+                existing_grps_for_join = self.get_npc_groups(cid) if hasattr(self, "get_npc_groups") else []
+                join_key_cand = normalize_npc_group_key(join_grp)
+                join_preset = infer_collective_group_preset(join_grp, [c_name])
+                matched_existing_join_grp = None
+                for ex_g in existing_grps_for_join:
+                    ex_gk = normalize_npc_group_key(str(ex_g.get("group_key") or ex_g.get("group_name") or ""))
+                    ex_gn_low = str(ex_g.get("group_name") or "").strip().lower()
+                    if (join_key_cand and ex_gk == join_key_cand) or (ex_gn_low and ex_gn_low == join_grp.strip().lower()):
+                        if are_npc_groups_compatible_for_merge(
+                            existing_group=ex_g,
+                            incoming_location=str(new_loc or prev_loc or ""),
+                            incoming_members=[c_name],
+                            incoming_collective_type=str(join_preset.get("collective_type") or ""),
+                        ):
+                            matched_existing_join_grp = ex_g
+                            break
+                # SUB-78 Singleton Group Firewall: A single acting NPC may join an EXISTING compatible co-located
+                # collective group (e.g., >=2 total units), NEVER mint a brand-new 1-member `npc_groups` row!
+                if matched_existing_join_grp is not None:
+                    self.group_npcs_in_db(
+                        group_name=str(matched_existing_join_grp.get("group_name") or join_grp),
+                        member_queries=[c_name],
+                        location=new_loc,
+                        campaign_id=cid,
+                    )
             except Exception:
                 pass
 
@@ -112536,7 +118465,7 @@ class DBConflictAndEventsMixin:
         return all_alerts
 
 # =====================================================================
-# [53] MULTIVERSE SYSTEM — eternal_fiction/systems/multiverse/db_multiverse.py (DBMultiverseAndScreenplayMixin)
+# [54] MULTIVERSE SYSTEM — eternal_fiction/systems/multiverse/db_multiverse.py (DBMultiverseAndScreenplayMixin)
 # =====================================================================
 
 class DBMultiverseAndScreenplayMixin:
@@ -116084,7 +122013,7 @@ class DBMultiverseAndScreenplayMixin:
         }
 
 # =====================================================================
-# [54] ANALYSIS SYSTEM — eternal_fiction/systems/analysis/db_analysis.py (DBAnalysisAndAuditMixin)
+# [55] ANALYSIS SYSTEM — eternal_fiction/systems/analysis/db_analysis.py (DBAnalysisAndAuditMixin)
 # =====================================================================
 
 class DBAnalysisAndAuditMixin:
@@ -117648,7 +123577,7 @@ class DBAnalysisAndAuditMixin:
         return out_path
 
 # =====================================================================
-# [55] DATABASE SYSTEM — eternal_fiction/database/campaigns_and_snapshots.py (DBCampaignsAndSnapshotsMixin)
+# [56] DATABASE SYSTEM — eternal_fiction/database/campaigns_and_snapshots.py (DBCampaignsAndSnapshotsMixin)
 # =====================================================================
 
 class DBCampaignsAndSnapshotsMixin:
@@ -118552,6 +124481,13 @@ class DBCampaignsAndSnapshotsMixin:
         cfg["debug_logging"] = "on" if dbg_on else "off"
         set_debug_logging_enabled(dbg_on)
 
+        dtd_sec = parse_desired_turn_duration_seconds(
+            cfg.get("desired_turn_duration_seconds", DEFAULT_SETTINGS["desired_turn_duration_seconds"]),
+            default=600.0,
+        )
+        dtd_int_or_float = int(dtd_sec) if abs(dtd_sec - round(dtd_sec)) < 1e-6 else dtd_sec
+        cfg["desired_turn_duration_seconds"] = str(dtd_int_or_float)
+
         ol_vis_on = str(cfg.get("ollama_vision_enabled", "off")).strip().lower() in ("on", "true", "1", "yes")
         ol_img_mod = str(cfg.get("ollama_image_model", "none")).strip() or "none"
         if ol_img_mod.lower() in ("off", "disabled", ""):
@@ -118574,6 +124510,7 @@ class DBCampaignsAndSnapshotsMixin:
         jcfg["tts_enabled"] = tts_on
         jcfg["vision_enabled"] = vis_on
         jcfg["host_pools_enabled"] = pools_on
+        jcfg["desired_turn_duration_seconds"] = dtd_int_or_float
         jcfg["debug_logging"] = dbg_on
 
         ol = jcfg.setdefault("ollama", json.loads(json.dumps(DEFAULT_JSON_CONFIG["ollama"])))
@@ -118885,6 +124822,21 @@ class DBCampaignsAndSnapshotsMixin:
             else:
                 cfg["debug_logging"] = s_dbg if (s_dbg is not None and s_dbg != DEFAULT_SETTINGS["debug_logging"] and top_dbg == DEFAULT_SETTINGS["debug_logging"]) else top_dbg
 
+        if "desired_turn_duration_seconds" in jcfg:
+            top_dtd_num = parse_desired_turn_duration_seconds(jcfg.get("desired_turn_duration_seconds"), default=600.0)
+            top_dtd = str(int(top_dtd_num) if abs(top_dtd_num - round(top_dtd_num)) < 1e-6 else top_dtd_num)
+            s_dtd = json_settings_map.get("desired_turn_duration_seconds")
+            if last_synced is not None:
+                if top_dtd != last_synced.get("desired_turn_duration_seconds"):
+                    cfg["desired_turn_duration_seconds"] = top_dtd
+                elif s_dtd is not None and s_dtd != last_synced.get("desired_turn_duration_seconds"):
+                    cfg["desired_turn_duration_seconds"] = s_dtd
+            else:
+                if s_dtd is not None and s_dtd != DEFAULT_SETTINGS["desired_turn_duration_seconds"] and top_dtd == DEFAULT_SETTINGS["desired_turn_duration_seconds"]:
+                    cfg["desired_turn_duration_seconds"] = s_dtd
+                elif top_dtd != DEFAULT_SETTINGS["desired_turn_duration_seconds"] or db_vals.get("desired_turn_duration_seconds", DEFAULT_SETTINGS["desired_turn_duration_seconds"]) == DEFAULT_SETTINGS["desired_turn_duration_seconds"]:
+                    cfg["desired_turn_duration_seconds"] = top_dtd
+
         cfg, jcfg = self._sync_coupled_settings_and_json(cfg, jcfg)
 
         # Persist any reconciled differences so MariaDB client_settings and ~/.EternalFiction.json never disagree
@@ -118993,6 +124945,9 @@ class DBCampaignsAndSnapshotsMixin:
                 is_dbg = v_str.lower() in ("on", "true", "1", "yes", "enabled")
             v_str = "on" if is_dbg else "off"
             set_debug_logging_enabled(is_dbg)
+        elif k_norm == "desired_turn_duration_seconds":
+            dtd_val = parse_desired_turn_duration_seconds(v_str, default=600.0)
+            v_str = str(int(dtd_val) if abs(dtd_val - round(dtd_val)) < 1e-6 else dtd_val)
         updates_to_db: Dict[str, str] = {k_norm: v_str}
 
         cpath = os.path.expanduser(getattr(self, "config_path", CONFIG_FILE_PATH))
@@ -120898,7 +126853,7 @@ class DBCampaignsAndSnapshotsMixin:
         }
 
 # =====================================================================
-# [56] DATABASE SYSTEM — eternal_fiction/database/payload_and_prompt.py (DBPayloadAndPromptMixin)
+# [57] DATABASE SYSTEM — eternal_fiction/database/payload_and_prompt.py (DBPayloadAndPromptMixin)
 # =====================================================================
 
 class DBPayloadAndPromptMixin:
@@ -123956,11 +129911,13 @@ class DBPayloadAndPromptMixin:
                         or (existing_row.get("wake_condition") if existing_row else "")
                         or "player_enters_location_or_direct_interaction"
                     )
-                    final_group_key = (
-                        getattr(p, "group_key", "")
-                        or (existing_row.get("group_key") if existing_row else "")
-                        or ""
-                    )
+                    raw_p_gk = getattr(p, "group_key", "") or ""
+                    if is_null_or_no_group_sentinel(raw_p_gk) or str(raw_p_gk).strip().lower() in ("group", "collective_group"):
+                        raw_p_gk = ""
+                    raw_ex_gk = (existing_row.get("group_key") if existing_row else "") or ""
+                    if is_null_or_no_group_sentinel(raw_ex_gk) or str(raw_ex_gk).strip().lower() in ("group", "collective_group"):
+                        raw_ex_gk = ""
+                    final_group_key = raw_p_gk or raw_ex_gk or ""
                     # SUB-44 Strict Non-Lethal Unconsciousness vs. Permanent Mortality Sanitization:
                     # Never allow knocked-out, sleeper-held, stunned, sedated, concussed, or fainted characters
                     # to be persisted as `(Deceased/Unconscious)` or `Deceased`.
@@ -124553,6 +130510,15 @@ class DBPayloadAndPromptMixin:
                     if bool(getattr(pre_it, "is_container", False)) or bool(pre_phys["is_container"]):
                         known_cont_names_sub48.add(pre_nm)
                 cur_elapsed_hrs_items = _safe_float(current_clock.get("total_elapsed_hours"), 0.0)
+                known_loc_low_to_canon_sub76: Dict[str, str] = {
+                    ln.lower(): ln for ln in known_loc_names_sub48 if ln
+                }
+                known_people_low_sub76: Set[str] = {
+                    pn.lower() for pn in known_people_names_sub48 if pn
+                }
+                known_cont_low_to_canon_sub76: Dict[str, str] = {
+                    cn.lower(): cn for cn in known_cont_names_sub48 if cn
+                }
 
                 for item in payload.items:
                     c_name = _clip(item.name, 128)
@@ -124568,6 +130534,140 @@ class DBPayloadAndPromptMixin:
                         item.container_scope, item.holder_or_location, eff_item_qty, item.status
                     )
                     eff_item_holder = str(item.holder_or_location or "").strip()
+                    raw_in_ot = str(getattr(item, "owner_type", None) or "").strip().lower()
+                    raw_in_oid = str(getattr(item, "owner_id", None) or "").strip()
+                    raw_in_cs = str(getattr(item, "carry_state", None) or "").strip().lower()
+
+                    # SUB-76: Prevent default `container_scope="Carried_On_Person"` or stale character `holder_or_location`
+                    # from snapping dropped or room-placed items back onto the Protagonist!
+                    if (
+                        eff_item_holder
+                        and eff_item_holder.lower() in known_loc_low_to_canon_sub76
+                        and eff_item_holder.lower() not in known_people_low_sub76
+                        and raw_in_ot != "character"
+                        and raw_in_cs not in ("worn", "held", "carried")
+                        and scope == "Carried_On_Person"
+                    ):
+                        canon_drop_loc = known_loc_low_to_canon_sub76[eff_item_holder.lower()]
+                        scope = "Location_Inventory"
+                        eff_item_holder = canon_drop_loc
+                        if not raw_in_ot:
+                            raw_in_ot = "location"
+                        if not raw_in_oid:
+                            raw_in_oid = canon_drop_loc
+                        if not raw_in_cs:
+                            raw_in_cs = "on_surface"
+                    elif (
+                        scope == "Location_Inventory"
+                        and raw_in_ot != "character"
+                        and raw_in_cs not in ("worn", "held", "carried")
+                        and (
+                            not eff_item_holder
+                            or eff_item_holder.lower() in known_people_low_sub76
+                            or eff_item_holder.lower() in ("player_inventory", "protagonist", "carried_on_person", "on person", "self")
+                        )
+                    ):
+                        eff_item_holder = auth_cur_loc or "Starting Area"
+                        if not raw_in_ot:
+                            raw_in_ot = "location"
+                        if not raw_in_oid:
+                            raw_in_oid = eff_item_holder
+                        if not raw_in_cs:
+                            raw_in_cs = "on_surface"
+
+                    # SUB-76 Ghost-Umbrella Drop Interception: If the state extractor emitted a synthetic category-named
+                    # drop record (e.g. `ItemRecord(name="Heavy Industrial Gear", container_scope="Location_Inventory")`)
+                    # instead of naming each concrete carried item, expand the drop across matching concrete carried/nested
+                    # items and skip inserting the phantom umbrella row!
+                    is_drop_or_stow_target = bool(
+                        scope in ("Location_Inventory", "Container_Stored")
+                        or raw_in_ot in ("location", "container")
+                        or raw_in_cs in ("on_surface", "inside_container")
+                    )
+                    if prev_it_row is None and is_drop_or_stow_target and pc_auth_name:
+                        umb_chk = parse_umbrella_or_category_drop_label(
+                            c_name,
+                            category_text=str(item.category or ""),
+                            existing_item_names={
+                                str(v.get("name") or "").strip()
+                                for v in existing_items_map_sub48.values()
+                                if str(v.get("name") or "").strip()
+                            },
+                        )
+                        if umb_chk.get("is_umbrella_category_only") and isinstance(umb_chk.get("selector"), dict):
+                            carried_for_umb = collect_character_carried_and_nested_items(
+                                character_name=pc_auth_name,
+                                all_items=list(existing_items_map_sub48.values()),
+                                protagonist_name=pc_auth_name,
+                                current_location=auth_cur_loc,
+                                known_people_names=known_people_names_sub48,
+                                known_location_names=known_loc_names_sub48,
+                            )
+                            matched_umb_entries = match_carried_items_for_category_or_bulk_drop(
+                                carried_for_umb, umb_chk["selector"]
+                            )
+                            if matched_umb_entries:
+                                target_cont_umb = ""
+                                if scope == "Container_Stored" or raw_in_ot == "container":
+                                    cand_c_key = (raw_in_oid or re.sub(r"^inside\s+", "", eff_item_holder, flags=re.IGNORECASE)).strip().lower()
+                                    target_cont_umb = known_cont_low_to_canon_sub76.get(cand_c_key, "")
+                                drop_loc_umb = (
+                                    known_loc_low_to_canon_sub76.get(eff_item_holder.lower(), "")
+                                    or auth_cur_loc
+                                    or "Starting Area"
+                                )
+                                for m_ent in matched_umb_entries:
+                                    m_nm = str(m_ent.get("name") or "").strip()
+                                    ex_m_row = existing_items_map_sub48.get(m_nm.lower())
+                                    if not m_nm or not ex_m_row:
+                                        continue
+                                    if target_cont_umb and target_cont_umb.lower() != m_nm.lower():
+                                        u_ot = "container"
+                                        u_oid = _clip(target_cont_umb, 128)
+                                        u_cs = "inside_container"
+                                        u_sc = "Container_Stored"
+                                        u_hold = _clip(f"Inside {target_cont_umb}", 128)
+                                        u_st = _clip(f"Stowed inside {target_cont_umb}", 128)
+                                        u_unatt = -1.0
+                                    else:
+                                        u_ot = "location"
+                                        u_oid = _clip(drop_loc_umb, 128)
+                                        u_cs = "on_surface"
+                                        u_sc = "Location_Inventory"
+                                        u_hold = _clip(drop_loc_umb, 128)
+                                        u_st = _clip(f"Dropped at {drop_loc_umb}", 128)
+                                        u_unatt = float(cur_elapsed_hrs_items)
+                                    cur.execute(
+                                        """
+                                        UPDATE items
+                                        SET container_scope = %s,
+                                            holder_or_location = %s,
+                                            status = %s,
+                                            owner_type = %s,
+                                            owner_id = %s,
+                                            carry_state = %s,
+                                            is_compressed = 0,
+                                            unattended_since_hours = %s,
+                                            last_moved_by = %s,
+                                            previous_location = %s
+                                        WHERE campaign_id = %s AND name = %s;
+                                        """,
+                                        (
+                                            u_sc, u_hold, u_st, u_ot, u_oid, u_cs,
+                                            u_unatt, _clip(pc_auth_name, 128), _clip(pc_auth_name, 128),
+                                            cid, m_nm,
+                                        ),
+                                    )
+                                    ex_m_row["container_scope"] = u_sc
+                                    ex_m_row["holder_or_location"] = u_hold
+                                    ex_m_row["status"] = u_st
+                                    ex_m_row["owner_type"] = u_ot
+                                    ex_m_row["owner_id"] = u_oid
+                                    ex_m_row["carry_state"] = u_cs
+                                    ex_m_row["is_compressed"] = 0
+                                    ex_m_row["unattended_since_hours"] = u_unatt
+                                continue
+
                     if auth_is_stationary and (
                         scope == "Carried_On_Person" or is_stale_transit_corridor_location(eff_item_holder)
                     ):
@@ -124601,9 +130701,9 @@ class DBPayloadAndPromptMixin:
                         "status": item.status,
                         "description": item.description,
                         "is_quest_critical": bool(item.is_quest_critical),
-                        "owner_type": getattr(item, "owner_type", None) or "",
-                        "owner_id": getattr(item, "owner_id", None) or "",
-                        "carry_state": getattr(item, "carry_state", None) or "",
+                        "owner_type": raw_in_ot,
+                        "owner_id": raw_in_oid,
+                        "carry_state": raw_in_cs,
                     }
                     own_res = resolve_item_universal_ownership(
                         cand_item_dict,
@@ -125722,7 +131822,7 @@ class DBPayloadAndPromptMixin:
 
         self.tick_pc_tasks(campaign_id=cid)
 
-        # SUB-48 / SUB-64 Post-Sync Lazy Scenery Spawning (Authoritative Focused LLM Interactions when active), Character Loadout Instantiation & Anti-Clone Singularity Check
+        # SUB-48 / SUB-64 / SUB-76 Post-Sync Authoritative Held-Inventory Transfer, Category Bulk Drop, Lazy Scenery Spawning & Anti-Clone Singularity Check
         try:
             active_p_in = str(getattr(self, "_active_player_turn_input", "") or "").strip()
             sem_bundle_sc = getattr(self, "_turn_focused_semantics_bundle", None)
@@ -125735,10 +131835,24 @@ class DBPayloadAndPromptMixin:
                     campaign_id=cid,
                     authoritative_interactions=(sem_bundle_sc.inventory_and_scenery.interactions if inv_llm_auth else None),
                     llm_authoritative=inv_llm_auth,
+                    authoritative_held_transfers=(
+                        getattr(sem_bundle_sc.inventory_and_scenery, "held_item_transfers", None) if inv_llm_auth else None
+                    ),
+                    authoritative_category_selectors=(
+                        getattr(sem_bundle_sc.inventory_and_scenery, "category_or_bulk_drop_selectors", None) if inv_llm_auth else None
+                    ),
                 )
-            self.reconcile_and_heal_character_clones_and_inventories(campaign_id=cid)
+            self.run_idempotent_campaign_healer_once_per_mutation(
+                "character_clones_and_inventories",
+                lambda: self.reconcile_and_heal_character_clones_and_inventories(campaign_id=cid),
+                campaign_id=cid,
+            )
             if hasattr(self, "reconcile_and_heal_npc_identities_and_animal_cognition"):
-                self.reconcile_and_heal_npc_identities_and_animal_cognition(campaign_id=cid)
+                self.run_idempotent_campaign_healer_once_per_mutation(
+                    "npc_identities_and_animal_cognition",
+                    lambda: self.reconcile_and_heal_npc_identities_and_animal_cognition(campaign_id=cid),
+                    campaign_id=cid,
+                )
         except Exception as sub48_err:
             log_model_task(f"  [SUB-48/SUB-51 Reconcile Note] {sub48_err}")
 
@@ -125746,6 +131860,104 @@ class DBPayloadAndPromptMixin:
             audio_director.sync_voices_from_db()
 
         return snapshot_id
+
+    def run_parallel_campaign_reconciliation_suite(
+        self,
+        campaign_id: Optional[int] = None,
+        turn_text: str = "",
+        mode: str = "pre_turn",
+    ) -> Dict[str, Any]:
+        """
+        SUB-79 Multi-Core Sharded Reconciliation & Mutation-Gated Healer Suite:
+        1. Short-circuits in O(1) if `campaign_id` was already reconciled for `mode` at the current `_state_mutation_seq`.
+        2. Dispatches 4 independent pure-CPU analysis shards (`ontic_and_epistemic`, `singularity_and_inventory`,
+           `spatial_atlas_and_hierarchy`, `memory_and_event_scope`) across the persistent `MulticoreCpuWorkerPoolSystem`.
+        3. Runs each DB healer at most once per `_state_mutation_seq` via `run_idempotent_campaign_healer_once_per_mutation`.
+        """
+        cid = int(campaign_id) if campaign_id is not None else int(self.get_active_campaign_id())
+        norm_mode = str(mode or "pre_turn").strip().lower()
+
+        def _execute_suite() -> Dict[str, Any]:
+            if norm_mode == "pre_turn":
+                if hasattr(self, "reconcile_and_heal_protagonist_identity_and_memories"):
+                    try:
+                        self.run_idempotent_campaign_healer_once_per_mutation(
+                            "protagonist_identity_and_memories",
+                            lambda: self.reconcile_and_heal_protagonist_identity_and_memories(campaign_id=cid),
+                            campaign_id=cid,
+                        )
+                    except Exception:
+                        pass
+                if hasattr(self, "reconcile_and_ground_placeholder_antagonist"):
+                    try:
+                        self.run_idempotent_campaign_healer_once_per_mutation(
+                            "ground_placeholder_antagonist",
+                            lambda: self.reconcile_and_ground_placeholder_antagonist(campaign_id=cid),
+                            campaign_id=cid,
+                        )
+                    except Exception:
+                        pass
+
+            snapshot = self.export_full_state(campaign_id=cid)
+            shard_summary = run_parallel_state_reconciliation_shards(snapshot, turn_text=turn_text)
+
+            if hasattr(self, "reconcile_and_heal_epistemic_locations_and_imaginary_actors"):
+                try:
+                    self.run_idempotent_campaign_healer_once_per_mutation(
+                        "epistemic_locations_and_imaginary_actors",
+                        lambda: self.reconcile_and_heal_epistemic_locations_and_imaginary_actors(campaign_id=cid),
+                        campaign_id=cid,
+                    )
+                except Exception:
+                    pass
+
+            if norm_mode == "pre_turn" and hasattr(self, "reconcile_and_heal_actor_memory_isolation_and_event_scopes"):
+                try:
+                    self.run_idempotent_campaign_healer_once_per_mutation(
+                        "actor_memory_isolation_and_event_scopes",
+                        lambda: self.reconcile_and_heal_actor_memory_isolation_and_event_scopes(campaign_id=cid),
+                        campaign_id=cid,
+                    )
+                except Exception:
+                    pass
+
+            if hasattr(self, "reconcile_and_heal_character_clones_and_inventories"):
+                try:
+                    self.run_idempotent_campaign_healer_once_per_mutation(
+                        "character_clones_and_inventories",
+                        lambda: self.reconcile_and_heal_character_clones_and_inventories(campaign_id=cid),
+                        campaign_id=cid,
+                    )
+                except Exception:
+                    pass
+
+            if norm_mode == "post_turn" and hasattr(self, "reconcile_and_heal_npc_identities_and_animal_cognition"):
+                try:
+                    self.run_idempotent_campaign_healer_once_per_mutation(
+                        "npc_identities_and_animal_cognition",
+                        lambda: self.reconcile_and_heal_npc_identities_and_animal_cognition(campaign_id=cid),
+                        campaign_id=cid,
+                    )
+                except Exception:
+                    pass
+
+            if norm_mode == "pre_turn" and hasattr(self, "reconcile_and_heal_inverted_post_relief_bio_needs"):
+                try:
+                    self.run_idempotent_campaign_healer_once_per_mutation(
+                        "inverted_post_relief_bio_needs",
+                        lambda: self.reconcile_and_heal_inverted_post_relief_bio_needs(campaign_id=cid),
+                        campaign_id=cid,
+                    )
+                except Exception:
+                    pass
+
+            return shard_summary
+
+        return self.run_idempotent_campaign_healer_once_per_mutation(
+            f"reconciliation_suite:{norm_mode}",
+            _execute_suite,
+            campaign_id=cid,
+        )
 
     def export_full_state(self, campaign_id: Optional[int] = None) -> dict:
         cid = int(campaign_id) if campaign_id is not None else self.get_active_campaign_id()
@@ -125765,20 +131977,36 @@ class DBPayloadAndPromptMixin:
         if not getattr(self, "_in_export_full_state_reconcile", False):
             self._in_export_full_state_reconcile = True
             try:
-                self.reconcile_movement_vector_lock_and_immediate_arrival(campaign_id=cid)
+                self.run_idempotent_campaign_healer_once_per_mutation(
+                    "movement_vector_lock_and_immediate_arrival",
+                    lambda: self.reconcile_movement_vector_lock_and_immediate_arrival(campaign_id=cid),
+                    campaign_id=cid,
+                )
             except Exception:
                 pass
             try:
-                self.reconcile_environmental_epoch_transition_and_state_lock(campaign_id=cid)
+                self.run_idempotent_campaign_healer_once_per_mutation(
+                    "environmental_epoch_transition_and_state_lock",
+                    lambda: self.reconcile_environmental_epoch_transition_and_state_lock(campaign_id=cid),
+                    campaign_id=cid,
+                )
             except Exception:
                 pass
             try:
-                self.reconcile_and_heal_character_clones_and_inventories(campaign_id=cid)
+                self.run_idempotent_campaign_healer_once_per_mutation(
+                    "character_clones_and_inventories",
+                    lambda: self.reconcile_and_heal_character_clones_and_inventories(campaign_id=cid),
+                    campaign_id=cid,
+                )
             except Exception:
                 pass
             try:
                 if hasattr(self, "reconcile_and_heal_npc_identities_and_animal_cognition"):
-                    self.reconcile_and_heal_npc_identities_and_animal_cognition(campaign_id=cid)
+                    self.run_idempotent_campaign_healer_once_per_mutation(
+                        "npc_identities_and_animal_cognition",
+                        lambda: self.reconcile_and_heal_npc_identities_and_animal_cognition(campaign_id=cid),
+                        campaign_id=cid,
+                    )
             except Exception:
                 pass
             finally:
@@ -127890,6 +134118,8 @@ class DBPayloadAndPromptMixin:
             carry_capacity_kg=pc_carry_cap_kg,
             protagonist_name=pc_name_str,
             current_location=cur_pc_loc,
+            known_people_names=known_people_prompt_set,
+            known_location_names=known_loc_prompt_set,
         )
         auth_clone_names_prompt = [
             str(pr.get("name") or "").strip()
@@ -128861,7 +135091,7 @@ class DBPayloadAndPromptMixin:
             self._active_module_filter = prev
 
 # =====================================================================
-# [57] DATABASE SYSTEM — eternal_fiction/database/campaign_database.py (CampaignDatabase)
+# [58] DATABASE SYSTEM — eternal_fiction/database/campaign_database.py (CampaignDatabase)
 # =====================================================================
 
 class CampaignDatabase(
@@ -128880,7 +135110,7 @@ class CampaignDatabase(
     pass
 
 # =====================================================================
-# [58] LLM SYSTEM — eternal_fiction/llm/routing_and_execution.py (GeminiRoutingAndExecutionMixin)
+# [59] LLM SYSTEM — eternal_fiction/llm/routing_and_execution.py (GeminiRoutingAndExecutionMixin)
 # =====================================================================
 
 class GeminiRoutingAndExecutionMixin:
@@ -128914,6 +135144,12 @@ class GeminiRoutingAndExecutionMixin:
             setattr(self.db, "_engine_cross_building_move_verifier", self.verify_cross_building_location_move_llm)
         self.settings = self.db.load_settings()
         self.pool_manager = HostAndModelPoolManager(self.json_config, self.settings)
+        get_shared_cpu_worker_pool(
+            (self.settings or {}).get(
+                "cpu_worker_processes",
+                (self.json_config or {}).get("cpu_worker_processes", "auto"),
+            )
+        )
         self.usage_lock = threading.Lock()
         self.active_cache_name: Optional[str] = None
         self.session_usage = {
@@ -128926,6 +135162,12 @@ class GeminiRoutingAndExecutionMixin:
         self.json_config = load_or_create_json_config(self.config_path)
         self.settings = self.db.load_settings()
         self.pool_manager.reload_pools(self.json_config, self.settings)
+        get_shared_cpu_worker_pool(
+            (self.settings or {}).get(
+                "cpu_worker_processes",
+                (self.json_config or {}).get("cpu_worker_processes", "auto"),
+            )
+        )
         new_key = (
             self.api_key
             or os.environ.get("GEMINI_API_KEY")
@@ -129872,7 +136114,7 @@ class GeminiRoutingAndExecutionMixin:
                     "(keys: `npc_name`, `sim_tier`, `internal_thought_only`, `moved_to_location`, "
                     "`interacted_with_objects`, `interacted_with_npcs`, `action_or_thought_summary`, "
                     "`updated_npc_needs_json`, `updated_wants_or_disposition`, `expected_interaction_within_turns`, "
-                    "`world_state_side_effect`, `enter_hibernation`, `join_or_form_group_name`, `leave_current_group`). "
+                    "`world_state_side_effect`, `enter_hibernation`, `join_or_form_group_name` [null unless actively grouping; NEVER 'None' or 'Group'], `leave_current_group`). "
                     "Do not wrap in markdown or prose."
                 )
             elif schema_name == "CollectiveGroupActionOutcome":
@@ -130024,9 +136266,13 @@ class GeminiRoutingAndExecutionMixin:
                 schema_hint = (
                     "\n\nCRITICAL JSON FORMAT REQUIREMENT:\n"
                     "Respond ONLY with a single valid JSON object matching TurnInventoryAndScenerySemanticPayload "
-                    "(top-level key: `interactions` [list of objects with `object_name`, `category`, `interaction_kind`, "
-                    "`target_container_name`, `quantity`, `estimated_weight_kg`, `estimated_volume_liters`, `is_immovable_fixture`]). "
-                    "Do not wrap in markdown or prose."
+                    "(top-level keys: `interactions` [list of objects with `object_name`, `category`, `interaction_kind`, "
+                    "`target_container_name`, `quantity`, `drop_all_quantity`, `estimated_weight_kg`, `estimated_volume_liters`, `is_immovable_fixture`], "
+                    "`held_item_transfers` [list of objects with `item_name`, `transfer_action` ('drop_to_location'|'place_in_container'), "
+                    "`target_container_name`, `quantity_to_transfer` (0=all carried units)], and "
+                    "`category_or_bulk_drop_selectors` [list of objects with `transfer_action`, `target_container_name`, "
+                    "`drop_all_carried_non_worn`, `category_or_domain_keywords`, `heavy_items_only`, `min_unit_or_stack_weight_kg`, "
+                    "`include_worn_attire`, `excluded_item_names`]). Do not wrap in markdown or prose."
                 )
             elif schema_name == "TurnMediaAndLibrarySemanticPayload":
                 schema_hint = (
@@ -130085,10 +136331,15 @@ class GeminiRoutingAndExecutionMixin:
             # and return `message.content == ""` or `"{}"`.
             payload["think"] = False
 
-        if resp_schema is not None and hasattr(resp_schema, "model_json_schema"):
-            payload["format"] = self._sanitize_json_schema_for_ollama_format(resp_schema.model_json_schema())
-        elif resp_schema is not None and hasattr(resp_schema, "schema"):
-            payload["format"] = self._sanitize_json_schema_for_ollama_format(resp_schema.schema())
+        if resp_schema is not None and (hasattr(resp_schema, "model_json_schema") or hasattr(resp_schema, "schema")):
+            cached_fmt = get_cached_sanitized_ollama_schema(resp_schema)
+            payload["format"] = (
+                cached_fmt
+                if isinstance(cached_fmt, dict)
+                else self._sanitize_json_schema_for_ollama_format(
+                    resp_schema.model_json_schema() if hasattr(resp_schema, "model_json_schema") else resp_schema.schema()
+                )
+            )
         elif resp_mime == "application/json":
             payload["format"] = "json"
 
@@ -131220,7 +137471,7 @@ class GeminiRoutingAndExecutionMixin:
         )
 
 # =====================================================================
-# [59] LLM SYSTEM — eternal_fiction/llm/world_simulation.py (GeminiWorldSimulationMixin)
+# [60] LLM SYSTEM — eternal_fiction/llm/world_simulation.py (GeminiWorldSimulationMixin)
 # =====================================================================
 
 MIN_CHAIN_REMAINING_HOURS = 0.15
@@ -131347,6 +137598,149 @@ class GeminiWorldSimulationMixin:
         except Exception:
             return baseline_routine
 
+    def _record_npc_llm_call_latency(self, call_elapsed_seconds: float) -> float:
+        """
+        SUB-78 Thread-Safe Per-Call Latency Tracker (EWMA):
+        Updates observed autonomous NPC/group LLM call duration so `compute_adaptive_turn_llm_call_budget`
+        adapts dynamically to real host speed (fast cloud APIs vs slow local 70B/32B GBNF calls).
+        """
+        sample = max(0.01, min(1800.0, float(call_elapsed_seconds or 0.01)))
+        lock = getattr(self, "_npc_latency_ewma_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._npc_latency_ewma_lock = lock
+        with lock:
+            prev = getattr(self, "_ewma_npc_llm_call_seconds", None)
+            if prev is None or float(prev) <= 0.0:
+                updated = sample
+            else:
+                updated = (0.35 * sample) + (0.65 * float(prev))
+            self._ewma_npc_llm_call_seconds = round(updated, 3)
+            samples = getattr(self, "_turn_npc_call_samples", None)
+            if isinstance(samples, list):
+                samples.append(sample)
+            return self._ewma_npc_llm_call_seconds
+
+    def _simulate_simple_mind_npc_decision(
+        self,
+        npc: Dict[str, Any],
+        world_snapshot: Dict[str, Any],
+        current_turn_num: int,
+        player_turn_elapsed_hours: float,
+        eff_t24: str,
+        simple_mind_info: Mapping[str, Any],
+    ) -> NPCActionOutcome:
+        """
+        SUB-78 Compact Fast-Path for Simple-Minded / Non-Sentient Individual Entities
+        (zombies, feral undead, non-sapient animals, oozes, mindless drones/constructs):
+          - Uses ~8-line instinct prompt (`build_simple_mind_npc_prompt`) instead of ~90-line sapient biography/career prompt.
+          - Uses 4-field `SimpleMindNPCActionOutcome` instead of 24-field `NPCActionOutcome` (cutting GBNF output tokens ~85%).
+          - Skips `infer_or_update_npc_life_routine_llm`, skips LTM/Age-Tree DB queries, and forces `override_thinking_budget=0`.
+        """
+        npc_name = str(npc.get("name") or "Creature").strip()
+        sim_tier = str(npc.get("sim_tier") or "Active")
+        cur_loc = str(npc.get("location") or "Unspecified")
+        avail_hours = max(0.02, float(player_turn_elapsed_hours or 0.08))
+        turn_mins = max(1, int(round(avail_hours * 60.0)))
+        camp = world_snapshot.get("campaign") or {}
+        pc_nm_sim = str(camp.get("character_name") or "").strip()
+        pc_loc_now = str(self.db.get_current_location() or "").strip()
+        pc_home_sim = (
+            str((world_snapshot.get("world_state") or {}).get("protagonist_home_location") or "")
+            if isinstance(world_snapshot.get("world_state"), Mapping)
+            else ""
+        )
+
+        local_actors: List[str] = []
+        if pc_nm_sim and pc_loc_now and pc_loc_now.lower() == cur_loc.lower():
+            local_actors.append(f"{pc_nm_sim} (Player)")
+        for p in (world_snapshot.get("people") or []):
+            p_nm = str(p.get("name") or "").strip()
+            if p_nm and p_nm.lower() != npc_name.lower() and str(p.get("location") or "").strip().lower() == cur_loc.lower():
+                local_actors.append(f"{p_nm} ({p.get('role') or 'present'})")
+                if len(local_actors) >= 5:
+                    break
+
+        reachable_locs: List[str] = []
+        for loc in (world_snapshot.get("locations") or [])[:12]:
+            loc_nm = str(loc.get("name") or "").strip()
+            if not loc_nm:
+                continue
+            if loc_nm.lower() != cur_loc.lower():
+                gate_sm = evaluate_private_space_entry_and_spawn_gate(
+                    npc_name=npc_name,
+                    target_location=loc_nm,
+                    from_location=cur_loc,
+                    npc_row=npc,
+                    all_npc_routines=world_snapshot.get("npc_routines") or (),
+                    people=world_snapshot.get("people") or (),
+                    known_locations=world_snapshot.get("locations") or (),
+                    location_row=loc,
+                    protagonist_name=pc_nm_sim,
+                    protagonist_home=pc_home_sim,
+                    is_spawn_or_wander=True,
+                )
+                if not gate_sm["allowed"]:
+                    continue
+            reachable_locs.append(loc_nm)
+            if len(reachable_locs) >= 6:
+                break
+
+        compact_prompt = build_simple_mind_npc_prompt(
+            npc=npc,
+            time_24h=eff_t24,
+            current_location=cur_loc,
+            local_actors=local_actors,
+            reachable_locations=reachable_locs,
+            turn_minutes=turn_mins,
+            simple_mind_info=simple_mind_info,
+        )
+        kind_label = str(simple_mind_info.get("species_or_kind") or npc.get("role") or "simple creature")
+        sys_inst = (
+            f"Simulate simple non-sentient instinct for '{npc_name}' ({kind_label}). "
+            "No dialogue. Return compact JSON matching SimpleMindNPCActionOutcome."
+        )
+        t_call0 = time.monotonic()
+        resp = self._execute_on_pool_slot(
+            call_type=f"simple_npc_sim:{_clip(npc_name, 20)}",
+            complexity_tier="low",
+            contents=compact_prompt,
+            config_args={
+                "system_instruction": sys_inst,
+                "response_mime_type": "application/json",
+                "response_schema": SimpleMindNPCActionOutcome,
+                "temperature": 0.45,
+            },
+            override_model=self.get_minor_antagonist_model(),
+            override_thinking_budget=0,
+        )
+        self._record_npc_llm_call_latency(max(0.01, time.monotonic() - t_call0))
+        sm_out: SimpleMindNPCActionOutcome = parse_pydantic_schema_resilient(resp.text, SimpleMindNPCActionOutcome)
+        act_sum = str(sm_out.action_summary or f"{npc_name} stirs instinctively at {cur_loc}.").strip()
+        raw_dest = str(sm_out.moved_to_location or "").strip()
+        clean_dest = (
+            None
+            if (not raw_dest or raw_dest.lower() in ("none", "null", "n/a", "same", cur_loc.lower()))
+            else raw_dest
+        )
+        est_mins = max(1.0, min(240.0, float(sm_out.estimated_duration_minutes or turn_mins)))
+        engages_pc = bool(sm_out.interacts_with_player and pc_loc_now and pc_loc_now.lower() == (clean_dest or cur_loc).lower())
+        return NPCActionOutcome(
+            npc_name=npc_name,
+            sim_tier=sim_tier,
+            internal_thought_only=False,
+            thought_or_action_narrative=act_sum,
+            action_or_thought_summary=act_sum,
+            moved_to_location=clean_dest,
+            interacted_objects_or_npcs=(pc_nm_sim if engages_pc and pc_nm_sim else None),
+            interacts_with_npc_name=(pc_nm_sim if engages_pc and pc_nm_sim else None),
+            updated_npc_needs_json=str(npc.get("npc_needs_json") or "") or None,
+            thinking_effort_next_turn="low",
+            action_duration_hours=round(min(avail_hours, est_mins / 60.0), 3),
+            estimated_total_duration_minutes=round(est_mins, 1),
+            action_significance=(50 if engages_pc else 25),
+        )
+
     def _simulate_single_npc_decision(
         self,
         npc: Dict[str, Any],
@@ -131361,6 +137755,8 @@ class GeminiWorldSimulationMixin:
     ) -> NPCActionOutcome:
         """
         Runs a single autonomous NPC turn decision on the host/model pool:
+          - Simple-Minded / Non-Sentient Entities (`classify_simple_mind_entity_or_group`): routed to the
+            compact 4-field `SimpleMindNPCActionOutcome` + ~8-line prompt + zero-thinking fast path.
           - Primary Antagonist (`is_primary_antagonist_npc`): uses `antagonist_model` / `ollama_antagonist_model`.
           - Minor Antagonist NPCs (`is_minor_antagonist_npc`): ALWAYS uses the dedicated smaller/faster
             `minor_antagonist_model` / `ollama_minor_antagonist_model` setting for increased performance.
@@ -131387,6 +137783,18 @@ class GeminiWorldSimulationMixin:
         primary_antag_name = str(camp.get("antagonist_name") or "").strip() if camp else ""
         is_prim_antag = is_primary_antagonist_npc(npc, antagonist_name=primary_antag_name)
         is_minor_antag = is_minor_antagonist_npc(npc, antagonist_name=primary_antag_name)
+
+        # SUB-78 Fast-Path for Simple-Minded / Non-Sentient Entities (zombies, animals, oozes, mindless drones)
+        sm_eval = classify_simple_mind_entity_or_group(npc, antagonist_name=primary_antag_name)
+        if sm_eval["is_simple_mind"] and not is_prim_antag and not is_whole_day:
+            return self._simulate_simple_mind_npc_decision(
+                npc=npc,
+                world_snapshot=world_snapshot,
+                current_turn_num=current_turn_num,
+                player_turn_elapsed_hours=avail_hours,
+                eff_t24=eff_t24,
+                simple_mind_info=sm_eval,
+            )
 
         if is_prim_antag:
             task_call_type = f"antagonist_brain:{_clip(npc_name, 20)}"
@@ -131455,15 +137863,20 @@ class GeminiWorldSimulationMixin:
         live_needs_summary = str(npc.get("npc_needs_json") or "").strip()
         if "Energy=78/100" in live_needs_summary:
             live_needs_summary = ""
+        allow_routine_llm = bool(npc.get("_allow_routine_inference_llm", True))
         try:
             base_routine = self.db.ensure_npc_life_routine_initialized(npc)
-            if base_routine and base_routine.get("life_tier") == "complex" and chain_step_index == 0:
+            if base_routine and base_routine.get("life_tier") == "complex" and chain_step_index == 0 and allow_routine_llm:
+                t_rout0 = time.monotonic()
                 base_routine = self.infer_or_update_npc_life_routine_llm(
                     npc=npc,
                     world_snapshot=world_snapshot,
                     current_turn_num=current_turn_num,
                     baseline_routine=base_routine,
                 )
+                rout_dt = time.monotonic() - t_rout0
+                if rout_dt >= 0.15:
+                    self._record_npc_llm_call_latency(rout_dt)
             if base_routine:
                 wc_tot_h = _safe_float((world_snapshot.get("world_clock") or {}).get("total_elapsed_hours"), 0.0)
                 slot_eval_npc = evaluate_active_routine_slot_and_needs(
@@ -131553,7 +137966,8 @@ class GeminiWorldSimulationMixin:
                 "3. IN-WORLD TIME-OF-DAY NORMS: Respect normal cultural and occupational hours for your role and world setting! "
                 "Daytime workers go home after business hours instead of working through the night, and NEVER sleep in a non-residential office or workplace "
                 "(commute to your home residence first unless on night-shift duty or trapped by an active crisis/lockdown).\n"
-                "4. GROUPING & INTERACTION: If moving/acting identically with co-located peers, you may set `join_or_form_group_name`. "
+                "4. GROUPING & INTERACTION: ONLY if actively moving or acting together as one collective unit with co-located peers, "
+                "set `join_or_form_group_name` to a specific multi-word group name (otherwise leave it `null`; NEVER output `'None'` or `'Group'`). "
                 "Estimate `expected_interaction_within_turns` and adhere strictly to all safety policies."
             )
 
@@ -131694,6 +138108,7 @@ class GeminiWorldSimulationMixin:
                 "and your biological/personal needs. Respond with a structured JSON `NPCActionOutcome`."
             )
         )
+        t_call0 = time.monotonic()
         resp = self._execute_on_pool_slot(
             call_type=task_call_type,
             complexity_tier=complexity,
@@ -131706,6 +138121,7 @@ class GeminiWorldSimulationMixin:
             },
             override_model=target_override_model,
         )
+        self._record_npc_llm_call_latency(max(0.01, time.monotonic() - t_call0))
         outcome: NPCActionOutcome = parse_pydantic_schema_resilient(resp.text, NPCActionOutcome)
         outcome.npc_name = npc_name
         outcome.sim_tier = sim_tier
@@ -132021,6 +138437,7 @@ class GeminiWorldSimulationMixin:
         current_turn_num: int,
         days_rolled_over: int = 0,
         player_turn_elapsed_hours: float = 0.08,
+        deadline_monotonic: Optional[float] = None,
     ) -> List[Tuple[NPCActionOutcome, Dict[str, Any]]]:
         """
         Synchronizes an autonomous NPC's actions to the authoritative World Clock across their
@@ -132168,11 +138585,24 @@ class GeminiWorldSimulationMixin:
                 prior_summaries.append(f"Finished ongoing task: {prev_ongoing}")
 
         orch_sub_cap = _safe_int(npc.get("_max_sub_turns"), 0)
-        max_steps = 1 if is_whole_day else (orch_sub_cap if orch_sub_cap > 0 else compute_sub_turn_budget_for_window(window_hours))
         camp = world_snapshot.get("campaign") or {}
+        is_simple_npc = bool(
+            npc.get("_is_simple_mind")
+            or classify_simple_mind_entity_or_group(
+                working_npc,
+                antagonist_name=str(camp.get("antagonist_name") or ""),
+            )["is_simple_mind"]
+        )
+        max_steps = (
+            1
+            if (is_whole_day or is_simple_npc)
+            else (orch_sub_cap if orch_sub_cap > 0 else compute_sub_turn_budget_for_window(window_hours))
+        )
         known_locs = world_snapshot.get("locations") or []
 
         for step_idx in range(max_steps):
+            if step_idx >= 1 and deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                break
             c_dow, c_t24 = _cursor_clock(cursor_offset_h)
             raw_outcome = self._simulate_single_npc_decision(
                 npc=working_npc,
@@ -132352,6 +138782,68 @@ class GeminiWorldSimulationMixin:
         known_locations = [f"{loc['name']} ({loc['region']} — {loc['status']})" for loc in world_snapshot.get("locations", [])[:15]]
         target_override_model = self.get_minor_antagonist_model()
 
+        # SUB-78 Compact Fast-Path for Simple-Minded / Non-Sentient Collective Groups
+        # (zombie hordes, wild/farm herds, flocks, beast packs, insect swarms, oozes, mindless drone swarms)
+        sm_grp_eval = classify_simple_mind_entity_or_group(group_row)
+        if sm_grp_eval["is_simple_mind"]:
+            pc_nm_grp = str((camp or {}).get("character_name") or "").strip()
+            pc_loc_grp = str(self.db.get_current_location() or "").strip()
+            compact_actors = list(local_npcs[:4])
+            if pc_nm_grp and pc_loc_grp and pc_loc_grp.lower() == cur_loc.lower():
+                compact_actors.insert(0, f"{pc_nm_grp} (Player)")
+            reachable_grp_locs = [str(loc.get("name") or "").strip() for loc in world_snapshot.get("locations", [])[:8] if str(loc.get("name") or "").strip()]
+            compact_grp_prompt = build_simple_mind_group_prompt(
+                group_row=group_row,
+                time_24h=str(wc.get("time_24h") or "08:00"),
+                current_location=cur_loc,
+                local_actors=compact_actors,
+                reachable_locations=reachable_grp_locs,
+                turn_minutes=turn_mins,
+                simple_mind_info=sm_grp_eval,
+            )
+            sys_inst_sm = (
+                f"Simulate simple non-sentient collective instinct for '{g_name}' ({c_type} x{unit_cnt}). "
+                "No dialogue. Return compact JSON matching SimpleMindGroupActionOutcome."
+            )
+            t_gcall0 = time.monotonic()
+            resp_sm = self._execute_on_pool_slot(
+                call_type=f"simple_group_sim:{_clip(g_key, 18)}",
+                complexity_tier="low",
+                contents=compact_grp_prompt,
+                config_args={
+                    "system_instruction": sys_inst_sm,
+                    "response_mime_type": "application/json",
+                    "response_schema": SimpleMindGroupActionOutcome,
+                    "temperature": 0.45,
+                },
+                override_model=target_override_model,
+                override_thinking_budget=0,
+            )
+            self._record_npc_llm_call_latency(max(0.01, time.monotonic() - t_gcall0))
+            sm_g_out: SimpleMindGroupActionOutcome = parse_pydantic_schema_resilient(resp_sm.text, SimpleMindGroupActionOutcome)
+            act_txt_sm = str(sm_g_out.singular_action_summary or f"{g_name} stirs instinctively at {cur_loc}.").strip()
+            raw_g_dest = str(sm_g_out.moved_to_location or "").strip()
+            clean_g_dest = (
+                None
+                if (not raw_g_dest or raw_g_dest.lower() in ("none", "null", "n/a", "same", cur_loc.lower()))
+                else raw_g_dest
+            )
+            return CollectiveGroupActionOutcome(
+                group_key=g_key,
+                group_name=g_name,
+                collective_type=c_type,
+                member_names=members,
+                unit_count=unit_cnt,
+                singular_action_summary=act_txt_sm,
+                singular_action_narrative=act_txt_sm,
+                moved_to_location=clean_g_dest,
+                updated_activity=_clip(act_txt_sm, 160),
+                group_action_operation="maintain",
+                group_cohesion_decision="maintain",
+                enter_hibernation=bool(sm_g_out.enter_hibernation),
+                action_significance=25,
+            )
+
         prompt = (
             f"=== COLLECTIVE NPC GROUP / SWARM SIMULATION (Turn #{current_turn_num} | Player Turn Window: {turn_mins} min ({player_turn_elapsed_hours:.2f}h)) ===\n"
             f"- **World Setting**: {camp['world_setting'] if camp else 'Living RPG World'}\n"
@@ -132379,6 +138871,7 @@ class GeminiWorldSimulationMixin:
             f"You are simulating the unified collective behavior of '{g_name}' ({c_type}, x{unit_cnt}) in EternalFiction. "
             "Respond with a structured JSON `CollectiveGroupActionOutcome`."
         )
+        t_gcall0 = time.monotonic()
         resp = self._execute_on_pool_slot(
             call_type=f"npc_group_sim:{_clip(g_key, 20)}",
             complexity_tier="low",
@@ -132391,6 +138884,7 @@ class GeminiWorldSimulationMixin:
             },
             override_model=target_override_model,
         )
+        self._record_npc_llm_call_latency(max(0.01, time.monotonic() - t_gcall0))
         outcome: CollectiveGroupActionOutcome = parse_pydantic_schema_resilient(resp.text, CollectiveGroupActionOutcome)
         outcome.group_key = g_key
         outcome.group_name = g_name
@@ -132416,15 +138910,18 @@ class GeminiWorldSimulationMixin:
         pre_turn_state: Optional[Mapping[str, Any]] = None,
         player_input: str = "",
         world_event_interruption_candidates: Optional[List[Dict[str, Any]]] = None,
+        turn_started_epoch: Optional[float] = None,
+        elapsed_turn_seconds_before_npcs: Optional[float] = None,
     ) -> List[NPCActionOutcome]:
         """
-        SUB-41 Delta-Driven NPC Orchestrator & Mid-Delta Interruption Clock Truncation:
-          - Executes autonomous turns for orchestrated individual NPCs (parallel + staggered offsets, cross-delta ongoing
-            actions, up to 4 sub-turns during multi-hour player actions like sleeping) AND active collective NPC groups.
+        SUB-41 / SUB-78 Delta-Driven & Turn-Duration-Budgeted NPC + Collective Group Orchestrator:
+          - Enforces `desired_turn_duration_seconds` (default `600s`) via adaptive LLM call budgeting,
+            observed per-call EWMA latency tracking, same-building different-room staggered rotation,
+            automatic singleton/splinter group consolidation, off-building group hibernation, compact
+            simple-mind prompts/schemas, and mid-turn wall-clock deadline deferral for queued off-room calls.
           - Freezes `self.db._npc_turn_clock_freeze = True` so NPCs can NEVER advance the World Clock forward.
-          - If an NPC action (or scheduled World Event) interacts with / interrupts the player inside `(0, bounded_turn_hours)`
-            (e.g., an attack while sleeping, a child jumping on the player's stomach while sleeping, or a world event
-            interrupting crafting), truncates the World Clock and partial player progress to the exact moment of interruption!
+          - If an NPC action (or scheduled World Event) interacts with / interrupts the player inside `(0, bounded_turn_hours)`,
+            truncates the World Clock and partial player progress to the exact moment of interruption!
         """
         self._last_turn_interruption = None
         self.reload_settings()
@@ -132446,8 +138943,36 @@ class GeminiWorldSimulationMixin:
                 self._apply_earliest_turn_interruption_truncation(earliest_we_only, pre_turn_state, bounded_turn_hours)
             return []
 
+        desired_turn_dur = parse_desired_turn_duration_seconds(
+            self.settings.get("desired_turn_duration_seconds", "600"),
+            default=600.0,
+        )
+        if elapsed_turn_seconds_before_npcs is not None:
+            elapsed_before_npcs = max(0.0, float(elapsed_turn_seconds_before_npcs))
+        elif turn_started_epoch is not None:
+            elapsed_before_npcs = max(0.0, time.time() - float(turn_started_epoch))
+        else:
+            elapsed_before_npcs = 0.0
+
+        obs_avg_call_sec: Optional[float] = getattr(self, "_ewma_npc_llm_call_seconds", None)
+        if obs_avg_call_sec is None or float(obs_avg_call_sec) <= 0.0:
+            try:
+                persisted_ewma = _safe_float(self.db.get_world_state_value("ewma_npc_llm_call_seconds", "0"), 0.0)
+                if persisted_ewma >= 0.05:
+                    obs_avg_call_sec = persisted_ewma
+                    self._ewma_npc_llm_call_seconds = persisted_ewma
+            except Exception:
+                pass
+        if (obs_avg_call_sec is None or float(obs_avg_call_sec) <= 0.0) and elapsed_before_npcs >= 2.0:
+            # Cold-start Turn 1 estimate from narrative + state-sync wall-clock latency
+            obs_avg_call_sec = round(max(4.0, elapsed_before_npcs * 0.40), 2)
+
+        pool_cap = self.pool_manager.get_total_parallel_capacity(prefer_provider=prefer_prov)
+        est_parallel_workers = max(1, int(pool_cap if pool_cap > 0 else 1))
+
         prev_freeze = bool(getattr(self.db, "_npc_turn_clock_freeze", False))
         self.db._npc_turn_clock_freeze = True
+        self._turn_npc_call_samples = []
         try:
             pre_wc_map = (pre_turn_state or {}).get("world_clock") if isinstance(pre_turn_state, Mapping) else None
             orch_plan = self.db.orchestrate_npcs_for_clock_delta(
@@ -132455,6 +138980,11 @@ class GeminiWorldSimulationMixin:
                 pre_turn_clock=pre_wc_map,
                 player_input=player_input,
                 days_rolled_over=days_rolled_over,
+                desired_turn_duration_seconds=desired_turn_dur,
+                elapsed_turn_seconds=elapsed_before_npcs,
+                observed_avg_call_seconds=obs_avg_call_sec,
+                parallel_workers=est_parallel_workers,
+                force_all_active=force_all_active,
             )
             turn_num = int(orch_plan["turn_num"])
             due_npcs = [
@@ -132465,17 +138995,21 @@ class GeminiWorldSimulationMixin:
             ]
             pre_total_h = float(orch_plan["t_start_hours"])
 
-            active_groups = [
-                g for g in self.db.get_npc_groups(include_dissolved=False)
-                if str(g.get("autonomy_tag") or NPC_AUTONOMY_CANDIDATE).strip().upper() == NPC_AUTONOMY_CANDIDATE
-                and not is_amorphous_civilian_crowd_group(
-                    g.get("group_name", ""),
-                    collective_type=g.get("collective_type", ""),
-                    description=g.get("description", ""),
-                    member_names=g.get("member_names"),
-                )
-                and (force_all_active or not g.get("is_hibernating") or days_rolled_over >= 1)
-            ]
+            if "scheduled_groups" in orch_plan:
+                active_groups = list(orch_plan.get("scheduled_groups") or [])
+            else:
+                active_groups = [
+                    g for g in self.db.get_npc_groups(include_dissolved=False)
+                    if str(g.get("autonomy_tag") or NPC_AUTONOMY_CANDIDATE).strip().upper() == NPC_AUTONOMY_CANDIDATE
+                    and not is_amorphous_civilian_crowd_group(
+                        g.get("group_name", ""),
+                        collective_type=g.get("collective_type", ""),
+                        description=g.get("description", ""),
+                        member_names=g.get("member_names"),
+                    )
+                    and (force_all_active or not g.get("is_hibernating") or days_rolled_over >= 1)
+                ]
+
             if not due_npcs and not active_groups:
                 earliest_we_only = select_earliest_player_interruption(all_interruption_candidates, bounded_turn_hours)
                 if earliest_we_only and isinstance(pre_turn_state, Mapping) and pre_turn_state.get("world_clock"):
@@ -132488,45 +139022,99 @@ class GeminiWorldSimulationMixin:
             pc_loc_snap = self.db.get_current_location()
 
             total_jobs = len(due_npcs) + len(active_groups)
-            pool_cap = self.pool_manager.get_total_parallel_capacity(prefer_provider=prefer_prov)
-            max_workers = max(1, min(total_jobs, pool_cap if pool_cap > 0 else 1))
+            max_workers = max(1, min(total_jobs, est_parallel_workers))
+            budget_meta = orch_plan.get("adaptive_budget") or {}
+            deadline_mono: Optional[float] = (
+                (time.monotonic() + max(1.0, desired_turn_dur - elapsed_before_npcs))
+                if (desired_turn_dur > 0.0 and not force_all_active)
+                else None
+            )
             day_note = f", Day Rollover=+{days_rolled_over}d" if days_rolled_over >= 1 else ""
+            budget_note = (
+                f", Target={desired_turn_dur:.0f}s, Stride={budget_meta.get('effective_stagger_stride', 3)}"
+                if desired_turn_dur > 0.0
+                else ""
+            )
             log_model_task(
                 f"  [NPC Orchestrator Pool] Dispatching {len(due_npcs)} orchestrated NPC(s) + {len(active_groups)} collective group(s) "
-                f"within player turn slice ({bounded_turn_hours * 60.0:.1f} min{day_note}, Max Workers={max_workers})..."
+                f"within player turn slice ({bounded_turn_hours * 60.0:.1f} min{day_note}{budget_note}, Max Workers={max_workers})..."
             )
 
             outcomes: List[NPCActionOutcome] = []
             collected_npc_batches: List[Tuple[Dict[str, Any], List[Tuple[NPCActionOutcome, Dict[str, Any]]]]] = []
             collected_group_outcomes: List[Tuple[Dict[str, Any], CollectiveGroupActionOutcome]] = []
+            deadline_skipped_npcs: List[Dict[str, Any]] = []
+            deadline_skipped_groups: List[Dict[str, Any]] = []
+
+            # Submit co-located (`_is_direct_scene`) actors/groups first so they execute before off-room tasks!
+            due_npcs_ordered = sorted(due_npcs, key=lambda n: 0 if bool(n.get("_is_direct_scene")) else 1)
+            active_groups_ordered = sorted(active_groups, key=lambda g: 0 if bool(g.get("_is_direct_scene")) else 1)
+
+            def _run_npc_job(npc_item: Dict[str, Any]):
+                if (
+                    deadline_mono is not None
+                    and not bool(npc_item.get("_is_direct_scene"))
+                    and time.monotonic() >= deadline_mono
+                ):
+                    return None
+                return self._simulate_npc_across_clock_window(
+                    npc_item,
+                    world_snapshot,
+                    turn_num,
+                    days_rolled_over,
+                    bounded_turn_hours,
+                    deadline_monotonic=deadline_mono,
+                )
+
+            def _run_group_job(grp_item: Dict[str, Any]):
+                if (
+                    deadline_mono is not None
+                    and not bool(grp_item.get("_is_direct_scene"))
+                    and time.monotonic() >= deadline_mono
+                ):
+                    return None
+                return self._simulate_collective_npc_group_decision(
+                    grp_item,
+                    world_snapshot,
+                    turn_num,
+                    bounded_turn_hours,
+                )
+
+            if (len(due_npcs_ordered) + len(active_groups_ordered)) >= 2:
+                combined_entities: List[Dict[str, Any]] = list(due_npcs_ordered) + list(active_groups_ordered)
+                known_locs_snap = list(world_snapshot.get("locations") or ())
+                dossiers = prepare_npc_dossiers_batch_parallel(
+                    entities=combined_entities,
+                    player_location=pc_loc_snap,
+                    known_locations=known_locs_snap,
+                )
+                dossier_pids: Set[int] = set()
+                for ent_ref, dos in zip(combined_entities, dossiers):
+                    if isinstance(dos, dict):
+                        ent_ref["_precomputed_cpu_dossier"] = dos
+                        if dos.get("worker_pid"):
+                            dossier_pids.add(int(dos["worker_pid"]))
+                stats_ref = getattr(self.db, "_last_npc_turn_stats", None)
+                if isinstance(stats_ref, dict) and dossier_pids:
+                    stats_ref["cpu_dossier_worker_pids"] = sorted(dossier_pids)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
                 future_to_npc = {
-                    executor.submit(
-                        self._simulate_npc_across_clock_window,
-                        npc,
-                        world_snapshot,
-                        turn_num,
-                        days_rolled_over,
-                        bounded_turn_hours,
-                    ): npc
-                    for npc in due_npcs
+                    executor.submit(_run_npc_job, npc): npc
+                    for npc in due_npcs_ordered
                 }
                 future_to_group = {
-                    executor.submit(
-                        self._simulate_collective_npc_group_decision,
-                        grp,
-                        world_snapshot,
-                        turn_num,
-                        bounded_turn_hours,
-                    ): grp
-                    for grp in active_groups
+                    executor.submit(_run_group_job, grp): grp
+                    for grp in active_groups_ordered
                 }
 
                 for fut in concurrent.futures.as_completed(future_to_npc):
                     npc_row = future_to_npc[fut]
                     try:
                         chained_steps = fut.result()
+                        if chained_steps is None:
+                            deadline_skipped_npcs.append(npc_row)
+                            continue
                         collected_npc_batches.append((npc_row, chained_steps))
                         for outcome, step_meta in chained_steps:
                             cand = detect_npc_player_interruption_candidate(
@@ -132547,9 +139135,52 @@ class GeminiWorldSimulationMixin:
                 for g_fut in concurrent.futures.as_completed(future_to_group):
                     grp_row = future_to_group[g_fut]
                     try:
-                        collected_group_outcomes.append((grp_row, g_fut.result()))
+                        g_res = g_fut.result()
+                        if g_res is None:
+                            deadline_skipped_groups.append(grp_row)
+                            continue
+                        collected_group_outcomes.append((grp_row, g_res))
                     except Exception as e:
                         print(f"    [!] Collective NPC group simulation skipped for {grp_row.get('group_name')}: {e}")
+
+            if deadline_skipped_npcs or deadline_skipped_groups:
+                n_skip_dl = len(deadline_skipped_npcs) + len(deadline_skipped_groups)
+                stats_mut = getattr(self.db, "_last_npc_turn_stats", None)
+                if isinstance(stats_mut, dict):
+                    stats_mut["due_count"] = max(0, int(stats_mut.get("due_count") or 0) - n_skip_dl)
+                    stats_mut["due_npcs_individual_count"] = max(
+                        0, int(stats_mut.get("due_npcs_individual_count") or 0) - len(deadline_skipped_npcs)
+                    )
+                    stats_mut["due_groups_count"] = max(
+                        0, int(stats_mut.get("due_groups_count") or 0) - len(deadline_skipped_groups)
+                    )
+                    stats_mut["skipped_slowed_count"] = int(stats_mut.get("skipped_slowed_count") or 0) + n_skip_dl
+                    stats_mut["budget_deferred_count"] = int(stats_mut.get("budget_deferred_count") or 0) + n_skip_dl
+                if deadline_skipped_npcs:
+                    try:
+                        cid_dl = self.db.get_active_campaign_id()
+                        conn_dl = self.db._get_connection(use_db=True)
+                        try:
+                            with conn_dl.cursor() as cur_dl:
+                                for sk_n in deadline_skipped_npcs:
+                                    if sk_n.get("person_id") is not None:
+                                        cur_dl.execute(
+                                            "UPDATE people SET last_acted_turn = %s, consecutive_turns_acted = 0 WHERE campaign_id = %s AND person_id = %s;",
+                                            (_safe_int(sk_n.get("last_acted_turn"), 0), cid_dl, int(sk_n["person_id"])),
+                                        )
+                            conn_dl.commit()
+                        finally:
+                            conn_dl.close()
+                    except Exception:
+                        pass
+
+            if self._turn_npc_call_samples and max(self._turn_npc_call_samples) >= 0.05:
+                try:
+                    ewma_now = getattr(self, "_ewma_npc_llm_call_seconds", None)
+                    if ewma_now is not None and float(ewma_now) >= 0.05:
+                        self.db.set_world_state_value("ewma_npc_llm_call_seconds", f"{float(ewma_now):.3f}")
+                except Exception:
+                    pass
 
             earliest_int = select_earliest_player_interruption(all_interruption_candidates, bounded_turn_hours)
             trunc_cutoff_total_h: Optional[float] = (
@@ -132592,7 +139223,9 @@ class GeminiWorldSimulationMixin:
                         f" -> en route to {step_meta.get('pending_transit_destination')}" if step_meta.get("pending_transit_destination") else ""
                     )
                     hib_tag = " [-> HIBERNATING]" if getattr(outcome, "enter_hibernation", False) else ""
-                    grp_tag = f" [-> GROUP: {outcome.join_or_form_group_name}]" if getattr(outcome, "join_or_form_group_name", None) else ""
+                    clean_join_grp = sanitize_optional_group_join_directive(getattr(outcome, "join_or_form_group_name", None))
+                    outcome.join_or_form_group_name = clean_join_grp
+                    grp_tag = f" [-> GROUP: {clean_join_grp}]" if clean_join_grp else ""
                     log_model_task(
                         f"    * [{outcome.sim_tier} NPC | {mode_tag}{chain_tag}] {outcome.npc_name}{loc_tag}{hib_tag}{grp_tag}: "
                         f"{(outcome.action_or_thought_summary or outcome.thought_or_action_narrative)[:120]}"
@@ -134312,7 +140945,7 @@ class GeminiWorldSimulationMixin:
         return format_active_multiverse_traveler_turn_directive(enc_ctx)
 
 # =====================================================================
-# [60] LLM SYSTEM — eternal_fiction/llm/narrative_and_audit.py (GeminiNarrativeAndAuditMixin)
+# [61] LLM SYSTEM — eternal_fiction/llm/narrative_and_audit.py (GeminiNarrativeAndAuditMixin)
 # =====================================================================
 
 class GeminiNarrativeAndAuditMixin:
@@ -135148,7 +141781,9 @@ class GeminiNarrativeAndAuditMixin:
         inline_deltas = extract_inline_state_delta(narrative_text)
         clean_transcript = strip_director_cues(narrative_text)
         use_modular = str(self.settings.get("modular_context", "on")).strip().lower() in ("on", "true", "1", "yes")
-        target_modules = select_relevant_modules(narrative_text) if use_modular else ["ACTORS", "ATLAS", "REGISTRY", "CHRONOS"]
+        active_p_turn_in = str(getattr(self.db, "_active_player_turn_input", "") or "").strip()
+        module_probe_text = f"{active_p_turn_in}\n{narrative_text}" if active_p_turn_in else narrative_text
+        target_modules = select_relevant_modules(module_probe_text) if use_modular else ["ACTORS", "ATLAS", "REGISTRY", "CHRONOS"]
         if "CHRONOS" not in target_modules:
             target_modules.append("CHRONOS")
         prev_raw_omni = getattr(self.db, "_raw_omniscient_sync_context", False)
@@ -135198,10 +141833,15 @@ class GeminiNarrativeAndAuditMixin:
             "completed in the transcript, you MUST set `triggered_or_completed_this_turn=True` (and `status='Completed_For_Today'` "
             "for recurring timers or `status='Completed'` for one-off timers) so that specific instance is burned from "
             "active memory and never ghost-fires again! Set `is_recurring=True` for daily/weekly schedules and `False` for one-offs.\n"
-            "4. `items` WITH CONTAINER SCOPING:\n"
-            "   - Classify every item's `container_scope` into `'Carried_On_Person'`, `'Loft_Workbench_&_Pantry'`, "
-            "`'Off-Site_Stashes'` (e.g. enhancer bottles left with NPCs), or `'Consumed_Or_Destroyed'` (for `x0` "
-            "consumed/destroyed/abandoned items). Set `is_quest_critical=True` ONLY if an item is irreplaceable "
+            "4. `items` WITH CONTAINER SCOPING (`SUB-48` & `SUB-76`):\n"
+            "   - Classify every item's `container_scope` into `'Carried_On_Person'`, `'Location_Inventory'` (for ANY item dropped, set down, "
+            "unloaded, or resting on the floor/surface at `current_location` — set `container_scope='Location_Inventory'`, `owner_type='location'`, "
+            "`owner_id=<current_location>`, `holder_or_location=<current_location>`, `carry_state='on_surface'`, keeping intact `quantity >= 1`!), "
+            "`'Container_Stored'` (`owner_type='container'`, `owner_id=<Container Name>`, `carry_state='inside_container'`), `'Loft_Workbench_&_Pantry'`, "
+            "`'Off-Site_Stashes'` (e.g. items left with NPCs), or `'Consumed_Or_Destroyed'` (ONLY for `x0` eaten/burned/destroyed items — NEVER use "
+            "`'Consumed_Or_Destroyed'` for dropped items or empty intact containers!). When a category or group of carried items (such as heavy industrial "
+            "gear or heavy tools) is dropped in the narrative, emit updated `items` records moving each matching concrete item in `[Carried_On_Person]` "
+            "to `'Location_Inventory'` rather than inventing a single category-named item. Set `is_quest_critical=True` ONLY if an item is irreplaceable "
             "forensic evidence or a plot key.\n"
             "5. `locations` (DESTINATION-STATE TRANSITION RULE — SUB-31: Whenever an environmental or structural transition "
             "such as a room/ward sealing with biological concrete, a blast door locking, a concussive phase-shift completing, "
@@ -136992,7 +143632,7 @@ class GeminiNarrativeAndAuditMixin:
         return outcome
 
 # =====================================================================
-# [61] LLM SYSTEM — eternal_fiction/llm/turn_delta_extractor.py (GeminiTurnDeltaExtractionMixin)
+# [62] LLM SYSTEM — eternal_fiction/llm/turn_delta_extractor.py (GeminiTurnDeltaExtractionMixin)
 # =====================================================================
 
 SPLIT_EXTRACTION_CONTEXT_CHAR_THRESHOLD: int = 3200
@@ -140014,12 +146654,15 @@ class GeminiTurnDeltaExtractionMixin:
         raw_narrative: str,
         current_location: str = "",
         protagonist_name: str = "Protagonist",
+        existing_items: Sequence[Mapping[str, Any]] = (),
     ) -> Tuple[TurnInventoryAndScenerySemanticPayload, bool]:
         """
-        SUB-64 Focused LLM Physical Inventory & Lazy Scenery Interaction Extractor:
-          - Extracts concrete dynamic world scenery objects manipulated by the Protagonist (`inspect_in_place`,
-            `pick_up_and_acquire`, `drop_to_location`, `place_in_container`) with estimated mass/volume/immovability.
-          - Returns `interactions=[]` authoritatively when no physical object was manipulated (never capturing idioms like 'pick up the pace').
+        SUB-64 / SUB-76 Focused LLM Physical Inventory, Category/Bulk Drop & Lazy Scenery Interaction Extractor:
+          - Receives the Protagonist's actual carried, held, worn, and container-nested inventory list so the LLM
+            can resolve both named item drops AND category/domain/weight-class drops (e.g., `'drop the heavy industrial gear'`)
+            into exact canonical `held_item_transfers` AND `category_or_bulk_drop_selectors`.
+          - Extracts newly interacted physical room scenery or loose room object pickups in `interactions`.
+          - Returns empty lists authoritatively when no physical item/scenery was manipulated (never capturing idioms like `'drop the subject'`).
         """
         clean_narrative = strip_director_cues(raw_narrative or "")
         if hasattr(self, "_execute_with_policy") and (
@@ -140029,19 +146672,63 @@ class GeminiTurnDeltaExtractionMixin:
         ):
             try:
                 sync_mod = self.get_sync_model()
+                carried_entries = collect_character_carried_and_nested_items(
+                    character_name=protagonist_name,
+                    all_items=existing_items,
+                    protagonist_name=protagonist_name,
+                    current_location=current_location,
+                )
+                carried_lines: List[str] = []
+                for ent in carried_entries[:120]:
+                    it_obj = ent.get("item") or {}
+                    cat_s = str(it_obj.get("category") or "Misc").strip()
+                    qty_i = _safe_int(ent.get("quantity"), 1)
+                    u_wt = _safe_float(ent.get("unit_weight_kg"), 0.25)
+                    s_wt = _safe_float(ent.get("stack_weight_kg"), u_wt)
+                    cs_s = str(ent.get("carry_state") or "carried")
+                    nest_note = f", inside `{ent['parent_container_name']}`" if ent.get("is_nested_in_carried_container") else ""
+                    carried_lines.append(
+                        f"- `{ent['name']}` [cat={cat_s}, qty={qty_i}, unit={u_wt:.2f}kg, stack={s_wt:.2f}kg, state={cs_s}{nest_note}]"
+                    )
+                room_container_and_floor_lines: List[str] = []
+                loc_low = str(current_location or "").strip().lower()
+                for raw_it in list(existing_items or ())[:80]:
+                    if not isinstance(raw_it, Mapping) or raw_it.get("is_archived") or _safe_int(raw_it.get("quantity"), 1) <= 0:
+                        continue
+                    r_ot = str(raw_it.get("owner_type") or "").strip().lower()
+                    r_oid = str(raw_it.get("owner_id") or raw_it.get("holder_or_location") or "").strip()
+                    if r_ot == "location" and (not loc_low or r_oid.lower() == loc_low):
+                        r_nm = str(raw_it.get("name") or "").strip()
+                        if r_nm:
+                            c_tag = " (CONTAINER)" if raw_it.get("is_container") else ""
+                            room_container_and_floor_lines.append(
+                                f"- `{r_nm}`{c_tag} [cat={raw_it.get('category', 'Misc')}, qty={_safe_int(raw_it.get('quantity'), 1)}]"
+                            )
+
                 sys_inst = (
-                    "You are the Physical Scenery & Inventory Interaction Semantic Extractor (`SUB-48`/`SUB-64`). "
+                    "You are the Physical Scenery & Inventory Interaction Semantic Extractor (`SUB-48`/`SUB-64`/`SUB-76`). "
                     f"Inspect the turn STRICTLY for `{protagonist_name}` at `{current_location or 'Current Location'}` and output "
                     "`TurnInventoryAndScenerySemanticPayload` JSON:\n"
-                    "1. Populate `interactions` ONLY for concrete, newly interacted physical scenery or loose physical world objects touched, "
-                    "examined closely, picked up, dropped, or placed into a container on-screen this turn.\n"
-                    "2. Output `interactions=[]` if no new physical scenery/world object was manipulated (NEVER extract idioms like 'pick up the pace', "
-                    "'take a breath', 'drop the subject', or 'kick the argument aside'!).\n"
-                    "3. Estimate realistic `estimated_weight_kg`, `estimated_volume_liters`, and `is_immovable_fixture` (True for monuments, statues, boulders, bolted machinery >= 250 kg)."
+                    "1. `held_item_transfers`: Populate whenever the Protagonist drops, sets down, unloads, discards, leaves behind, or places into a container "
+                    "ANY item(s) from `PROTAGONIST CURRENTLY CARRIED / HELD / STOWED INVENTORY` (as requested by the player AND/OR confirmed in the narrative). "
+                    "Use the EXACT canonical `item_name` from that list! If the player or narrative specifies a category, domain, or weight class (e.g. "
+                    "'drop the heavy industrial gear', 'unload the various heavy items', 'put down my heavy tools'), list EVERY concrete carried/stowed item "
+                    "matching that category/weight class in `held_item_transfers` (`quantity_to_transfer=0` to drop the entire carried stack, or a positive integer for a partial split)!\n"
+                    "2. `category_or_bulk_drop_selectors`: ALSO populate a selector entry whenever the player or narrative drops/stows items by category, domain, "
+                    "weight class, or bulk group (`category_or_domain_keywords` e.g. `['industrial']` or `['tool']`, `heavy_items_only=True` when dropping heavy items, "
+                    "`drop_all_carried_non_worn=True` only when dropping ALL carried gear, `include_worn_attire=False` unless stripping clothes, `excluded_item_names` for items kept).\n"
+                    "3. `interactions`: Populate ONLY for newly interacted physical room scenery or existing room floor items picked up, inspected, or placed into a container "
+                    "this turn. NEVER put collective category labels (like 'heavy industrial gear') in `interactions`, and NEVER extract idioms like 'pick up the pace', "
+                    "'take a breath', 'drop the subject', 'drop my guard', or 'kick the argument aside' (output empty lists `[]` for idioms!).\n"
+                    "4. Estimate realistic `estimated_weight_kg`, `estimated_volume_liters`, and `is_immovable_fixture` (True for monuments, statues, boulders, bolted machinery >= 250 kg) on `interactions`."
                 )
                 prompt = (
                     f"PROTAGONIST: {protagonist_name}\n"
                     f"LOCATION: {current_location or 'Current Location'}\n\n"
+                    "=== PROTAGONIST CURRENTLY CARRIED / HELD / STOWED INVENTORY ===\n"
+                    f"{chr(10).join(carried_lines) if carried_lines else '(None)'}\n\n"
+                    "=== CURRENT LOCATION FLOOR ITEMS & CONTAINERS ===\n"
+                    f"{chr(10).join(room_container_and_floor_lines[:30]) if room_container_and_floor_lines else '(None)'}\n\n"
                     f"=== PLAYER INPUT ===\n{player_input}\n\n"
                     f"=== TURN NARRATIVE ===\n{_clip(clean_narrative, 2600)}\n\n"
                     "Output `TurnInventoryAndScenerySemanticPayload` JSON."
@@ -140062,9 +146749,19 @@ class GeminiTurnDeltaExtractionMixin:
                 )
                 if is_valid_inv and parsed is not None:
                     norm_items = normalize_authoritative_scenery_interactions(parsed.interactions)
+                    norm_transfers = normalize_authoritative_held_inventory_transfers(
+                        getattr(parsed, "held_item_transfers", None)
+                    )
+                    norm_selectors = normalize_authoritative_category_drop_selectors(
+                        getattr(parsed, "category_or_bulk_drop_selectors", None)
+                    )
                     return (
                         TurnInventoryAndScenerySemanticPayload(
-                            interactions=[ExtractedPhysicalSceneryInteractionPayload(**it) for it in norm_items]
+                            interactions=[ExtractedPhysicalSceneryInteractionPayload(**it) for it in norm_items],
+                            held_item_transfers=[ExtractedHeldInventoryTransferPayload(**tr) for tr in norm_transfers],
+                            category_or_bulk_drop_selectors=[
+                                ExtractedCategoryInventoryDropSelectorPayload(**sel) for sel in norm_selectors
+                            ],
                         ),
                         True,
                     )
@@ -140215,6 +146912,12 @@ class GeminiTurnDeltaExtractionMixin:
 
         existing_media = self.db.get_documents_and_multimedia(campaign_id=cid, include_scenes=False) if has_db else []
         existing_libs = self.db.get_media_libraries(campaign_id=cid) if has_db else []
+        raw_pre_items = pre_dict.get("items")
+        existing_items = (
+            list(raw_pre_items)
+            if isinstance(raw_pre_items, Sequence) and not isinstance(raw_pre_items, (str, bytes))
+            else (self.db.get_items(cid) if has_db and hasattr(self.db, "get_items") else [])
+        )
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             fut_gi = pool.submit(
@@ -140237,6 +146940,7 @@ class GeminiTurnDeltaExtractionMixin:
                 raw_narrative,
                 cur_loc,
                 pc_name,
+                existing_items,
             )
             fut_md = pool.submit(
                 self.extract_turn_media_and_library_semantics_llm,
@@ -140288,7 +146992,7 @@ reconcile_chronos_delta_with_activity_math = StructuredTurnExtractionPipeline.re
 reconcile_tactical_delta_against_mundane_false_positives = StructuredTurnExtractionPipeline.reconcile_tactical_delta_against_mundane_false_positives
 
 # =====================================================================
-# [62] LLM SYSTEM — eternal_fiction/llm/campaign_gemini_engine.py (CampaignGeminiEngine)
+# [63] LLM SYSTEM — eternal_fiction/llm/campaign_gemini_engine.py (CampaignGeminiEngine)
 # =====================================================================
 
 class CampaignGeminiEngine(
@@ -140301,7 +147005,7 @@ class CampaignGeminiEngine(
     pass
 
 # =====================================================================
-# [63] CLI SYSTEM — eternal_fiction/cli/shell_lifecycle.py (ShellHelpCatalogSystem)
+# [64] CLI SYSTEM — eternal_fiction/cli/shell_lifecycle.py (ShellHelpCatalogSystem)
 # =====================================================================
 
 SLASH_COMMANDS = [
@@ -140309,7 +147013,7 @@ SLASH_COMMANDS = [
     "/chronicle", "/exportlore", "/audit", "/fix", "/newgame", "/campaigns",
     "/provider", "/backend", "/ollama", "/claude", "/openai", "/grok", "/pools",
     "/npcs", "/hibernate", "/groups", "/swarm", "/memories",
-    "/equipment", "/devices", "/actions", "/ongoing", "/characters", "/whois",
+    "/equipment", "/devices", "/inventory", "/inv", "/actions", "/ongoing", "/characters", "/whois",
     "/tactics", "/prepare", "/reflexes", "/conditions", "/difficulty",
     "/modules", "/bible", "/worldevents", "/config", "/anchor", "/clock", "/timers",
     "/identities", "/epochs", "/needs", "/digestion", "/gi", "/hygiene", "/health", "/skills", "/palate",
@@ -140345,7 +147049,7 @@ HELP_COMMAND_CATEGORIES: Dict[str, List[Tuple[str, str, str]]] = {
         ("/modules", "/modules", "Inspect modular context prompt sections and active token footprint"),
         ("/ollama", "/ollama [on|off|host|model|image|vision|tts|list|tags|ctx]", "Configure & inspect LAN Ollama models via ~/.EternalFiction.json"),
         ("/openai", "/openai [status|on|model <role> <name>|url <base_url>|thinking <mode>|effort <low|medium|high>]", "Configure & switch to OpenAI Chat Completions API backend (OPENAI_API_KEY)"),
-        ("/pools", "/pools [status|on|off|add-host|add-model|capacity|safety|enable|disable]", "Manage Multi-Host & Model Pools and parallel capacity"),
+        ("/pools", "/pools [status|workers [auto|<1..32>|off]|on|off|add-host|add-model|capacity|safety|enable|disable]", "Manage Multi-Host & Model Pools, parallel LLM capacity, and Multi-Core CPU Worker Processes"),
         ("/provider", "/provider [status|gemini|ollama|claude|openai|grok] (alias: /backend)", "Inspect or live-switch the active LLM backend across Gemini, Ollama, Claude, OpenAI & Grok"),
         ("/quit", "/quit (alias: /exit)", "Exit the engine (or exit /screenplay or /analysis pseudoworld)"),
         ("/recap", "/recap", "Regenerate the startup summary and show recent turns"),
@@ -140410,6 +147114,7 @@ HELP_COMMAND_CATEGORIES: Dict[str, List[Tuple[str, str, str]]] = {
         ("/hibernate", "/hibernate [status|on <name|offscreen|all> [reason]|wake <name|all>]", "Hibernate or wake individual/off-screen NPCs"),
         ("/hygiene", "/hygiene [clean] (alias: /clean)", "Inspect subjective one-word hygiene feeling, bathing habit, and body/item surface contaminants"),
         ("/identities", "/identities (alias: /aliases)", "Inspect the Persona & Knowledge Isolation Matrix (Who Knows What Alias)"),
+        ("/inventory", "/inventory [equipped|held|carried|containers|room|all|npc <Name>|<filter>] (alias: /inv)", "List currently equipped/worn items, held-in-hand gear, carried on-person items, nested bag contents & encumbrance"),
         ("/lifecycle", "/lifecycle [status|pregnant <name> [partner]|advance <days>|children|heir <name>|set]", "Manage biological lifecycles, proportional lifespan calendar & dynastic heir succession"),
         ("/media", "/media [list|libraries|inspect <uid_or_title>|scene <uid_or_title> <n>|record <title>|edit <uid_or_title>|upload <uid_or_title>|<site>|generate ...] (aliases: /library, /documents)", "Record sequential smartphone scenes, edit raw vs. master media across turns, upload to websites & inspect libraries"),
         ("/memories", "/memories [status|layers|agetree|observe|activate|sleepflush|add|link|recall <cue>|quiet|emotion|dream|decay|consolidate]", "Manage 3-Layer Concept Memory (Directed LTM Graph + Balanced Binary Memory Age Tree) & Associative Recall"),
@@ -140736,7 +147441,8 @@ class ShellLifecycleAndWizardMixin:
                     "dsp": "canister",
                 },
             )
-        self.scene_window = SceneWindowManager(enabled=vis_on)
+        self.scene_window = SceneWindowManager(enabled=vis_on, lazy_open=True)
+        get_shared_cpu_worker_pool(cfg.get("cpu_worker_processes", "auto"))
         self.last_raw_narrative: Optional[str] = None
         self.last_turn_transcript: Optional[str] = None
         self.screenplay_mode_active: bool = False
@@ -140744,9 +147450,56 @@ class ShellLifecycleAndWizardMixin:
         self.analysis_mode_active: bool = False
         self.pre_analysis_game_bookmark: Optional[Dict[str, Any]] = None
         self._cli_dispatch_depth: int = 0
+        self._idle_input_wait_active: bool = False
         cfg_path_cur = getattr(self.engine, "config_path", None) or getattr(self.db, "config_path", None)
         self.command_history_path: str = resolve_cli_command_history_file_path(cfg_path_cur)
         self._setup_readline()
+
+    def prepare_for_idle_user_input(self) -> Dict[str, Any]:
+        """
+        SUB-79 Zero-CPU Idle Input Wait Gate:
+        Quiets every background timer, spinner, rogue CPython `PyOS_InputHook`, SDL scene-window loop,
+        and continuous `loops=-1` ambient SDL audio mixer stream immediately before blocking on `input()`
+        so the process tree rests at ~0.0% CPU while waiting for the player.
+        """
+        TURN_SPINNER.force_clear()
+        hook_cleared = clear_rogue_pyos_input_hook()
+        keep_ambient = False
+        if getattr(self, "db", None) is not None and hasattr(self.db, "load_settings"):
+            try:
+                cfg_idle = self.db.load_settings() or {}
+                keep_ambient = str(cfg_idle.get("ambient_while_idle", "off") or "off").strip().lower() in (
+                    "on",
+                    "true",
+                    "1",
+                    "yes",
+                )
+            except Exception:
+                keep_ambient = False
+        if getattr(self, "scene_window", None) is not None and hasattr(self.scene_window, "enter_idle_mode"):
+            self.scene_window.enter_idle_mode()
+        ambient_paused = False
+        if getattr(self, "audio", None) is not None and hasattr(self.audio, "enter_idle_input_wait"):
+            ambient_paused = bool(self.audio.enter_idle_input_wait(keep_ambient_while_idle=keep_ambient))
+        self._idle_input_wait_active = True
+        return {
+            "idle_input_wait_active": True,
+            "pyos_input_hook_cleared": bool(hook_cleared),
+            "keep_ambient_while_idle": bool(keep_ambient),
+            "ambient_paused_for_idle": bool(ambient_paused),
+            "scene_window_thread_alive": bool(
+                getattr(getattr(self, "scene_window", None), "_thread", None) is not None
+                and getattr(self.scene_window, "_thread").is_alive()
+            ),
+        }
+
+    def resume_after_idle_user_input(self) -> None:
+        """Restores responsive window/ambient state immediately after `input()` receives a line from the user."""
+        self._idle_input_wait_active = False
+        if getattr(self, "scene_window", None) is not None and hasattr(self.scene_window, "exit_idle_mode"):
+            self.scene_window.exit_idle_mode()
+        if getattr(self, "audio", None) is not None and hasattr(self.audio, "resume_from_idle_input_wait"):
+            self.audio.resume_from_idle_input_wait()
 
     def _get_cli_history_limit(self) -> int:
         raw_lim = DEFAULT_CLI_COMMAND_HISTORY_LIMIT
@@ -140873,6 +147626,10 @@ class ShellLifecycleAndWizardMixin:
             ]
             matches = [s for s in sections if s.startswith(text)]
             return matches[state] if state < len(matches) else None
+        if len(tokens) >= 1 and tokens[0] in ("/inventory", "/inv"):
+            opts = ["equipped", "held", "carried", "containers", "room", "all", "npc"]
+            matches = [o + " " for o in opts if o.startswith(text.lower())]
+            return matches[state] if state < len(matches) else None
         if len(tokens) >= 1 and tokens[0] == "/ollama":
             opts = ["status", "on", "off", "host", "model", "image", "vision", "tts", "list", "tags", "ctx"]
             matches = [o + " " for o in opts if o.startswith(text.lower())]
@@ -140890,7 +147647,7 @@ class ShellLifecycleAndWizardMixin:
             matches = [o + " " for o in opts if o.startswith(text.lower())]
             return matches[state] if state < len(matches) else None
         if len(tokens) >= 1 and tokens[0] == "/pools":
-            opts = ["status", "on", "off", "add-host", "add-model", "capacity", "safety", "enable", "disable"]
+            opts = ["status", "workers", "on", "off", "add-host", "add-model", "capacity", "safety", "enable", "disable", "reset"]
             matches = [o + " " for o in opts if o.startswith(text.lower())]
             return matches[state] if state < len(matches) else None
         if len(tokens) >= 1 and tokens[0] == "/npcs":
@@ -141844,7 +148601,7 @@ class ShellLifecycleAndWizardMixin:
         return True
 
 # =====================================================================
-# [64] CLI SYSTEM — eternal_fiction/cli/shell_commands.py (ShellSlashCommandsMixin)
+# [65] CLI SYSTEM — eternal_fiction/cli/shell_commands.py (ShellSlashCommandsMixin)
 # =====================================================================
 
 class ShellSlashCommandsMixin:
@@ -141877,6 +148634,7 @@ class ShellSlashCommandsMixin:
                 return True
             self.audio.stop_ambient()
             self.scene_window.stop()
+            shutdown_shared_cpu_worker_pool(wait=False)
             pruned = self.audio.prune_rolling_tts_cache(force_all=False)
             print(f"Closing connections (pruned {pruned} old audio clips). Goodbye!")
             return False
@@ -142839,6 +149597,39 @@ class ShellSlashCommandsMixin:
                     self.engine.reload_settings()
                 print(f"[+] Updated safety_level='{safe_val}' for '{target_id}'.")
 
+            elif sub in ("workers", "cpu", "processes"):
+                pool_cpu = get_shared_cpu_worker_pool()
+                if len(args) >= 2:
+                    raw_w = args[1].strip().lower()
+                    eff_w = parse_cpu_worker_processes(raw_w)
+                    norm_store = "auto" if raw_w in ("auto", "default") else ("off" if eff_w <= 1 and raw_w in ("off", "0", "false", "disabled", "none", "inline") else str(eff_w))
+                    jcfg["cpu_worker_processes"] = norm_store
+                    if isinstance(jcfg.get("settings"), dict):
+                        jcfg["settings"]["cpu_worker_processes"] = norm_store
+                    save_json_config(jcfg, cpath)
+                    self.db.update_setting("cpu_worker_processes", norm_store)
+                    pool_cpu.configure_workers(norm_store)
+                    if self.engine:
+                        self.engine.reload_settings()
+                    st_w = pool_cpu.get_status_snapshot()
+                    mode_desc = (
+                        f"MULTI-PROCESS ({st_w['target_workers']} spawn workers across {st_w['detected_cpu_cores']} detected CPU cores)"
+                        if st_w["target_workers"] >= 2
+                        else "INLINE SINGLE-PROCESS (worker subprocesses disabled)"
+                    )
+                    print(f"[+] Updated cpu_worker_processes = '{norm_store}' -> {mode_desc}.")
+                else:
+                    st_w = pool_cpu.get_status_snapshot()
+                    print(
+                        f"\n--- Multi-Core CPU Worker Process Pool (cpu_worker_processes={st_w['requested_setting']}) ---\n"
+                        f"  Detected CPU Cores     : {st_w['detected_cpu_cores']}\n"
+                        f"  Target Worker Processes: {st_w['target_workers']} ({'spawn ProcessPoolExecutor' if st_w['target_workers'] >= 2 else 'inline single-process'})\n"
+                        f"  Pool Initialized       : {st_w['pool_initialized']} (Active Workers: {st_w['active_workers']})\n"
+                        f"  Observed Worker PIDs   : {st_w['observed_worker_pids'] or 'Lazy — spawns on first parallel batch'}\n"
+                        f"  Tasks Offloaded        : {st_w['total_multiprocess_tasks']} multiprocess / {st_w['total_inline_tasks']} inline ({st_w['total_batches_parallelized']} parallel batches)\n"
+                        f"  Usage                  : /pools workers <auto | 1..32 | off>\n"
+                    )
+
             elif sub in ("reset", "heal"):
                 target_hid = args[1] if len(args) >= 2 else None
                 if self.engine and hasattr(self.engine, "pool_manager"):
@@ -142863,9 +149654,16 @@ class ShellSlashCommandsMixin:
                 cfg_now = self.db.load_settings()
                 glob_st = cfg_now.get("host_pools_enabled", "on").upper()
                 tot_failovers = snap[0].get("total_pool_failovers", 0) if snap else 0
+                cpu_st = get_shared_cpu_worker_pool(cfg_now.get("cpu_worker_processes", "auto")).get_status_snapshot()
                 print(
                     f"\n--- Host & Model Pools ({cpath} | Global Toggle: {glob_st} | "
                     f"Active Parallel Capacity: {tot_cap} | Auto-Failovers: {tot_failovers}) ---"
+                )
+                print(
+                    f"  [Multi-Core CPU Worker Pool] Setting: cpu_worker_processes='{cfg_now.get('cpu_worker_processes', 'auto')}' | "
+                    f"Target Workers: {cpu_st['target_workers']} across {cpu_st['detected_cpu_cores']} CPU cores | "
+                    f"Spawned: {cpu_st['pool_initialized']} | Offloaded Tasks: {cpu_st['total_multiprocess_tasks']} "
+                    f"(Idle Wait Ambient: {cfg_now.get('ambient_while_idle', 'off').upper()})"
                 )
                 for h in snap:
                     eff_en = h.get("effective_enabled", False)
@@ -142899,6 +149697,7 @@ class ShellSlashCommandsMixin:
                         )
                 print("\nUsage:")
                 print("  /pools status")
+                print("  /pools workers [auto | <1..32> | off]   (configure multi-core CPU worker subprocess pool)")
                 print("  /pools on | off")
                 print("  /pools add-host <host_id> <ollama|gemini|claude|openai|grok> <url> [max_concurrent] [high|medium|fast] [unfiltered|moderate|strict]")
                 print("  /pools add-model <host_id> <model_name> <high|medium|low> [high|medium|fast] [unfiltered|moderate|strict] [thinking_budget]")
@@ -143633,6 +150432,11 @@ class ShellSlashCommandsMixin:
                     "  /memories decay <hours>\n"
                     "  /memories consolidate <NPC_Name>\n"
                 )
+
+        elif cmd in ("/inventory", "/inv"):
+            raw_inv_arg = " ".join(args).strip()
+            inv_report = self.db.get_character_on_person_inventory_report(mode_or_filter=raw_inv_arg)
+            print(format_character_on_person_inventory_cli(inv_report))
 
         elif cmd in ("/equipment", "/devices"):
             sub = args[0].lower() if args else "status"
@@ -144979,10 +151783,22 @@ class ShellSlashCommandsMixin:
                 else:
                     print(f"  {k} = {cfg.get(k, '(undefined)')}")
             else:
-                # Support multi-word setting label `/settings Debug logging on|off|toggle`
+                # Support multi-word setting label `/settings Debug logging on|off|toggle` or `/settings Desired turn duration 600`
                 if len(args) >= 3 and f"{args[0]} {args[1]}".strip().lower() in ("debug logging", "position debug"):
                     k = "debug_logging"
                     v = " ".join(args[2:])
+                elif len(args) >= 4 and f"{args[0]} {args[1]} {args[2]}".strip().lower() in ("desired turn duration", "target turn duration"):
+                    k = "desired_turn_duration_seconds"
+                    v = " ".join(args[3:])
+                elif len(args) >= 3 and f"{args[0]} {args[1]}".strip().lower() in ("turn duration", "desired duration"):
+                    k = "desired_turn_duration_seconds"
+                    v = " ".join(args[2:])
+                elif len(args) >= 3 and f"{args[0]} {args[1]}".strip().lower() in ("cpu workers", "worker processes", "cpu pool"):
+                    k = "cpu_worker_processes"
+                    v = " ".join(args[2:])
+                elif len(args) >= 4 and f"{args[0]} {args[1]} {args[2]}".strip().lower() in ("cpu worker processes", "ambient while idle"):
+                    k = "cpu_worker_processes" if "cpu" in args[0].lower() else "ambient_while_idle"
+                    v = " ".join(args[3:])
                 else:
                     k = normalize_debug_logging_setting_key(args[0])
                     v = " ".join(args[1:])
@@ -145012,6 +151828,30 @@ class ShellSlashCommandsMixin:
                         print(
                             f"  [i] Position-Tracking & Teleportation Debug Logging is now {'ENABLED (ON)' if dbg_now else 'DISABLED (OFF)'}. "
                             f"All position logs are packaged automatically by '/analysis' and '/analysis export'."
+                        )
+                    elif k == "desired_turn_duration_seconds":
+                        dtd_now = parse_desired_turn_duration_seconds(updated_cfg.get("desired_turn_duration_seconds", "600"), default=600.0)
+                        if dtd_now <= 0.0:
+                            print("  [i] Desired Turn Duration Target is now UNLIMITED (0 — adaptive turn-latency LLM call cap disabled).")
+                        else:
+                            print(
+                                f"  [i] Desired Turn Duration Target is now {dtd_now:g}s (~{dtd_now / 60.0:.1f} min). "
+                                f"Autonomous NPC & group LLM call frequency will adapt dynamically to observed turn latency."
+                            )
+                    elif k == "cpu_worker_processes":
+                        pool_now = get_shared_cpu_worker_pool(updated_cfg.get("cpu_worker_processes", "auto"))
+                        st_now = pool_now.get_status_snapshot()
+                        if st_now["target_workers"] >= 2:
+                            print(
+                                f"  [i] Multi-Core CPU Worker Pool configured to {st_now['target_workers']} worker processes "
+                                f"(across {st_now['detected_cpu_cores']} detected CPU cores; workers sleep at 0.0% CPU when idle)."
+                            )
+                        else:
+                            print("  [i] Multi-Core CPU Worker Pool disabled (1 inline process; no worker subprocesses spawned).")
+                    elif k == "ambient_while_idle":
+                        amb_idle_on = updated_cfg.get("ambient_while_idle", "off").lower() == "on"
+                        print(
+                            f"  [i] Ambient Audio While Idle at Prompt is now {'ON (continuous background loop)' if amb_idle_on else 'OFF (zero-CPU idle wait while waiting for user input)'}."
                         )
                     elif k == "audio":
                         self.audio.enabled = updated_cfg.get("audio", "on").lower() == "on"
@@ -145043,13 +151883,12 @@ class ShellSlashCommandsMixin:
                         )
                         if vis_now:
                             self.scene_window.enabled = True
-                            self.scene_window.start()
                             active_img_mod = (
                                 updated_cfg.get("ollama_image_model")
                                 if (self.engine and self.engine.is_ollama_active())
                                 else updated_cfg.get("image_model")
                             )
-                            print(f"  [i] Vision scene generation & window enabled (model={active_img_mod}).")
+                            print(f"  [i] Vision scene generation & window enabled (model={active_img_mod}; window opens lazily on next scene image).")
                         else:
                             self.scene_window.enabled = False
                             self.scene_window.stop()
@@ -147881,7 +154720,7 @@ class ShellSlashCommandsMixin:
         return True
 
 # =====================================================================
-# [65] CLI SYSTEM — eternal_fiction/cli/shell_modes_and_runner.py (SimulationApplicationRunner)
+# [66] CLI SYSTEM — eternal_fiction/cli/shell_modes_and_runner.py (SimulationApplicationRunner)
 # =====================================================================
 
 class ShellTurnAndModesMixin:
@@ -147917,36 +154756,42 @@ class ShellTurnAndModesMixin:
         if not self._require_engine():
             return
 
-        if hasattr(self.db, "reconcile_and_heal_protagonist_identity_and_memories"):
+        if hasattr(self.db, "run_parallel_campaign_reconciliation_suite"):
             try:
-                self.db.reconcile_and_heal_protagonist_identity_and_memories()
+                self.db.run_parallel_campaign_reconciliation_suite(turn_text=player_input, mode="pre_turn")
             except Exception:
                 pass
-        if hasattr(self.db, "reconcile_and_ground_placeholder_antagonist"):
-            try:
-                self.db.reconcile_and_ground_placeholder_antagonist()
-            except Exception:
-                pass
-        if hasattr(self.db, "reconcile_and_heal_epistemic_locations_and_imaginary_actors"):
-            try:
-                self.db.reconcile_and_heal_epistemic_locations_and_imaginary_actors()
-            except Exception:
-                pass
-        if hasattr(self.db, "reconcile_and_heal_actor_memory_isolation_and_event_scopes"):
-            try:
-                self.db.reconcile_and_heal_actor_memory_isolation_and_event_scopes()
-            except Exception:
-                pass
-        if hasattr(self.db, "reconcile_and_heal_character_clones_and_inventories"):
-            try:
-                self.db.reconcile_and_heal_character_clones_and_inventories()
-            except Exception:
-                pass
-        if hasattr(self.db, "reconcile_and_heal_inverted_post_relief_bio_needs"):
-            try:
-                self.db.reconcile_and_heal_inverted_post_relief_bio_needs()
-            except Exception:
-                pass
+        else:
+            if hasattr(self.db, "reconcile_and_heal_protagonist_identity_and_memories"):
+                try:
+                    self.db.reconcile_and_heal_protagonist_identity_and_memories()
+                except Exception:
+                    pass
+            if hasattr(self.db, "reconcile_and_ground_placeholder_antagonist"):
+                try:
+                    self.db.reconcile_and_ground_placeholder_antagonist()
+                except Exception:
+                    pass
+            if hasattr(self.db, "reconcile_and_heal_epistemic_locations_and_imaginary_actors"):
+                try:
+                    self.db.reconcile_and_heal_epistemic_locations_and_imaginary_actors()
+                except Exception:
+                    pass
+            if hasattr(self.db, "reconcile_and_heal_actor_memory_isolation_and_event_scopes"):
+                try:
+                    self.db.reconcile_and_heal_actor_memory_isolation_and_event_scopes()
+                except Exception:
+                    pass
+            if hasattr(self.db, "reconcile_and_heal_character_clones_and_inventories"):
+                try:
+                    self.db.reconcile_and_heal_character_clones_and_inventories()
+                except Exception:
+                    pass
+            if hasattr(self.db, "reconcile_and_heal_inverted_post_relief_bio_needs"):
+                try:
+                    self.db.reconcile_and_heal_inverted_post_relief_bio_needs()
+                except Exception:
+                    pass
 
         # SUB-29: On Standard difficulty and below, intercept the first attempt to commit the
         # hostility-activating action during the opening grace period and ask the player for confirmation.
@@ -147971,10 +154816,15 @@ class ShellTurnAndModesMixin:
                     antagonist_name=antag_name_cur if antag_est_cur else "",
                 )
                 if trig_eval["is_trigger_attempt"]:
+                    if hasattr(self, "prepare_for_idle_user_input"):
+                        self.prepare_for_idle_user_input()
                     try:
                         confirm_ans = input(f"\n{trig_eval['confirmation_prompt']}").strip().lower()
                     except EOFError:
                         confirm_ans = "n"
+                    finally:
+                        if hasattr(self, "resume_after_idle_user_input"):
+                            self.resume_after_idle_user_input()
                     if not confirm_ans.startswith("y"):
                         print(
                             "  [i] Hostility trigger cancelled. You remain in the opening grace period — "
@@ -148390,21 +155240,30 @@ class ShellTurnAndModesMixin:
                             pre_turn_state=pre_turn_audit_state,
                             deltas=deltas,
                         )
-                        if hasattr(self.db, "reconcile_and_heal_epistemic_locations_and_imaginary_actors"):
+                        if hasattr(self.db, "run_parallel_campaign_reconciliation_suite"):
                             try:
-                                self.db.reconcile_and_heal_epistemic_locations_and_imaginary_actors()
+                                self.db.run_parallel_campaign_reconciliation_suite(
+                                    turn_text=raw_narrative,
+                                    mode="post_turn",
+                                )
                             except Exception:
                                 pass
-                        if hasattr(self.db, "reconcile_and_heal_character_clones_and_inventories"):
-                            try:
-                                self.db.reconcile_and_heal_character_clones_and_inventories()
-                            except Exception:
-                                pass
-                        if hasattr(self.db, "reconcile_and_heal_npc_identities_and_animal_cognition"):
-                            try:
-                                self.db.reconcile_and_heal_npc_identities_and_animal_cognition()
-                            except Exception:
-                                pass
+                        else:
+                            if hasattr(self.db, "reconcile_and_heal_epistemic_locations_and_imaginary_actors"):
+                                try:
+                                    self.db.reconcile_and_heal_epistemic_locations_and_imaginary_actors()
+                                except Exception:
+                                    pass
+                            if hasattr(self.db, "reconcile_and_heal_character_clones_and_inventories"):
+                                try:
+                                    self.db.reconcile_and_heal_character_clones_and_inventories()
+                                except Exception:
+                                    pass
+                            if hasattr(self.db, "reconcile_and_heal_npc_identities_and_animal_cognition"):
+                                try:
+                                    self.db.reconcile_and_heal_npc_identities_and_animal_cognition()
+                                except Exception:
+                                    pass
                         if hasattr(self.engine, "reconcile_and_expand_turn_documents_and_multimedia"):
                             try:
                                 self.engine.reconcile_and_expand_turn_documents_and_multimedia(
@@ -148423,7 +155282,10 @@ class ShellTurnAndModesMixin:
                                         pass
                 finally:
                     if per_need_pool is not None:
-                        per_need_pool.shutdown(wait=False)
+                        try:
+                            per_need_pool.shutdown(wait=True, cancel_futures=True)
+                        except TypeError:
+                            per_need_pool.shutdown(wait=True)
                     self.db._last_turn_pre_departure_location = ""
                     self.db._last_turn_verified_destination = ""
                     # 0. Reconcile [HUD_SYNC] Tag, Player-Bounded Clock & Passive Metabolic Drift FIRST
@@ -148516,6 +155378,8 @@ class ShellTurnAndModesMixin:
                             pre_turn_state=pre_turn_audit_state,
                             player_input=player_input,
                             world_event_interruption_candidates=getattr(self.engine, "_last_world_event_interruptions", None),
+                            turn_started_epoch=turn_t0,
+                            elapsed_turn_seconds_before_npcs=max(0.0, time.time() - turn_t0),
                         )
                         trunc_info = getattr(self.engine, "_last_turn_interruption", None)
                         if isinstance(trunc_info, dict) and trunc_info.get("truncated"):
@@ -148756,6 +155620,8 @@ class ShellTurnAndModesMixin:
                 skipped_hibernating_count=npc_turn_stats.get("skipped_hibernating_count"),
                 parallel_sync=parallel_post_on,
                 post_media_wait_seconds=t_post_media_wait,
+                due_groups_count=npc_turn_stats.get("due_groups_count"),
+                budget_deferred_count=npc_turn_stats.get("budget_deferred_count"),
             )
             if dry_run:
                 print("\n" + self.db.preview_diff(deltas, force=force) + "\n")
@@ -149593,7 +156459,13 @@ class ShellTurnAndModesMixin:
                         wc = self.db.get_world_clock()
                         clock_tag = wc.get("time_24h", "08:00")
                         prompt_str = f"\n[{char_name}@{loc_short} {clock_tag}]> "
-                line = input(prompt_str).strip()
+                if hasattr(self, "prepare_for_idle_user_input"):
+                    self.prepare_for_idle_user_input()
+                try:
+                    line = input(prompt_str).strip()
+                finally:
+                    if hasattr(self, "resume_after_idle_user_input"):
+                        self.resume_after_idle_user_input()
                 if not line:
                     continue
                 if hasattr(self, "record_cli_command"):
@@ -149616,6 +156488,7 @@ class ShellTurnAndModesMixin:
             except EOFError:
                 self.audio.stop_ambient()
                 self.scene_window.stop()
+                shutdown_shared_cpu_worker_pool(wait=False)
                 print("\nGoodbye!")
                 break
             except Exception as e:
@@ -149729,6 +156602,7 @@ class SimulationApplicationRunner:
 
             shell.run_loop()
         finally:
+            shutdown_shared_cpu_worker_pool(wait=False)
             db.close_all_connections()
 
 main = SimulationApplicationRunner.main
